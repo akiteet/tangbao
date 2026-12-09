@@ -1,0 +1,25 @@
+event: response.created
+
+data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","delta":"consider "}
+
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","delta":"the repo"}
+
+data: malformed event without json
+
+data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"Linting "}
+
+data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"the tree."}
+
+data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"glob"}}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"pat"}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"tern\":\"*.go\"}"}
+
+data: {"type":"response.function_call_arguments.done","item_id":"fc_1","delta":"{\"pattern\":\"*.go\"}"}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_r1","name":"glob"}}
+
+data: {"type":"response.completed","response":{"usage":{"input_tokens":200,"output_tokens":31,"input_tokens_details":{"cached_tokens":128}}}}
