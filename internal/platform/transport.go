@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/netproxy"
 	"tangbao/internal/provider/transport"
@@ -33,19 +34,27 @@ func DownloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, 
 	return transport.DownloadBytes(ctx, ProviderTransport(), rawURL, maxBytes)
 }
 
+const (
+	updateResponseHeaderTimeout = 30 * time.Second
+	updateStreamTimeout         = 10 * time.Minute
+)
+
 // IsAllowedUpdateURL reports whether u uses HTTPS or a loopback HTTP origin.
 func IsAllowedUpdateURL(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
-	if u.Scheme == "https" {
-		return true
-	}
-	if u.Scheme != "http" {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
 		return false
 	}
-	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	if !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -55,20 +64,33 @@ func IsAllowedUpdateURL(u *url.URL) bool {
 // OpenUpdateStream opens an update manifest or asset stream via the host proxy transport.
 // Only HTTPS and loopback HTTP URLs (including redirect targets) are permitted.
 func OpenUpdateStream(ctx context.Context, rawURL string) (io.ReadCloser, error) {
-	u, err := url.Parse(rawURL)
+	return openUpdateStream(ctx, ProviderTransport(), rawURL, updateResponseHeaderTimeout, updateStreamTimeout)
+}
+
+func openUpdateStream(ctx context.Context, rt http.RoundTripper, rawURL string, headerTimeout, clientTimeout time.Duration) (io.ReadCloser, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, err
 	}
 	if !IsAllowedUpdateURL(u) {
 		return nil, fmt.Errorf("refusing to download %s: updates need HTTPS", rawURL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if rt == nil {
+		return nil, errors.New("update transport required")
+	}
+	if tr, ok := rt.(*http.Transport); ok && tr != nil && headerTimeout > 0 {
+		cloned := tr.Clone()
+		cloned.ResponseHeaderTimeout = headerTimeout
+		rt = cloned
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "mygo-updater")
 	client := &http.Client{
-		Transport: ProviderTransport(),
+		Transport: rt,
+		Timeout:   clientTimeout,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")

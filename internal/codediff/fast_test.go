@@ -177,3 +177,79 @@ func TestLoadFileDiffContentsAndWriteRevertedFile(t *testing.T) {
 		t.Fatalf("expected reverted untracked file removed, err=%v", err)
 	}
 }
+
+func TestDiffCacheLRUAndZeroOrphanContentsOnFingerprintChange(t *testing.T) {
+	cache := NewDiffCache()
+	cwd := filepath.Clean("/tmp/repo")
+
+	// 1. Fingerprint change in PutSummary MUST evict stale contents even when
+	// parsed had NO entries for that file (no orphan keys left in c.contents).
+	cache.PutSummary(cwd, ScopeWorkingTree, "", ChangeSummary{Fingerprint: "fp1"})
+	cache.PutContents(cwd, ScopeWorkingTree, "", "fp1", "only_in_contents.go", FileContents{
+		OldText: "v1",
+		NewText: "v2",
+	})
+	cache.PutParsed(cwd, ScopeWorkingTree, "", "fp1", "parsed.go", &ParsedDiff{Path: "parsed.go"}, "raw1")
+
+	// Unrelated scope must NOT be evicted when working_tree fingerprint changes.
+	cache.PutContents(cwd, ScopeTaskBaseline, "base1", "fp-base", "other.go", FileContents{OldText: "a", NewText: "b"})
+
+	// Update working_tree summary to fp2 -> stale fp1 entries across parsed AND contents vanish.
+	cache.PutSummary(cwd, ScopeWorkingTree, "", ChangeSummary{Fingerprint: "fp2"})
+	if _, ok := cache.GetContents(cwd, ScopeWorkingTree, "", "fp1", "only_in_contents.go"); ok {
+		t.Fatal("stale fp1 entry leaked in contents after PutSummary fingerprint change")
+	}
+	if _, _, ok := cache.GetParsed(cwd, ScopeWorkingTree, "", "fp1", "parsed.go"); ok {
+		t.Fatal("stale fp1 entry leaked in parsed after PutSummary fingerprint change")
+	}
+	if _, ok := cache.GetContents(cwd, ScopeTaskBaseline, "base1", "fp-base", "other.go"); !ok {
+		t.Fatal("unrelated ScopeTaskBaseline entry should remain cached")
+	}
+
+	// 2. Fingerprint change in PutParsed MUST also evict stale entries in contents.
+	cache.PutContents(cwd, ScopeWorkingTree, "", "fp2", "stale2.go", FileContents{OldText: "x", NewText: "y"})
+	cache.PutParsed(cwd, ScopeWorkingTree, "", "fp3", "fresh.go", &ParsedDiff{Path: "fresh.go"}, "raw3")
+	if _, ok := cache.GetContents(cwd, ScopeWorkingTree, "", "fp2", "stale2.go"); ok {
+		t.Fatal("stale fp2 entry leaked in contents after PutParsed fingerprint change")
+	}
+
+	// 3. Summaries LRU bound (maxDiffCacheSummaries = 64) keeps hot entries.
+	cache.Clear()
+	hotRepo := filepath.Clean("/tmp/hot-repo")
+	cache.PutSummary(hotRepo, ScopeWorkingTree, "", ChangeSummary{Fingerprint: "fp-hot"})
+	for i := 0; i < maxDiffCacheSummaries+10; i++ {
+		if i == maxDiffCacheSummaries/2 {
+			// Touch hotRepo midway so it becomes MRU.
+			if _, ok := cache.GetSummary(hotRepo, ScopeWorkingTree, "", "fp-hot"); !ok {
+				t.Fatal("expected hotRepo cached before eviction")
+			}
+		}
+		repo := filepath.Clean(fmt.Sprintf("/tmp/repo-%03d", i))
+		cache.PutSummary(repo, ScopeWorkingTree, "", ChangeSummary{Fingerprint: fmt.Sprintf("fp-%d", i)})
+	}
+	if cache.summaries.len() != maxDiffCacheSummaries {
+		t.Fatalf("summaries len = %d, want %d", cache.summaries.len(), maxDiffCacheSummaries)
+	}
+	if _, ok := cache.GetSummary(hotRepo, ScopeWorkingTree, "", "fp-hot"); !ok {
+		t.Fatal("hot summary should survive LRU eviction")
+	}
+	if _, ok := cache.GetSummary(filepath.Clean("/tmp/repo-000"), ScopeWorkingTree, "", "fp-0"); ok {
+		t.Fatal("coldest summary should have been evicted")
+	}
+
+	// 4. Contents aggregate byte cap (32 MiB) evicts old entries.
+	cache.Clear()
+	bigText := strings.Repeat("z", 1<<20) // 1 MiB
+	for i := 0; i < 40; i++ {
+		cache.PutContents(cwd, ScopeWorkingTree, "", "fp-big", fmt.Sprintf("f%02d.txt", i), FileContents{NewText: bigText})
+	}
+	if cache.contents.bytes() > maxDiffCacheContentBytes {
+		t.Fatalf("contents bytes = %d, exceeds cap %d", cache.contents.bytes(), maxDiffCacheContentBytes)
+	}
+	if _, ok := cache.GetContents(cwd, ScopeWorkingTree, "", "fp-big", "f00.txt"); ok {
+		t.Fatal("oldest 1 MiB entry should have been evicted by 32 MiB byte budget")
+	}
+	if _, ok := cache.GetContents(cwd, ScopeWorkingTree, "", "fp-big", "f39.txt"); !ok {
+		t.Fatal("newest 1 MiB entry should remain cached")
+	}
+}

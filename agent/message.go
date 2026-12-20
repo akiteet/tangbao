@@ -37,10 +37,11 @@ func (a Attachment) IsImage() bool {
 const ImagePlaceholder = "[图片]"
 
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	Reasoning  string     `json:"reasoning,omitempty"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	Role           string                  `json:"role"`
+	Content        string                  `json:"content"`
+	Reasoning      string                  `json:"reasoning,omitempty"`
+	ThinkingBlocks []dialect.ThinkingBlock `json:"thinkingBlocks,omitempty"`
+	Attachments    []Attachment            `json:"attachments,omitempty"`
 	AttachmentText string `json:"-"`
 	Ephemeral      bool   `json:"-"`
 	Relay          bool   `json:"-"`
@@ -56,7 +57,7 @@ type Message struct {
 	ReplyTo    string     `json:"reply_to,omitempty"`
 	RunID      string     `json:"run_id,omitempty"`
 	Lane       string     `json:"lane,omitempty"`
-	BaoziID    string     `json:"baozi_id,omitempty"`
+	CompanionID    string     `json:"companion_id,omitempty"`
 	Mentions   []string   `json:"mentions,omitempty"`
 	Epoch      int        `json:"epoch,omitempty"`
 	RangeStart int        `json:"range_start,omitempty"`
@@ -67,6 +68,7 @@ type Message struct {
 
 func cloneMessage(m Message) Message {
 	m.Images = append([]string(nil), m.Images...)
+	m.ThinkingBlocks = append([]dialect.ThinkingBlock(nil), m.ThinkingBlocks...)
 	m.Attachments = append([]Attachment(nil), m.Attachments...)
 	m.Mentions = append([]string(nil), m.Mentions...)
 	m.PinnedFacts = append([]string(nil), m.PinnedFacts...)

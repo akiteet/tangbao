@@ -10,15 +10,41 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 )
 
-const maxGeneratedImageBytes = 20 << 20
+const (
+	maxGeneratedImageBytes = 20 << 20
+
+	// DefaultGeminiImageModel is the fallback Gemini image model when no model is explicitly configured.
+	DefaultGeminiImageModel = "gemini-2.5-flash-image"
+	// DefaultOpenAIImageModel is the fallback OpenAI-compatible image model when no model is explicitly configured.
+	DefaultOpenAIImageModel = "gpt-image-1"
+)
+
+// FallbackGeminiImageModel returns TANGBAO_GEMINI_IMAGE_MODEL if configured,
+// otherwise DefaultGeminiImageModel.
+func FallbackGeminiImageModel() string {
+	if v := strings.TrimSpace(os.Getenv("TANGBAO_GEMINI_IMAGE_MODEL")); v != "" {
+		return strings.TrimPrefix(v, "models/")
+	}
+	return DefaultGeminiImageModel
+}
+
+// FallbackOpenAIImageModel returns TANGBAO_OPENAI_IMAGE_MODEL if configured,
+// otherwise DefaultOpenAIImageModel.
+func FallbackOpenAIImageModel() string {
+	if v := strings.TrimSpace(os.Getenv("TANGBAO_OPENAI_IMAGE_MODEL")); v != "" {
+		return v
+	}
+	return DefaultOpenAIImageModel
+}
 
 var (
-	dataImageURIRe  = regexp.MustCompile(`data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+`)
-	mdImageURLRe    = regexp.MustCompile(`!\[[^\]]*\]\((https?://[^)\s]+)\)`)
+	dataImageURIRe = regexp.MustCompile(`data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+`)
+	mdImageURLRe   = regexp.MustCompile(`!\[[^\]]*\]\((https?://[^)\s]+)\)`)
 )
 
 // ImageRequest configures an image generation call against a configured provider.
@@ -45,8 +71,19 @@ func (t Config) sanitizeErrorBody(data []byte) string {
 	return sensitiveBearer.ReplaceAllString(summary, "Bearer [redacted]")
 }
 
+// IsOfficialGeminiHost reports whether baseURL points to the official HTTPS Gemini API host.
+func IsOfficialGeminiHost(baseURL string) bool {
+	return isOfficialGeminiHost(baseURL)
+}
+
 func isOfficialGeminiHost(baseURL string) bool {
-	return strings.Contains(strings.ToLower(strings.TrimSpace(baseURL)), "generativelanguage.googleapis.com")
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") &&
+		u.User == nil &&
+		strings.EqualFold(strings.TrimSpace(u.Hostname()), "generativelanguage.googleapis.com")
 }
 
 func isGeminiNativeBaseURL(baseURL string) bool {
@@ -140,7 +177,7 @@ func geminiImageEndpoint(baseURL, model string) (string, bool, error) {
 	}
 	trimmedModel := strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	if trimmedModel == "" {
-		trimmedModel = "gemini-2.5-flash-image"
+		trimmedModel = FallbackGeminiImageModel()
 	}
 	isImagen := strings.HasPrefix(strings.ToLower(trimmedModel), "imagen-")
 	action := ":generateContent"

@@ -49,9 +49,9 @@ func ComposeCodePromptWithTools(globalInstructions, projectInstructions string, 
 	return composePromptWithTools(CodeBasePrompt, globalInstructions, projectInstructions, toolNames, false, resources...)
 }
 
-// ComposeBaoziPromptWithTools builds the system prompt for a Baozi conversation
-// anchored on the Baozi's own display name/slug rather than Sweet Code identity.
-func ComposeBaoziPromptWithTools(name, slug, globalInstructions, projectInstructions string, toolNames []string, resources ...CodeResourceSet) string {
+// ComposeCompanionPromptWithTools builds the system prompt for a Companion conversation
+// anchored on the Companion's own display name/slug rather than Sweet Code identity.
+func ComposeCompanionPromptWithTools(name, slug, globalInstructions, projectInstructions string, toolNames []string, resources ...CodeResourceSet) string {
 	displayName := strings.TrimSpace(name)
 	if displayName == "" {
 		displayName = strings.TrimSpace(slug)

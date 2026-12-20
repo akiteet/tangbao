@@ -133,7 +133,7 @@ func (r SessionRestore) TaskRestore() events.RestoredTask {
 				if message.Content != "" && !yield(events.TextDelta{Text: message.Content}) { return }
 				for _, call := range message.ToolCalls {
 					detail := events.ToolDetails{Title: call.Name, Arguments: call.Input}
-					if !yield(events.ToolUpdate(call.ID, call.Name, events.ToolStatusPending, "", detail)) { return }
+					if !yield(events.ToolUpdate(call.ID, call.Name, events.ToolStatusRunning, "", detail)) { return }
 				}
 			case "tool":
 				detail := events.ToolDetails{Title: message.ToolName}

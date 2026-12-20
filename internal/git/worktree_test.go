@@ -3,9 +3,11 @@ package git
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -228,5 +230,115 @@ func TestCaptureCodeFingerprintNonGitDirectory(t *testing.T) {
 	}
 	if fp.IsGit {
 		t.Fatalf("expected IsGit=false for plain directory, got %+v", fp)
+	}
+}
+
+func countObjectFiles(t *testing.T, objectsDir string) int {
+	t.Helper()
+	count := 0
+	err := filepath.WalkDir(objectsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", objectsDir, err)
+	}
+	return count
+}
+
+func TestCaptureCodeFingerprintAndDiffZeroObjectPollution(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	objectsDir := filepath.Join(repo, ".git", "objects")
+	beforeCount := countObjectFiles(t, objectsDir)
+
+	// Make tracked and untracked edits; neither CaptureCodeFingerprint nor Service.Diff
+	// may write any loose blobs/trees into the real .git/objects directory.
+	writeFile(t, filepath.Join(repo, "main.txt"), "dirty-without-commit\n")
+	writeFile(t, filepath.Join(repo, "untracked_secret.txt"), "dangling-candidate\n")
+
+	fp, err := CaptureCodeFingerprint(ctx, repo)
+	if err != nil {
+		t.Fatalf("CaptureCodeFingerprint: %v", err)
+	}
+	if fp.TreeHash == "" || fp.UntrackedHash == "" {
+		t.Fatalf("expected non-empty hashes, got %+v", fp)
+	}
+	if afterFP := countObjectFiles(t, objectsDir); afterFP != beforeCount {
+		t.Fatalf(".git/objects file count grew from %d to %d after CaptureCodeFingerprint", beforeCount, afterFP)
+	}
+
+	diffOut, err := (Service{}).Diff(repo, "")
+	if err != nil {
+		t.Fatalf("Service.Diff: %v", err)
+	}
+	if !strings.Contains(diffOut, "dirty-without-commit") || !strings.Contains(diffOut, "dangling-candidate") {
+		t.Fatalf("Service.Diff missing expected changes:\n%s", diffOut)
+	}
+	if afterDiff := countObjectFiles(t, objectsDir); afterDiff != beforeCount {
+		t.Fatalf(".git/objects file count grew from %d to %d after Service.Diff", beforeCount, afterDiff)
+	}
+}
+
+func TestGitCommandsForceCLocaleAgainstLocalizedEnv(t *testing.T) {
+	t.Setenv("LC_ALL", "zh_CN.UTF-8")
+	t.Setenv("LANG", "zh_CN.UTF-8")
+	t.Setenv("LANGUAGE", "zh_CN:zh")
+
+	nonGit := t.TempDir()
+	if _, err := (Service{}).Status(nonGit); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatalf("expected English 'not a git repository' under zh_CN env, got: %v", err)
+	}
+	if list, err := ProjectWorktrees(context.Background(), nonGit); err != nil || len(list) != 0 {
+		t.Fatalf("ProjectWorktrees under zh_CN env = %+v, %v; want nil, nil", list, err)
+	}
+	if fp, err := CaptureCodeFingerprint(context.Background(), nonGit); err != nil || fp.IsGit {
+		t.Fatalf("CaptureCodeFingerprint under zh_CN env = %+v, %v; want IsGit=false, nil", fp, err)
+	}
+}
+
+func TestGitArgumentAndPathspecInjectionRejected(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	for _, badBranch := range []string{"-evil", "--upload-pack=calc", "bad..branch", "bad branch"} {
+		if _, err := CreateWorktree(ctx, repo, filepath.Join(t.TempDir(), "wt"), badBranch, "HEAD"); err == nil {
+			t.Fatalf("CreateWorktree unexpectedly accepted branch %q", badBranch)
+		}
+	}
+	for _, badBase := range []string{"-detach", "--orphan", "a..b"} {
+		if _, err := CreateWorktree(ctx, repo, filepath.Join(t.TempDir(), "wt"), "good-branch", badBase); err == nil {
+			t.Fatalf("CreateWorktree unexpectedly accepted baseCommit %q", badBase)
+		}
+	}
+	if _, err := CreateWorktree(ctx, repo, "-evil-dir", "good-branch", "HEAD"); err == nil {
+		t.Fatalf("CreateWorktree unexpectedly accepted -prefixed targetDir")
+	}
+	if err := RemoveWorktree(ctx, repo, "--force", false); err == nil {
+		t.Fatalf("RemoveWorktree unexpectedly accepted -prefixed path")
+	}
+
+	for _, badPath := range []string{"-U999", "--exit-code", ":(glob)*.txt", ":(exclude)main.txt", "../outside", "/abs/path"} {
+		if _, err := (Service{}).Diff(repo, badPath); err == nil {
+			t.Fatalf("Service.Diff unexpectedly accepted pathspec %q", badPath)
+		}
+	}
+
+	// Legitimate relative paths and ./-prefixed files must work cleanly.
+	writeFile(t, filepath.Join(repo, "-dashed.txt"), "dash-v1\n")
+	mustGit(t, repo, "add", "--", "-dashed.txt")
+	mustGit(t, repo, "commit", "-m", "add dashed")
+	writeFile(t, filepath.Join(repo, "-dashed.txt"), "dash-v2\n")
+	out, err := (Service{}).Diff(repo, "./-dashed.txt")
+	if err != nil {
+		t.Fatalf("Service.Diff(./-dashed.txt) failed: %v", err)
+	}
+	if !strings.Contains(out, "+dash-v2") {
+		t.Fatalf("Service.Diff(./-dashed.txt) missing diff:\n%s", out)
 	}
 }

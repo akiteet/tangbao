@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,17 +231,17 @@ func (s *Service) skillsRoot(scope, targetID string) (string, error) {
 			return "", err
 		}
 		return filepath.Abs(filepath.Join(root, ".tangbao", "skills"))
-	case "baozi":
+	case "companion":
 		slug := strings.TrimSpace(targetID)
 		if slug == "" || strings.ContainsAny(slug, `/\`) || slug == "." || slug == ".." {
-			return "", errors.New("invalid baozi slug")
+			return "", errors.New("invalid companion slug")
 		}
 		if strings.TrimSpace(s.Dir) == "" {
 			return "", errors.New("state directory unavailable")
 		}
-		return filepath.Abs(filepath.Join(s.Dir, "baozis", slug, "skills"))
+		return filepath.Abs(filepath.Join(s.Dir, "companions", slug, "skills"))
 	default:
-		return "", errors.New("skill scope must be global, project, or baozi")
+		return "", errors.New("skill scope must be global, project, or companion")
 	}
 }
 
@@ -334,6 +335,17 @@ func (s *Service) DeleteSkill(skillPath string) error {
 }
 
 func (s *Service) validateManagedSkillPath(skillPath string) (string, error) {
+	if strings.TrimSpace(s.Dir) == "" {
+		return "", errors.New("skill path is outside managed skill directories")
+	}
+	baseAbs, err := filepath.Abs(filepath.Clean(s.Dir))
+	if err != nil {
+		return "", err
+	}
+	baseReal, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return "", fmt.Errorf("resolve managed skill root: %w", err)
+	}
 	clean, err := filepath.Abs(filepath.Clean(skillPath))
 	if err != nil {
 		return "", err
@@ -342,30 +354,89 @@ func (s *Service) validateManagedSkillPath(skillPath string) (string, error) {
 		return "", errors.New("target path must be a SKILL.md file")
 	}
 	dir := filepath.Dir(clean)
-	if _, err := os.Stat(clean); err != nil {
-		return "", err
+
+	rel, relErr := filepath.Rel(baseAbs, dir)
+	if relErr != nil {
+		return "", errors.New("skill path is outside managed skill directories")
 	}
-	parent := filepath.Dir(dir)
-	if filepath.Base(parent) != "skills" {
-		return "", errors.New("skill path is not inside a skills folder")
+	if !isManagedSkillRelSegments(rel) {
+		return "", errors.New("skill path is outside managed skill directories")
 	}
-	insideTangbaoProject := filepath.Base(filepath.Dir(parent)) == ".tangbao"
-	insideService := false
-	if strings.TrimSpace(s.Dir) != "" {
-		if baseAbs, err := filepath.Abs(s.Dir); err == nil {
-			rel, relErr := filepath.Rel(baseAbs, dir)
-			insideService = relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+
+	// Verify every path segment from s.Dir down to SKILL.md is a real (non-symlink)
+	// directory/file so NTFS junctions or symlinks cannot hijack deletion or updates.
+	cur := baseAbs
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			return "", lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("symlinks are not allowed in managed skill paths")
+		}
+		if !info.IsDir() {
+			return "", errors.New("skill path parent is not a directory")
 		}
 	}
-	if !insideService && !insideTangbaoProject {
-		return "", errors.New("skill path is outside managed skill directories")
+	fileInfo, lerr := os.Lstat(clean)
+	if lerr != nil {
+		return "", lerr
+	}
+	if fileInfo.Mode()&os.ModeSymlink != 0 || !fileInfo.Mode().IsRegular() {
+		return "", errors.New("SKILL.md must be a regular non-symlink file")
+	}
+
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	realFile, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", err
+	}
+	if !sameCleanSkillPath(filepath.Dir(realFile), realDir) {
+		return "", errors.New("skill path resolved outside its directory")
+	}
+	realRel, realRelErr := filepath.Rel(baseReal, realDir)
+	if realRelErr != nil || !isManagedSkillRelSegments(realRel) {
+		return "", errors.New("skill path escapes managed skill directories")
 	}
 	return dir, nil
 }
 
-// PromoteBaoziSkillToGlobal moves a legacy baozi-scoped skill directory into the global skills folder
-// so its Baozi equip scope can be adjusted dynamically across any Baozis.
-func (s *Service) PromoteBaoziSkillToGlobal(skillPath string) (CodeSkill, error) {
+func isManagedSkillRelSegments(rel string) bool {
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return false
+		}
+	}
+	// Global skill: skills/<name>
+	if len(parts) == 2 && parts[0] == "skills" {
+		return true
+	}
+	// Legacy companion skill: companions/<slug>/skills/<name>
+	if len(parts) == 4 && parts[0] == "companions" && parts[2] == "skills" {
+		return true
+	}
+	return false
+}
+
+func sameCleanSkillPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// PromoteCompanionSkillToGlobal moves a legacy companion-scoped skill directory into the global skills folder
+// so its Companion equip scope can be adjusted dynamically across any Companions.
+func (s *Service) PromoteCompanionSkillToGlobal(skillPath string) (CodeSkill, error) {
 	srcDir, err := s.validateManagedSkillPath(skillPath)
 	if err != nil {
 		return CodeSkill{}, err
@@ -521,7 +592,7 @@ func (s *Service) importSkillDir(scope, targetID, srcDir string, recordLocalMeta
 		Path:                   filepath.Join(dstDir, "SKILL.md"),
 		Dir:                    dstDir,
 		Source:                 scope,
-		OwnerBaozi:             targetID,
+		OwnerCompanion:             targetID,
 		DisableModelInvocation: doc.DisableModelInvocation,
 	}
 	if recordLocalMeta {
@@ -632,6 +703,9 @@ func (s *Service) importSkillFromURL(ctx context.Context, scope, targetID, trimm
 
 	// Otherwise try shallow git clone (supports https://host/owner/repo[.git] and GitHub /tree/<branch>/<subdir>).
 	repoURL, ref, subdir := splitGitRepoRefAndSubdir(trimmed)
+	if err := validateSkillSubdir(subdir); err != nil {
+		return CodeSkill{}, skillInstallMeta{}, err
+	}
 	tmpDir, err := os.MkdirTemp("", "tangbao-skill-git-*")
 	if err != nil {
 		return CodeSkill{}, skillInstallMeta{}, err
@@ -700,13 +774,119 @@ func (s *Service) importSkillFromURL(ctx context.Context, scope, targetID, trimm
 	}, nil
 }
 
-func gitShallowClone(ctx context.Context, repoURL, ref, dstDir string) error {
-	args := []string{"clone", "--depth", "1"}
-	if strings.TrimSpace(ref) != "" {
-		args = append(args, "--branch", strings.TrimSpace(ref))
+func hasControlOrNulSkill(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
 	}
-	args = append(args, repoURL, dstDir)
+	return false
+}
+
+func validateGitRepoURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" || strings.HasPrefix(u, "-") || hasControlOrNulSkill(u) || strings.ContainsAny(u, " \t") {
+		return "", fmt.Errorf("invalid git repository URL %q", raw)
+	}
+	// Reject git remote helper syntax (e.g. ext::, fd::, git::) before any scheme check.
+	if idx := strings.Index(u, "::"); idx >= 0 {
+		schemeIdx := strings.Index(u, "://")
+		if schemeIdx < 0 || idx < schemeIdx {
+			return "", fmt.Errorf("disallowed git remote helper in URL %q", raw)
+		}
+	}
+	if strings.HasPrefix(u, "git@") {
+		rest := strings.TrimPrefix(u, "git@")
+		host, pathPart, ok := strings.Cut(rest, ":")
+		if !ok || host == "" || pathPart == "" || strings.HasPrefix(host, "-") || strings.HasPrefix(pathPart, "-") ||
+			strings.ContainsAny(host, `/\?#`) {
+			return "", fmt.Errorf("invalid git SCP URL %q", raw)
+		}
+		return u, nil
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" || strings.HasPrefix(parsed.Host, "-") {
+		return "", fmt.Errorf("invalid git repository URL %q", raw)
+	}
+	switch parsed.Scheme {
+	case "https", "http", "ssh":
+		return u, nil
+	default:
+		return "", fmt.Errorf("disallowed git URL scheme %q (must be https, http, ssh, or git@host:path)", parsed.Scheme)
+	}
+}
+
+func validateGitRef(ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "-") || hasControlOrNulSkill(trimmed) ||
+		strings.ContainsAny(trimmed, " \t") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "@{") {
+		return "", fmt.Errorf("invalid git ref %q", ref)
+	}
+	return trimmed, nil
+}
+
+func validateSkillSubdir(subdir string) error {
+	if strings.TrimSpace(subdir) == "" {
+		return nil
+	}
+	if strings.ContainsAny(subdir, `\:`) || strings.HasPrefix(subdir, "/") || !filepath.IsLocal(filepath.FromSlash(subdir)) {
+		return fmt.Errorf("invalid skill subdirectory %q", subdir)
+	}
+	for _, part := range strings.Split(subdir, "/") {
+		if part == ".." {
+			return fmt.Errorf("invalid skill subdirectory %q", subdir)
+		}
+	}
+	return nil
+}
+
+func gitSkillEnv() []string {
+	env := os.Environ()
+	env = setSkillEnvVar(env, "LC_ALL", "C")
+	env = setSkillEnvVar(env, "LANG", "C")
+	env = setSkillEnvVar(env, "LANGUAGE", "C")
+	return env
+}
+
+func setSkillEnvVar(base []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if runtime.GOOS == "windows" {
+			if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+				continue
+			}
+		} else if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+value)
+}
+
+func gitShallowClone(ctx context.Context, repoURL, ref, dstDir string) error {
+	cleanURL, err := validateGitRepoURL(repoURL)
+	if err != nil {
+		return err
+	}
+	cleanRef, err := validateGitRef(ref)
+	if err != nil {
+		return err
+	}
+	cleanDst := strings.TrimSpace(dstDir)
+	if cleanDst == "" || strings.HasPrefix(cleanDst, "-") || hasControlOrNulSkill(cleanDst) {
+		return fmt.Errorf("invalid clone target directory %q", dstDir)
+	}
+	args := []string{"clone", "--depth", "1"}
+	if cleanRef != "" {
+		args = append(args, "--branch", cleanRef)
+	}
+	args = append(args, "--", cleanURL, cleanDst)
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = gitSkillEnv()
 	hideCommandWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -722,6 +902,7 @@ func gitShallowClone(ctx context.Context, repoURL, ref, dstDir string) error {
 
 func gitHeadSHA(ctx context.Context, repoDir string) string {
 	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD")
+	cmd.Env = gitSkillEnv()
 	hideCommandWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -732,6 +913,7 @@ func gitHeadSHA(ctx context.Context, repoDir string) string {
 
 func gitCurrentRef(ctx context.Context, repoDir string) string {
 	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+	cmd.Env = gitSkillEnv()
 	hideCommandWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -791,14 +973,14 @@ func FilterCodeResources(res CodeResourceSet, disabledSkills []string) CodeResou
 	return out
 }
 
-// GetSkillContentForBaozi returns SKILL.md content for an enabled skill available to the given Baozi.
-// Baozi skill enablement is governed solely by per-baozi disabledSkills (not legacy global disabledSkills).
-func (s *Service) GetSkillContentForBaozi(projectID, baoziSlug, name string, disabledSkills []string) (string, string, error) {
+// GetSkillContentForCompanion returns SKILL.md content for an enabled skill available to the given Companion.
+// Companion skill enablement is governed solely by per-companion disabledSkills (not legacy global disabledSkills).
+func (s *Service) GetSkillContentForCompanion(projectID, companionSlug, name string, disabledSkills []string) (string, string, error) {
 	lookup := normalizeSkillLookup(name)
 	if lookup == "" {
 		return "", "", fmt.Errorf("skill %q not found", name)
 	}
-	resources, err := s.CodeResourcesForBaozi(projectID, baoziSlug)
+	resources, err := s.CodeResourcesForCompanion(projectID, companionSlug)
 	if err != nil {
 		return "", "", err
 	}
@@ -814,7 +996,7 @@ func (s *Service) GetSkillContentForBaozi(projectID, baoziSlug, name string, dis
 	}
 	for _, disabledName := range disabledSkills {
 		if normalized := normalizeSkillLookup(disabledName); normalized != "" && strings.EqualFold(normalized, matched.Name) {
-			return "", "", fmt.Errorf("skill %q is disabled for this baozi", matched.Name)
+			return "", "", fmt.Errorf("skill %q is disabled for this companion", matched.Name)
 		}
 	}
 	data, err := os.ReadFile(matched.Path)

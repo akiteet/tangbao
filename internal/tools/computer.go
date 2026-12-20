@@ -141,8 +141,13 @@ func desktopTools(g goToolRoot) []agent.Tool {
 		return `{"type":"object","properties":{` + props + `},"required":` + string(req) + `}`
 	}
 	return []agent.Tool{
-		deskTool{goToolRoot: g, name: "screen_capture",
-			desc:   "Capture the whole virtual screen, or one window (window handle from window_list), to a PNG file. Returns path and pixel size.",
+		deskTool{goToolRoot: g, name: "screen_capture", label: func(in json.RawMessage) string {
+			if s := rawLabel(in); s != "" && s != "{}" {
+				return s
+			}
+			return "screen_capture"
+		},
+			desc:   "Capture the whole virtual screen, or one window (window handle from window_list), to a PNG file. Returns path and pixel size. Requires approval.",
 			schema: obj(`"window":{"type":"integer"}`),
 			run: func(ctx context.Context, in json.RawMessage) (string, error) {
 				req, err := decode[struct {
@@ -153,8 +158,8 @@ func desktopTools(g goToolRoot) []agent.Tool {
 				}
 				return captureToFile(req)
 			}},
-		deskTool{goToolRoot: g, name: "window_list",
-			desc:   "List visible top-level windows: handle, title, pid, rectangle, minimized and foreground state.",
+		deskTool{goToolRoot: g, name: "window_list", label: func(json.RawMessage) string { return "window_list" },
+			desc:   "List visible top-level windows: handle, title, pid, rectangle, minimized and foreground state. Requires approval.",
 			schema: obj(``),
 			run: func(context.Context, json.RawMessage) (string, error) {
 				list, err := listWindows()
@@ -179,8 +184,8 @@ func desktopTools(g goToolRoot) []agent.Tool {
 				}
 				return "ok", nil
 			}},
-		deskTool{goToolRoot: g, name: "ui_inspect",
-			desc:   "Inspect a window's Windows UI Automation tree (name, control type, automation id, rectangle). Optional name filter. Prefer this over screenshots for locating controls.",
+		deskTool{goToolRoot: g, name: "ui_inspect", label: rawLabel,
+			desc:   "Inspect a window's Windows UI Automation tree (name, control type, automation id, rectangle). Optional name filter. Prefer this over screenshots for locating controls. Requires approval.",
 			schema: obj(`"window":{"type":"integer"},"name":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":300}`, "window"),
 			run: func(ctx context.Context, in json.RawMessage) (string, error) {
 				req, err := decode[uiaReq](in)
@@ -240,7 +245,7 @@ func desktopTools(g goToolRoot) []agent.Tool {
 				}
 				return "ok", nil
 			}},
-		deskTool{goToolRoot: g, name: "clipboard_get", desc: "Read the clipboard text.", schema: obj(``),
+		deskTool{goToolRoot: g, name: "clipboard_get", label: func(json.RawMessage) string { return "clipboard_get" }, desc: "Read the clipboard text. Requires approval.", schema: obj(``),
 			run: func(context.Context, json.RawMessage) (string, error) { return clipboardGet() }},
 		deskTool{goToolRoot: g, name: "clipboard_set", label: rawLabel, desc: "Replace the clipboard text. Requires approval.",
 			schema: obj(`"text":{"type":"string"}`, "text"),

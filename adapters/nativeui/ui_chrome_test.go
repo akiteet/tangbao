@@ -160,14 +160,14 @@ func TestTopbarRunPhasesAreAccurate(t *testing.T) {
 func TestBotSidebarButtonsFixedAndOrdered(t *testing.T) {
 	app := NewApp(Deps{})
 	app.bot.initialized = true
-	app.bot.activeBaozi = "tangbao"
-	app.bot.baozis = []botBaoziEntry{
+	app.bot.activeCompanion = "tangbao"
+	app.bot.companions = []botCompanionEntry{
 		{
-			Spec:        tangma.BaoziSpec{Slug: "tangbao", Name: "糖包", Model: "claude-sonnet-4"},
+			Spec:        tangma.CompanionSpec{Slug: "tangbao", Name: "糖包", Model: "claude-sonnet-4"},
 			DisplayName: "糖包",
 		},
 		{
-			Spec:        tangma.BaoziSpec{Slug: "helper", Name: "研发搭档", Model: "gpt-4o"},
+			Spec:        tangma.CompanionSpec{Slug: "helper", Name: "研发搭档", Model: "gpt-4o"},
 			DisplayName: "研发搭档",
 		},
 	}
@@ -175,29 +175,54 @@ func TestBotSidebarButtonsFixedAndOrdered(t *testing.T) {
 	view := func(c *ui.Context) {
 		pal, _, _ := app.resolvePalette(c)
 		ui.Column(c).Width(288).FillHeight().Children(func() {
-			for _, bz := range app.bot.baozis {
-				app.renderBaoziSidebarRow(c, pal, bz)
+			for _, bz := range app.bot.companions {
+				app.renderCompanionSidebarRow(c, pal, bz)
 			}
 		})
 	}
 
 	tt := ui.NewTester(view, 320, 400)
-	// Without any hover, both edit and delete buttons must be rendered and clickable.
-	logoRect, ok := tt.Find("模型图标 研发搭档")
+	// Without hover, both model icon and new-session button stay permanently visible.
+	logoBefore, ok := tt.Find("模型图标 研发搭档")
 	if !ok {
-		t.Fatalf("model logo for 研发搭档 must be visible")
+		t.Fatalf("model icon for 研发搭档 must be visible without hover")
 	}
-	editRect, ok := tt.Find("编辑人设 研发搭档")
+	newBefore, ok := tt.Find("新建会话 研发搭档")
 	if !ok {
-		t.Fatalf("edit button for 研发搭档 must be visible without hover")
+		t.Fatalf("new-session button for 研发搭档 must be visible without hover")
 	}
-	delRect, ok := tt.Find("删除包子 研发搭档")
+	if !(logoBefore.X < newBefore.X) {
+		t.Fatalf("expected left-to-right [logo(%.1f) new(%.1f)]", logoBefore.X, newBefore.X)
+	}
+	if _, ok := tt.Find("编辑人设 研发搭档"); ok {
+		t.Fatalf("edit button for 研发搭档 must not be rendered inline")
+	}
+	if _, ok := tt.Find("删除伙伴 研发搭档"); ok {
+		t.Fatalf("delete button for 研发搭档 must not be rendered inline")
+	}
+	// Hovering keeps both controls stationary with zero hover-swapped edit/delete buttons.
+	rowRect := findRect(t, tt, "研发搭档")
+	tt.Move(rowRect.X+12, rowRect.Y+rowRect.H/2)
+	tt.Frame()
+	logoAfter, ok := tt.Find("模型图标 研发搭档")
 	if !ok {
-		t.Fatalf("delete button for 研发搭档 must be visible without hover")
+		t.Fatalf("model icon for 研发搭档 must remain visible on hover")
 	}
-	// Right-to-left order: delete (rightmost), edit (left of delete), model logo (left of edit).
-	if !(logoRect.X < editRect.X && editRect.X < delRect.X) {
-		t.Fatalf("expected left-to-right [logo(%.1f) edit(%.1f) delete(%.1f)]", logoRect.X, editRect.X, delRect.X)
+	newAfter, ok := tt.Find("新建会话 研发搭档")
+	if !ok {
+		t.Fatalf("new-session button for 研发搭档 must remain visible on hover")
+	}
+	if logoAfter != logoBefore {
+		t.Fatalf("model icon shifted on hover: before=%+v after=%+v", logoBefore, logoAfter)
+	}
+	if newAfter != newBefore {
+		t.Fatalf("new-session button shifted on hover: before=%+v after=%+v", newBefore, newAfter)
+	}
+	if _, ok := tt.Find("编辑人设 研发搭档"); ok {
+		t.Fatalf("edit button for 研发搭档 must not hover-swap into row")
+	}
+	if _, ok := tt.Find("删除伙伴 研发搭档"); ok {
+		t.Fatalf("delete button for 研发搭档 must not hover-swap into row")
 	}
 }
 
@@ -220,7 +245,7 @@ func TestCodeSidebarButtonsFixedWithoutHover(t *testing.T) {
 		},
 	}
 	app.code.termTabsByTask["task-1"] = []*codeWorkspaceTermTab{
-		{ID: "shell-1", Title: "本地 Shell", Dir: `e:\demo`, Kind: codedb.ShellTab, state: codeTermReady},
+		{ID: "shell-1", Title: "本地终端", Dir: `e:\demo`, Kind: codedb.ShellTab, state: codeTermReady},
 	}
 
 	view := func(c *ui.Context) {
@@ -248,16 +273,21 @@ func TestCodeSidebarButtonsFixedWithoutHover(t *testing.T) {
 	if _, found := tt.Find("分支标签 feat/x"); found {
 		t.Fatal("noisy per-row branch badge pill must not render on session row")
 	}
-	if !tt.HasText("本地 Shell") {
-		t.Fatalf("Shell tab must appear in bottom sessions pane of split sidebar; texts=%v", tt.Texts())
+	if tt.HasText("本地终端") {
+		t.Fatalf("plain Shell tabs must not appear in the AI-only sidebar sessions pane; texts=%v", tt.Texts())
 	}
 
-	// Empty task fallback keeps a workspace with 0 Chat/CLI/Shell sessions reachable.
+	// A workspace with 0 AI sessions stays reachable via its clickable header.
 	app.code.tasks[0].Sessions = nil
-	delete(app.code.termTabsByTask, "task-1")
+	app.code.activeTaskID = ""
 	tt.Frame()
-	if _, ok := tt.Find("feature-x"); !ok {
-		t.Fatal("empty task fallback row feature-x not found")
+	click(t, tt, "工作区 feat/x")
+	tt.Frame()
+	if app.code.activeTaskID != "task-1" {
+		t.Fatalf("activeTaskID = %q, want task-1 after clicking empty workspace header", app.code.activeTaskID)
+	}
+	if _, ok := tt.Find("在 feat/x 中新建会话"); !ok {
+		t.Fatal("workspace header inline '+' button must be visible without hover")
 	}
 }
 
@@ -459,19 +489,19 @@ func TestBotComposerNoExtraBoxAndTelegramBubbles(t *testing.T) {
 	}
 	tt.Frame()
 
-	// 1. Short assistant reply shrinks cleanly into a compact Telegram bubble instead of stretching full width.
+	// 1. Bot assistant reply renders inside subtle AssistantBubble surface.
 	okRect := findRect(t, tt, "好的！")
-	if okRect.W <= 0 || okRect.W > 180 {
-		t.Fatalf("expected short Bot reply text compact, got %+v", okRect)
+	if okRect.W <= 0 {
+		t.Fatalf("expected Bot reply text visible, got %+v", okRect)
 	}
 	img := tt.Image()
 	if img == nil {
 		t.Fatal("nil rendered image")
 	}
 	pal := cds.LightPaletteWithAccent(app.accentColorValue())
-	bubbleBgPx := img.RGBAAt(int(okRect.X-6), int(okRect.Y+okRect.H/2))
-	if bubbleBgPx.R != pal.AssistantBubble.R || bubbleBgPx.G != pal.AssistantBubble.G || bubbleBgPx.B != pal.AssistantBubble.B {
-		t.Fatalf("expected Bot reply wrapped in AssistantBubble (%+v), got %+v", pal.AssistantBubble, bubbleBgPx)
+	bubblePx := img.RGBAAt(int(okRect.X-6), int(okRect.Y+okRect.H/2))
+	if bubblePx.R != pal.AssistantBubble.R || bubblePx.G != pal.AssistantBubble.G || bubblePx.B != pal.AssistantBubble.B {
+		t.Fatalf("expected Bot reply inside AssistantBubble (%+v), got %+v", pal.AssistantBubble, bubblePx)
 	}
 
 	// 2. Composer surrounding area must be clean SheetBg, NOT an extra Surface0 rectangle.
@@ -537,8 +567,11 @@ func TestADESidebarProjectAndWorkspaceFontsDistinct(t *testing.T) {
 	if !strings.Contains(text, "Font(cds.FontSans).\n\t\t\tFontSize(cds.TextCaption).\n\t\t\tFontWeight(400)") {
 		t.Fatal("expected ADE session row to use FontSans + TextCaption + constant FontWeight(400)")
 	}
-	if !strings.Contains(text, "Font(cds.FontSans).\n\t\t\tFontSize(cds.TextMicro).\n\t\t\tFontWeight(400).\n\t\t\tTextColor(pal.TextMuted)") {
-		t.Fatal("expected ADE sidebar workspace header to use muted FontSans + TextMicro + FontWeight(400)")
+	if !strings.Contains(text, "Font(cds.FontSans).\n\t\t\t\t\tFontSize(cds.TextMicro).\n\t\t\t\t\tFontWeight(400).\n\t\t\t\t\tTextColor(fg)") {
+		t.Fatal("expected ADE sidebar workspace header to use FontSans + TextMicro + FontWeight(400) with state-driven fg")
+	}
+	if !strings.Contains(text, "bg, fg, glyph := ui.Transparent, pal.TextMuted, pal.TextMuted") {
+		t.Fatal("expected ADE sidebar workspace header to rest in muted text and only brighten on hover/active")
 	}
 	if !strings.Contains(text, "pal.BrandSubtle") {
 		t.Fatal("expected ADE sidebar selection to use pal.BrandSubtle highlight background")

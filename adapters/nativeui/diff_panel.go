@@ -18,9 +18,12 @@ import (
 
 const (
 	diffNarrowThresholdDIP = float32(720)
-	diffLineHeightRatio    = float32(1.6) // multiplier of font size (13 * 1.6 = 21 DIPs/line)
+	diffLineHeightRatio    = cds.LineHeightCode // multiplier of font size (13 * 1.55 ≈ 20 DIPs/line)
 	nonGitDirTooltip       = "非 git 目录"
 	diffDebounceWindow     = 250 * time.Millisecond
+	diffDefaultFileListPct = float32(24)
+	diffMinFileListPct     = float32(14)
+	diffMaxFileListPct     = float32(42)
 )
 
 // workspaceDiffState holds shared Git diff & main-pane file preview overlay state
@@ -39,6 +42,9 @@ type workspaceDiffState struct {
 	diffFileSeq       uint64
 	diffActivePath    string
 	diffRaw           string
+	diffRawLines      []string
+	diffRawLinesSrc   string
+	diffRawList       ui.ListState
 	diffHasPatch      bool
 	diffOldText       string
 	diffNewText       string
@@ -46,9 +52,10 @@ type workspaceDiffState struct {
 	diffExpandAll     bool
 	diffHunkIdx       int
 	diffState         editor.DiffState
-	diffLayoutManual  bool
-	diffManualLayout  editor.DiffLayout
-	fileTreeCollapsed bool
+	diffLayoutManual    bool
+	diffManualLayout    editor.DiffLayout
+	fileTreeCollapsed   bool
+	showHiddenDiffFiles bool
 
 	// Code workspace diff options & fast async/cached/virtualized state.
 	enableCodeADE         bool
@@ -66,6 +73,23 @@ type workspaceDiffState struct {
 	diffLastFetchKey      string
 	diffLastFetchAt       time.Time
 	diffFileList          ui.ListState
+	diffFileListPct       float32
+
+	// Per-frame render caches keyed by theme / buffer versions.
+	diffThemeValid     bool
+	diffThemeDark      bool
+	diffThemeAccent    string
+	diffTheme          *editor.Theme
+	diffSepValid       bool
+	diffSepDark        bool
+	diffSepAccent      string
+	diffSepFn          func(c *ui.Context, sep ui.Element, s *editor.DiffSeparator)
+	diffHunkCountValid bool
+	diffHunkOldBuf     *editor.Buffer
+	diffHunkNewBuf     *editor.Buffer
+	diffHunkOldVer     uint64
+	diffHunkNewVer     uint64
+	diffHunkCount      int
 
 	// Test observability / async test hook.
 	diffForceAsync bool
@@ -98,12 +122,17 @@ func (ds *workspaceDiffState) resetDiff() {
 	ds.diffChecking = false
 	ds.diffActivePath = ""
 	ds.diffRaw = ""
+	ds.diffRawLines = nil
+	ds.diffRawLinesSrc = ""
+	ds.diffRawList = ui.ListState{}
 	ds.diffHasPatch = false
 	ds.diffOldText = ""
 	ds.diffNewText = ""
 	ds.diffIsBinary = false
 	ds.diffHunkIdx = 0
-	ds.diffState = editor.DiffState{}
+	ds.diffHunkCountValid = false
+	ds.diffHunkCount = 0
+	ds.diffState = editor.DiffState{NoScrollbarMarks: true}
 	ds.diffFingerprint = ""
 	ds.diffHeadRef = ""
 	ds.diffBaseRef = ""
@@ -114,12 +143,81 @@ func (ds *workspaceDiffState) resetDiff() {
 	ds.diffFileInFlightKey = ""
 	ds.diffLastFetchKey = ""
 	ds.diffLastFetchAt = time.Time{}
+	ds.showHiddenDiffFiles = false
+}
+
+func isDiffEntryUnpreviewable(entry git.Entry, stats map[string]codediff.FileSummary) bool {
+	if entry.IsBinary {
+		return true
+	}
+	if st, ok := stats[entry.Path]; ok && st.IsBinary {
+		return true
+	}
+	return codediff.IsKnownUnpreviewableExt(entry.Path)
+}
+
+func partitionDiffEntries(entries []git.Entry, stats map[string]codediff.FileSummary) (previewable, hidden []git.Entry) {
+	for _, entry := range entries {
+		if isDiffEntryUnpreviewable(entry, stats) {
+			hidden = append(hidden, entry)
+		} else {
+			previewable = append(previewable, entry)
+		}
+	}
+	return previewable, hidden
+}
+
+func enrichDiffEntriesPreviewability(dir string, entries []git.Entry) []git.Entry {
+	if len(entries) == 0 {
+		return entries
+	}
+	out := make([]git.Entry, len(entries))
+	copy(out, entries)
+	for i := range out {
+		if !out[i].IsBinary && codediff.IsUnpreviewableFile(dir, out[i].Path, out[i].Status, false) {
+			out[i].IsBinary = true
+		}
+	}
+	return out
+}
+
+func splitDiffRawLines(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(trimmed, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSuffix(line, "\r")
+	}
+	return lines
+}
+
+func (ds *workspaceDiffState) syncDiffRawLines(raw string) {
+	if raw == "" {
+		ds.diffRawLines = nil
+		ds.diffRawLinesSrc = ""
+		ds.diffRawList = ui.ListState{}
+		return
+	}
+	if ds.diffRawLinesSrc == raw && ds.diffRawLines != nil {
+		return
+	}
+	ds.diffRawLines = splitDiffRawLines(raw)
+	ds.diffRawLinesSrc = raw
+	ds.diffRawList = ui.ListState{}
 }
 
 func (ds *workspaceDiffState) setActiveDiffData(relPath, raw, oldText, newText string, isBinary bool, pd *codediff.ParsedDiff) {
+	if relPath != "" && codediff.IsKnownUnpreviewableExt(relPath) {
+		isBinary = true
+		oldText = ""
+		newText = ""
+	}
 	changedPath := ds.diffActivePath != relPath
 	ds.diffActivePath = relPath
 	ds.diffRaw = raw
+	ds.syncDiffRawLines(raw)
 	ds.diffOldText = oldText
 	ds.diffNewText = newText
 	ds.diffIsBinary = isBinary
@@ -128,6 +226,7 @@ func (ds *workspaceDiffState) setActiveDiffData(relPath, raw, oldText, newText s
 	if changedPath {
 		ds.diffHunkIdx = 0
 	}
+	ds.diffHunkCountValid = false
 
 	if isBinary {
 		ds.diffHasPatch = false
@@ -304,6 +403,9 @@ func loadFilePayload(
 	plainBaseline *codediff.TurnBoundarySnapshot,
 	cache *codediff.DiffCache,
 ) fileDiffPayload {
+	if codediff.IsKnownUnpreviewableExt(relPath) {
+		return fileDiffPayload{isBinary: true}
+	}
 	pd, raw, patchErr := codediff.LoadParsedFileDiff(ctx, dir, scope, baseCommit, fingerprint, relPath, status, plainBaseline, cache)
 	if patchErr != nil {
 		return fileDiffPayload{err: patchErr}
@@ -314,6 +416,8 @@ func loadFilePayload(
 	}
 	if pd != nil && pd.Binary {
 		isBin = true
+		oldText = ""
+		newText = ""
 	}
 	return fileDiffPayload{
 		parsed:   pd,
@@ -400,10 +504,20 @@ func (ds *workspaceDiffState) fetchCodeDiff(a *App, dir string, loadFile, force 
 			return out
 		}
 		chosen := sum.Files[0]
+		picked := false
 		for _, f := range sum.Files {
 			if f.Path == wantPath {
 				chosen = f
+				picked = true
 				break
+			}
+		}
+		if !picked {
+			for _, f := range sum.Files {
+				if !f.IsBinary && !codediff.IsKnownUnpreviewableExt(f.Path) {
+					chosen = f
+					break
+				}
 			}
 		}
 		out.activePath = chosen.Path
@@ -433,7 +547,7 @@ func (ds *workspaceDiffState) fetchCodeDiff(a *App, dir string, loadFile, force 
 		entries := make([]git.Entry, 0, len(out.sum.Files))
 		stats := make(map[string]codediff.FileSummary, len(out.sum.Files))
 		for _, f := range out.sum.Files {
-			entries = append(entries, git.Entry{Path: f.Path, Status: f.Status})
+			entries = append(entries, git.Entry{Path: f.Path, Status: f.Status, IsBinary: f.IsBinary})
 			stats[f.Path] = f
 		}
 		ds.diffEntries = entries
@@ -481,15 +595,47 @@ func (ds *workspaceDiffState) selectCodeDiffFile(a *App, dir, relPath, status st
 	}
 	cache := ds.ensureCache()
 	if pd, raw, ok := cache.GetParsed(dir, scope, baseCommit, ds.diffFingerprint, relPath); ok {
-		fc, okC := cache.GetContents(dir, scope, baseCommit, ds.diffFingerprint, relPath)
-		if !okC {
-			oldText, newText, isBin, _ := codediff.LoadFileDiffContents(context.Background(), dir, scope, baseCommit, ds.diffFingerprint, relPath, status, ds.activePlainBaseline(a), cache)
-			fc = codediff.FileContents{OldText: oldText, NewText: newText, IsBinary: isBin}
-		}
 		ds.diffFileSeq++
+		seq := ds.diffFileSeq
 		ds.diffLoading = false
 		ds.diffErr = ""
-		ds.setActiveDiffData(relPath, raw, fc.OldText, fc.NewText, fc.IsBinary || pd.Binary, pd)
+		knownBin := codediff.IsKnownUnpreviewableExt(relPath) || pd.Binary
+		if knownBin {
+			ds.setActiveDiffData(relPath, raw, "", "", true, pd)
+			return
+		}
+		if fc, okC := cache.GetContents(dir, scope, baseCommit, ds.diffFingerprint, relPath); okC {
+			isBin := fc.IsBinary || knownBin
+			oldText, newText := fc.OldText, fc.NewText
+			if isBin {
+				oldText, newText = "", ""
+			}
+			ds.setActiveDiffData(relPath, raw, oldText, newText, isBin, pd)
+			return
+		}
+		// Serve the cached parsed patch immediately so switching files feels instant,
+		// then load full file contents asynchronously for context expansion without
+		// blocking the UI thread.
+		ds.setActiveDiffData(relPath, raw, "", "", false, pd)
+		fp := ds.diffFingerprint
+		plainBaseline := ds.activePlainBaseline(a)
+		if !ds.runAsync(a) {
+			oldText, newText, isBin, _ := codediff.LoadFileDiffContents(context.Background(), dir, scope, baseCommit, fp, relPath, status, plainBaseline, cache)
+			ds.setActiveDiffData(relPath, raw, oldText, newText, isBin || knownBin, pd)
+			return
+		}
+		go func() {
+			oldText, newText, isBin, err := codediff.LoadFileDiffContents(context.Background(), dir, scope, baseCommit, fp, relPath, status, plainBaseline, cache)
+			if err != nil {
+				return
+			}
+			ds.dispatchUI(a, func() {
+				if seq != ds.diffFileSeq || ds.diffActivePath != relPath || (stillActive != nil && !stillActive(dir)) {
+					return
+				}
+				ds.setActiveDiffData(relPath, raw, oldText, newText, isBin || knownBin, pd)
+			})
+		}()
 		return
 	}
 
@@ -587,10 +733,20 @@ func (ds *workspaceDiffState) fetchStatus(a *App, dir string, loadFile bool, sti
 			return
 		}
 		chosen := entries[0]
+		picked := false
 		for _, e := range entries {
 			if e.Path == ds.diffActivePath {
 				chosen = e
+				picked = true
 				break
+			}
+		}
+		if !picked {
+			for _, e := range entries {
+				if !isDiffEntryUnpreviewable(e, ds.diffFileStats) {
+					chosen = e
+					break
+				}
 			}
 		}
 		ds.loadFileDiffWithStatus(a, dir, chosen.Path, chosen.Status, stillActive)
@@ -598,12 +754,18 @@ func (ds *workspaceDiffState) fetchStatus(a *App, dir string, loadFile bool, sti
 
 	if !ds.runAsync(a) {
 		entries, err := a.deps.Git.Status(dir)
+		if err == nil {
+			entries = enrichDiffEntriesPreviewability(dir, entries)
+		}
 		applyStatus(entries, err)
 		return
 	}
 	gitSvc := a.deps.Git
 	go func() {
 		entries, err := gitSvc.Status(dir)
+		if err == nil {
+			entries = enrichDiffEntriesPreviewability(dir, entries)
+		}
 		ds.dispatchUI(a, func() {
 			if seq != ds.diffStatusSeq || (stillActive != nil && !stillActive(dir)) {
 				return
@@ -641,6 +803,9 @@ func (ds *workspaceDiffState) loadFileDiffWithStatus(a *App, dir, relPath, statu
 	}
 
 	compute := func() fileDiffPayload {
+		if codediff.IsKnownUnpreviewableExt(relPath) {
+			return fileDiffPayload{isBinary: true}
+		}
 		raw, err := a.deps.Git.Diff(dir, relPath)
 		if err != nil {
 			return fileDiffPayload{err: err}
@@ -649,6 +814,8 @@ func (ds *workspaceDiffState) loadFileDiffWithStatus(a *App, dir, relPath, statu
 		oldText, newText, isBin, _ := codediff.LoadFileDiffContents(context.Background(), dir, codediff.ScopeWorkingTree, "", "", relPath, status, nil, nil)
 		if pd != nil && pd.Binary {
 			isBin = true
+			oldText = ""
+			newText = ""
 		}
 		return fileDiffPayload{
 			parsed:   pd,
@@ -821,20 +988,94 @@ func (ds *workspaceDiffState) effectiveLayout(availMainWidth float32) editor.Dif
 	return editor.DiffSplit
 }
 
+func diffAddedColor(pal cds.Palette) ui.Color {
+	if pal.Dark {
+		return ui.Hex("#52b788")
+	}
+	return ui.Hex("#1f7a4c")
+}
+
+func diffDeletedColor(pal cds.Palette) ui.Color {
+	if pal.Dark {
+		return ui.Hex("#e07a7a")
+	}
+	return ui.Hex("#b83a3a")
+}
+
+func diffSplitPath(relPath string) (base, relDir string) {
+	base = filepath.Base(relPath)
+	d := filepath.ToSlash(filepath.Dir(relPath))
+	if d == "." || d == "/" {
+		return base, ""
+	}
+	return base, d
+}
+
+func (ds *workspaceDiffState) cachedEditorTheme(pal cds.Palette, uiTheme *ui.Theme, accentHex string) *editor.Theme {
+	if ds.diffThemeValid && ds.diffThemeDark == pal.Dark && ds.diffThemeAccent == accentHex && ds.diffTheme != nil {
+		return ds.diffTheme
+	}
+	th := cdsDiffEditorTheme(pal, uiTheme)
+	ds.diffThemeValid = true
+	ds.diffThemeDark = pal.Dark
+	ds.diffThemeAccent = accentHex
+	ds.diffTheme = th
+	return th
+}
+
+func (ds *workspaceDiffState) cachedSeparatorFn(pal cds.Palette, accentHex string) func(c *ui.Context, sep ui.Element, s *editor.DiffSeparator) {
+	if ds.diffSepValid && ds.diffSepDark == pal.Dark && ds.diffSepAccent == accentHex && ds.diffSepFn != nil {
+		return ds.diffSepFn
+	}
+	fn := renderCDSDiffSeparator(pal)
+	ds.diffSepValid = true
+	ds.diffSepDark = pal.Dark
+	ds.diffSepAccent = accentHex
+	ds.diffSepFn = fn
+	return fn
+}
+
+func (ds *workspaceDiffState) cachedHunkCount() int {
+	if !ds.diffHasPatch || ds.diffState.Old == nil || ds.diffState.New == nil {
+		ds.diffHunkCountValid = false
+		ds.diffHunkCount = 0
+		return 0
+	}
+	oldBuf := ds.diffState.Old
+	newBuf := ds.diffState.New
+	oldVer := oldBuf.Version()
+	newVer := newBuf.Version()
+	if ds.diffHunkCountValid &&
+		ds.diffHunkOldBuf == oldBuf &&
+		ds.diffHunkNewBuf == newBuf &&
+		ds.diffHunkOldVer == oldVer &&
+		ds.diffHunkNewVer == newVer {
+		return ds.diffHunkCount
+	}
+	count := len(ds.diffState.Hunks())
+	ds.diffHunkCountValid = true
+	ds.diffHunkOldBuf = oldBuf
+	ds.diffHunkNewBuf = newBuf
+	ds.diffHunkOldVer = oldVer
+	ds.diffHunkNewVer = newVer
+	ds.diffHunkCount = count
+	return count
+}
+
 func cdsDiffEditorTheme(pal cds.Palette, uiTheme *ui.Theme) *editor.Theme {
 	th := editor.DefaultTheme(uiTheme)
+	th.Background = pal.SheetBg
+	th.Added = diffAddedColor(pal)
+	th.Deleted = diffDeletedColor(pal)
+	th.Modified = pal.Brand
+	th.Text = pal.TextPrimary
+	th.LineNumber = pal.TextMuted.Alpha(0.72)
+	th.ActiveLineNumber = pal.TextPrimary
+	th.Cursor = pal.Brand
 	if pal.Dark {
-		th.Background = pal.Surface1
-		th.Text = pal.TextPrimary
-		th.LineNumber = pal.TextMuted.Alpha(0.72)
-		th.ActiveLineNumber = pal.TextPrimary
 		th.ActiveLine = ui.RGBA(255, 255, 255, 0.035)
 		th.Selection = pal.Brand.Alpha(0.24)
 		th.InactiveSelection = pal.Brand.Alpha(0.14)
-		th.Cursor = pal.Brand
-		th.Added = ui.Hex("#34d399")
-		th.Deleted = ui.Hex("#f87171")
-		th.Modified = pal.Brand
 		th.Tokens[editor.TokenKeyword].Color = ui.Hex("#e08b6e")
 		th.Tokens[editor.TokenOperator].Color = ui.Hex("#d4a373")
 		th.Tokens[editor.TokenType].Color = ui.Hex("#e5b567")
@@ -844,17 +1085,9 @@ func cdsDiffEditorTheme(pal cds.Palette, uiTheme *ui.Theme) *editor.Theme {
 		th.Tokens[editor.TokenComment].Color = pal.TextMuted.Alpha(0.85)
 		th.Tokens[editor.TokenProperty].Color = ui.Hex("#cbd5e1")
 	} else {
-		th.Background = pal.Surface2
-		th.Text = pal.TextPrimary
-		th.LineNumber = pal.TextMuted.Alpha(0.72)
-		th.ActiveLineNumber = pal.TextPrimary
 		th.ActiveLine = pal.SurfaceHover.Alpha(0.65)
 		th.Selection = pal.Brand.Alpha(0.18)
 		th.InactiveSelection = pal.Brand.Alpha(0.10)
-		th.Cursor = pal.Brand
-		th.Added = ui.Hex("#16a34a")
-		th.Deleted = ui.Hex("#dc2626")
-		th.Modified = pal.Brand
 		th.Tokens[editor.TokenKeyword].Color = ui.Hex("#a64b2a")
 		th.Tokens[editor.TokenOperator].Color = ui.Hex("#8c4a2f")
 		th.Tokens[editor.TokenType].Color = ui.Hex("#9a5b13")
@@ -875,16 +1108,15 @@ func renderCDSDiffSeparator(pal cds.Palette) func(c *ui.Context, sep ui.Element,
 				Grow(1).
 				AlignSelf(ui.Stretch).
 				AlignItems(ui.Center).
-				Gap(6).
-				Padding(0, 8).
-				Radius(cds.RadiusBtnXS).
-				Background(pal.Surface1).
-				Border(1, pal.Border)
+				Gap(cds.Space1).
+				Padding(0, cds.Space2).
+				Radius(cds.RadiusBtn).
+				Background(pal.Surface1)
 			bar.Children(func() {
 				if s.Lines == 0 {
 					ui.Text(c, s.Header).
 						Font(cds.FontMono).
-						FontSize(11).
+						FontSize(cds.TextBadge).
 						TextColor(pal.TextMuted).
 						SingleLine().
 						Shrink(1)
@@ -897,7 +1129,7 @@ func renderCDSDiffSeparator(pal cds.Palette) func(c *ui.Context, sep ui.Element,
 					fn()
 				}
 				iconAct := func(icon, tip string, fn func()) {
-					if cds.IconButtonSized(c, pal, icon, tip, 20, false).Clicked() {
+					if cds.IconButtonSized(c, pal, icon, tip, cds.ButtonHeightXS, false).Clicked() {
 						expand(fn)
 					}
 				}
@@ -914,15 +1146,18 @@ func renderCDSDiffSeparator(pal cds.Palette) func(c *ui.Context, sep ui.Element,
 				}
 				allBtn := ui.ButtonBase(c).
 					Key("expand-all").
-					Padding(2, 6).
-					Radius(4).
+					Height(cds.ButtonHeightXS).
+					Padding(0, cds.Space2).
+					Radius(cds.RadiusBtnXS).
+					Center().
 					Label(fmt.Sprintf("展开 %d 行未变更", s.Lines))
+				cds.InteractiveCursor(allBtn)
 				if allBtn.Hovered() {
 					allBtn.Background(pal.SurfaceHover)
 				}
 				allBtn.Children(func() {
 					ui.Text(c, fmt.Sprintf("展开 %d 行未变更", s.Lines)).
-						FontSize(11).
+						FontSize(cds.TextBadge).
 						TextColor(pal.TextMuted).
 						SingleLine()
 				})
@@ -949,475 +1184,733 @@ func (ds *workspaceDiffState) renderMainPane(
 		files.closePreview()
 	}
 	if files != nil && files.selectedPath != "" {
+		baseName, relDir := diffSplitPath(files.selectedPath)
 		previewRoot := ui.Column(c).
 			Key("main-file-preview").
 			Fill().
 			MinWidth(minWidth).
 			MinHeight(0).
+			Padding(cds.Space2).
+			Gap(cds.Space2).
 			Background(pal.SheetBg).
 			Label("文件预览")
 		cds.ApplyEnter(c, previewRoot, cds.MotionView)
 		previewRoot.Children(func() {
-				ui.Row(c).
-					FillWidth().
-					Height(cds.WorkspaceTabHeight).
-					Shrink(0).
-					Padding(0, cds.Space3).
-					Gap(cds.Space2).
-					AlignItems(ui.Center).
-					Justify(ui.SpaceBetween).
-					Background(pal.Surface1).
-					Children(func() {
-						ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Clip().Children(func() {
-							cds.FileTreeIcon(c, pal, filepath.Base(files.selectedPath), false, false, cds.IconSizeMD)
-							ui.Text(c, "文件 · "+files.selectedPath).
+			ui.Row(c).
+				FillWidth().
+				Height(cds.WorkspaceTabHeight).
+				Shrink(0).
+				Padding(0, cds.Space3).
+				Gap(cds.Space2).
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Radius(cds.RadiusPanel).
+				Background(pal.Surface1).
+				Children(func() {
+					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Clip().Tooltip(files.selectedPath).Children(func() {
+						cds.FileTreeIcon(c, pal, baseName, false, false, cds.IconSizeMD)
+						ui.Text(c, baseName).
+							FontSize(cds.TextCaption).
+							FontWeight(cds.WeightSemibold).
+							TextColor(pal.TextPrimary).
+							SingleLine().
+							Shrink(0).
+							Label("文件 · " + baseName)
+						if relDir != "" {
+							ui.Text(c, relDir).
 								Font(cds.FontMono).
-								FontSize(cds.TextCaption).
-								FontWeight(600).
-								TextColor(pal.TextPrimary).
+								FontSize(cds.TextBadge).
+								TextColor(pal.TextMuted).
 								SingleLine().
 								MinWidth(0).
 								Grow(1)
-						})
-						if !files.previewLoading && files.previewErr == "" && (a.workspace != cds.WorkspaceCode || a.activeCodeTask() != nil) {
-							if selection := files.previewEditor.Selection(); selection.Anchor != selection.Head {
-								if cds.IconButton(c, pal, "quote", "引用所选文件文本", false).KeepFocus().Clicked() {
-									a.quotePassage(c, files.previewEditor.SelectedText())
-									files.closePreview()
-									ds.showDiff = false
-								}
-							}
-						}
-						if cds.IconButtonSized(c, pal, "close", "关闭预览", cds.ButtonHeightXS, false).Clicked() {
-							files.closePreview()
-							ds.showDiff = false
 						}
 					})
-				cds.Divider(c, pal)
-				files.renderPreviewBody(c, pal)
-			})
+					if !files.previewLoading && files.previewErr == "" && (a.workspace != cds.WorkspaceCode || a.activeCodeTask() != nil) {
+						if selection := files.previewEditor.Selection(); selection.Anchor != selection.Head {
+							if cds.IconButtonSized(c, pal, "quote", "引用所选文件文本", cds.ButtonHeightXS, false).KeepFocus().Clicked() {
+								a.quotePassage(c, files.previewEditor.SelectedText())
+								files.closePreview()
+								ds.showDiff = false
+							}
+						}
+					}
+					if cds.IconButtonSized(c, pal, "close", "关闭预览", cds.ButtonHeightXS, false).Clicked() {
+						files.closePreview()
+						ds.showDiff = false
+					}
+				})
+			accentHex := cds.DefaultAccentHex
+			if a != nil {
+				accentHex = a.accentColorHex()
+			}
+			files.previewEditor.Theme = ds.cachedEditorTheme(pal, c.Theme(), accentHex)
+			ui.Column(c).
+				FillWidth().
+				Grow(1).
+				MinWidth(0).
+				MinHeight(0).
+				Radius(cds.RadiusPanel).
+				Border(1, pal.SheetBorder).
+				Background(pal.SheetBg).
+				Clip().
+				Children(func() {
+					files.renderPreviewBody(c, pal)
+				})
+		})
 		return
 	}
+
+	addColor := diffAddedColor(pal)
+	delColor := diffDeletedColor(pal)
 
 	diffRoot := ui.Column(c).
 		Key("main-diff-view").
 		Fill().
 		MinWidth(minWidth).
 		MinHeight(0).
+		Padding(cds.Space2).
+		Gap(cds.Space2).
 		Background(pal.SheetBg).
 		Label("变更视图")
 	cds.ApplyEnter(c, diffRoot, cds.MotionView)
 	diffRoot.Children(func() {
-			if dir == "" {
-				ui.Column(c).Fill().Center().Padding(cds.Space4).Children(func() {
-					ui.Text(c, emptyDirMsg).FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-				})
-				return
+		if dir == "" {
+			ui.Column(c).Fill().Center().Padding(cds.Space4).Children(func() {
+				ui.Text(c, emptyDirMsg).FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+			})
+			return
+		}
+		if (ds.diffProject != dir || (len(ds.diffEntries) > 0 && ds.diffActivePath == "")) && !ds.diffLoading && !ds.diffChecking {
+			ds.loadDiff(a, dir, stillActive)
+		}
+
+		// Fallback for synthetic raw patches injected directly in tests.
+		if ds.diffRaw != "" && (ds.diffParsed == nil || ds.diffParsedRaw != ds.diffRaw || (ds.diffState.Old == nil && ds.diffState.New == nil && !ds.diffIsBinary)) {
+			pd := ds.diffParsed
+			if pd == nil || ds.diffParsedRaw != ds.diffRaw {
+				pd = codediff.ParseUnifiedDiff(ds.diffActivePath, ds.diffRaw, codediff.DefaultMaxDiffLines, codediff.DefaultMaxLineRunes)
 			}
-			if (ds.diffProject != dir || (len(ds.diffEntries) > 0 && ds.diffActivePath == "")) && !ds.diffLoading && !ds.diffChecking {
-				ds.loadDiff(a, dir, stillActive)
-			}
+			ds.setActiveDiffData(ds.diffActivePath, ds.diffRaw, ds.diffOldText, ds.diffNewText, pd.Binary, pd)
+		}
 
-			// Fallback for synthetic raw patches injected directly in tests.
-			if ds.diffRaw != "" && (ds.diffParsed == nil || ds.diffParsedRaw != ds.diffRaw || (ds.diffState.Old == nil && ds.diffState.New == nil && !ds.diffIsBinary)) {
-				pd := ds.diffParsed
-				if pd == nil || ds.diffParsedRaw != ds.diffRaw {
-					pd = codediff.ParseUnifiedDiff(ds.diffActivePath, ds.diffRaw, codediff.DefaultMaxDiffLines, codediff.DefaultMaxLineRunes)
-				}
-				ds.setActiveDiffData(ds.diffActivePath, ds.diffRaw, ds.diffOldText, ds.diffNewText, pd.Binary, pd)
-			}
-
-			layout := ds.effectiveLayout(availMainWidth)
-			canRevert := !ds.diffIsBinary && ds.diffScope != codediff.ScopeTaskBaseline && ds.diffState.Old != nil && ds.diffState.New != nil
-			ds.diffState.Layout = layout
-			ds.diffState.Inline = editor.DiffInlineWord
-			ds.diffState.Indicators = editor.DiffBars
-			ds.diffState.ContextLines = 3
-			ds.diffState.ExpandUnchanged = ds.diffExpandAll
-			ds.diffState.Font = ui.Font{Family: cds.FontMono, Size: cds.TextCaption}
-			ds.diffState.LineHeight = diffLineHeightRatio
-			ds.diffState.Theme = cdsDiffEditorTheme(pal, c.Theme())
-			ds.diffState.RenderSeparator = renderCDSDiffSeparator(pal)
-			ds.diffState.HunkActions = canRevert
-			if canRevert {
-				ds.diffState.RenderHunkActions = func(ctx *ui.Context, bar ui.Element, act *editor.DiffHunkActions) {
-					bar.Row().Gap(4).Padding(2, 4).Radius(cds.RadiusBtnXS).Background(pal.Surface2).Border(1, pal.Border).Shadow(0, 2, 6, 0, pal.ShadowSM)
-					bar.Children(func() {
-						btn := cds.IconButtonSized(ctx, pal, "undo", "撤销此变更块", 22, false).
-							Key(fmt.Sprintf("revert-hunk-%d", act.Index))
-						if btn.Clicked() {
-							ds.revertDiffHunk(a, dir, act, stillActive)
-						}
-					})
-				}
-			} else {
-				ds.diffState.RenderHunkActions = nil
-			}
-
-			var hunks []editor.DiffHunk
-			if ds.diffHasPatch && ds.diffState.Old != nil && ds.diffState.New != nil {
-				hunks = ds.diffState.Hunks()
-				if len(hunks) > 0 && (ds.diffHunkIdx < 0 || ds.diffHunkIdx >= len(hunks)) {
-					ds.diffHunkIdx = 0
-				}
-			}
-
-			layoutIcon, layoutLabel := "unified", "切换单栏"
-			if layout == editor.DiffUnified {
-				layoutIcon, layoutLabel = "split", "切换分栏"
-			}
-
-			ui.Row(c).
-				FillWidth().
-				Shrink(0).
-				Height(40).
-				Padding(0, cds.Space3).
-				Gap(cds.Space2).
-				AlignItems(ui.Center).
-				Justify(ui.SpaceBetween).
-				Background(pal.Surface1).
-				Children(func() {
-					banner := ds.diffActivePath
-					if banner == "" && len(ds.diffEntries) > 0 {
-						banner = ds.diffEntries[0].Path
-					}
-					if banner == "" {
-						if ds.allowNonGit && ds.diffNotGit {
-							banner = "非 Git 目录"
-						} else {
-							banner = "暂无变更"
-						}
-					}
-					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Clip().Children(func() {
-						if ds.diffActivePath != "" {
-							cds.FileTreeIcon(c, pal, filepath.Base(ds.diffActivePath), false, false, cds.IconSizeMD)
-						} else {
-							cds.IconView(c, "file", cds.IconSizeSM, pal.TextMuted)
-						}
-						ui.Text(c, banner).
-							Font(cds.FontMono).
-							FontSize(cds.TextCaption).
-							FontWeight(600).
-							TextColor(pal.TextPrimary).
-							SingleLine().
-							MinWidth(0)
-						addCount, delCount := 0, 0
-						if st, ok := ds.diffFileStats[ds.diffActivePath]; ok {
-							addCount, delCount = st.Additions, st.Deletions
-						} else if ds.diffParsed != nil {
-							addCount, delCount = ds.diffParsed.Additions, ds.diffParsed.Deletions
-						}
-						if addCount > 0 || delCount > 0 {
-							ui.Row(c).
-								Shrink(0).
-								AlignItems(ui.Center).
-								Gap(5).
-								Padding(2, 7).
-								Radius(cds.RadiusPill).
-								Background(pal.Surface2).
-								Border(1, pal.Border).
-								Children(func() {
-									if addCount > 0 {
-										ui.Text(c, fmt.Sprintf("+%d", addCount)).
-											Font(cds.FontMono).
-											FontSize(11).
-											FontWeight(600).
-											TextColor(pal.Success).
-											SingleLine()
-									}
-									if delCount > 0 {
-										ui.Text(c, fmt.Sprintf("-%d", delCount)).
-											Font(cds.FontMono).
-											FontSize(11).
-											FontWeight(600).
-											TextColor(pal.Danger).
-											SingleLine()
-									}
-								})
-						}
-						if ds.allowNonGit && ds.diffNotGit {
-							cds.Badge(c, pal, "非 Git", cds.ToneNeutral)
-						}
-					})
-
-					ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space1).Children(func() {
-						if ds.canCompareBranch(a) {
-							cds.SegmentedTrack(c, pal, func() {
-								for _, sc := range []struct {
-									scope codediff.DiffScope
-									label string
-								}{
-									{codediff.ScopeWorkingTree, "工作区"},
-									{codediff.ScopeTaskBaseline, "分支"},
-								} {
-									c.Key("diff-scope-" + string(sc.scope))
-									active := ds.diffScope == sc.scope || (ds.diffScope == "" && sc.scope == codediff.ScopeWorkingTree)
-									if cds.SegmentedOption(c, pal, sc.label, active, false).Clicked() && ds.diffScope != sc.scope {
-										ds.diffScope = sc.scope
-										ds.fetchCodeDiff(a, dir, true, true, stillActive)
-									}
-								}
-							})
-						}
-						if len(hunks) > 0 {
-							ui.Row(c).
-								Shrink(0).
-								AlignItems(ui.Center).
-								Gap(2).
-								Padding(0, 4).
-								Radius(cds.RadiusBtnSM).
-								Background(pal.Surface0).
-								Border(1, pal.Border).
-								Children(func() {
-									if cds.IconButtonSized(c, pal, "chevron-up", "上一处变更", 22, false).Clicked() {
-										ds.diffHunkIdx = (ds.diffHunkIdx - 1 + len(hunks)) % len(hunks)
-										ds.diffState.GoToHunk(ds.diffHunkIdx)
-									}
-									ui.Text(c, fmt.Sprintf("%d/%d", ds.diffHunkIdx+1, len(hunks))).
-										Font(cds.FontMono).
-										FontSize(cds.TextMicro).
-										FontFeatures("tnum").
-										TextColor(pal.TextMuted).
-										Padding(0, 2).
-										SingleLine().
-										Shrink(0)
-									if cds.IconButtonSized(c, pal, "chevron-down", "下一处变更", 22, false).Clicked() {
-										ds.diffHunkIdx = (ds.diffHunkIdx + 1) % len(hunks)
-										ds.diffState.GoToHunk(ds.diffHunkIdx)
-									}
-								})
-							expandIcon, expandLabel := "unfold", "展开全部"
-							if ds.diffExpandAll {
-								expandIcon, expandLabel = "fold", "折叠上下文"
-							}
-							if cds.IconButtonSized(c, pal, expandIcon, expandLabel, 26, ds.diffExpandAll).Clicked() {
-								ds.diffExpandAll = !ds.diffExpandAll
-								if ds.diffExpandAll {
-									ds.diffState.ExpandAll()
-								} else {
-									ds.diffState.CollapseAll()
-								}
-							}
-						}
-						if len(ds.diffEntries) > 1 {
-							treeLabel := "折叠文件列表"
-							if ds.fileTreeCollapsed {
-								treeLabel = "展开文件列表"
-							}
-							if cds.IconButtonSized(c, pal, "sidebar", treeLabel, 26, !ds.fileTreeCollapsed).Clicked() {
-								ds.fileTreeCollapsed = !ds.fileTreeCollapsed
-							}
-						}
-						if cds.IconButtonSized(c, pal, layoutIcon, layoutLabel, 26, false).Clicked() {
-							ds.diffLayoutManual = true
-							if layout == editor.DiffUnified {
-								ds.diffManualLayout = editor.DiffSplit
-							} else {
-								ds.diffManualLayout = editor.DiffUnified
-							}
-						}
-						if cds.IconButtonSized(c, pal, "refresh", "刷新变更", 26, ds.diffLoading).Clicked() {
-							ds.loadDiff(a, dir, stillActive)
-						}
-						if cds.IconButtonSized(c, pal, "close", "返回对话", 26, false).Clicked() {
-							ds.showDiff = false
-						}
-					})
-				})
-
-			cds.Divider(c, pal)
-
-			if ds.diffLoading && len(ds.diffEntries) == 0 {
-				ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Children(func() {
-					ui.Text(c, "正在加载变更…").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-				})
-				return
-			}
-			if ds.diffErr != "" {
-				ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
-					cds.BoundedStatusBanner(c, pal, "读取变更失败："+ds.diffErr, cds.ToneDanger, 160)
-					if cds.IconButton(c, pal, "refresh", "重试", false).Shrink(0).Clicked() {
-						ds.loadDiff(a, dir, stillActive)
+		accentHex := cds.DefaultAccentHex
+		if a != nil {
+			accentHex = a.accentColorHex()
+		}
+		layout := ds.effectiveLayout(availMainWidth)
+		canRevert := !ds.diffIsBinary && ds.diffScope != codediff.ScopeTaskBaseline && ds.diffState.Old != nil && ds.diffState.New != nil
+		ds.diffState.Layout = layout
+		ds.diffState.Inline = editor.DiffInlineWord
+		ds.diffState.Indicators = editor.DiffClassic
+		ds.diffState.NoScrollbarMarks = true
+		ds.diffState.ContextLines = 3
+		ds.diffState.ExpandUnchanged = ds.diffExpandAll
+		ds.diffState.Font = ui.Font{Family: cds.FontMono, Size: cds.TextCode}
+		ds.diffState.LineHeight = diffLineHeightRatio
+		ds.diffState.Theme = ds.cachedEditorTheme(pal, c.Theme(), accentHex)
+		ds.diffState.RenderSeparator = ds.cachedSeparatorFn(pal, accentHex)
+		ds.diffState.HunkActions = canRevert
+		if canRevert {
+			ds.diffState.RenderHunkActions = func(ctx *ui.Context, bar ui.Element, act *editor.DiffHunkActions) {
+				bar.Row().Gap(cds.Space1).Padding(2, cds.Space1).Radius(cds.RadiusBtnSM).Background(pal.Surface2).Shadow(0, 2, 6, 0, pal.ShadowSM)
+				bar.Children(func() {
+					btn := cds.IconButtonSized(ctx, pal, "undo", "撤销此变更块", cds.ButtonHeightXS, false).
+						Key(fmt.Sprintf("revert-hunk-%d", act.Index))
+					if btn.Clicked() {
+						ds.revertDiffHunk(a, dir, act, stillActive)
 					}
 				})
-				return
 			}
-			if len(ds.diffEntries) == 0 {
-				ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Children(func() {
-					ui.Text(c, "当前工作区没有未提交的变更").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-				})
-				return
-			}
+		} else {
+			ds.diffState.RenderHunkActions = nil
+		}
 
-			renderViewer := func(fillWidth bool) {
-				viewerBg := pal.SheetBg
-				col := ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Background(viewerBg)
-				if fillWidth {
-					col.FillWidth()
+		hunkCount := ds.cachedHunkCount()
+		if hunkCount > 0 && (ds.diffHunkIdx < 0 || ds.diffHunkIdx >= hunkCount) {
+			ds.diffHunkIdx = 0
+		}
+
+		layoutIcon, layoutLabel := "unified", "切换单栏"
+		if layout == editor.DiffUnified {
+			layoutIcon, layoutLabel = "split", "切换分栏"
+		}
+
+		previewableEntries, hiddenEntries := partitionDiffEntries(ds.diffEntries, ds.diffFileStats)
+		showFileTreeToggle := len(previewableEntries) > 1 || len(hiddenEntries) > 0
+
+		ui.Row(c).
+			FillWidth().
+			Shrink(0).
+			Height(40).
+			Padding(0, cds.Space3).
+			Gap(cds.Space2).
+			AlignItems(ui.Center).
+			Justify(ui.SpaceBetween).
+			Radius(cds.RadiusPanel).
+			Background(pal.Surface1).
+			Children(func() {
+				bannerPath := ds.diffActivePath
+				if bannerPath == "" {
+					if len(previewableEntries) > 0 {
+						bannerPath = previewableEntries[0].Path
+					} else if len(ds.diffEntries) > 0 {
+						bannerPath = ds.diffEntries[0].Path
+					}
+				}
+				bannerTitle := ""
+				bannerDir := ""
+				if bannerPath != "" {
+					bannerTitle, bannerDir = diffSplitPath(bannerPath)
+				} else if ds.allowNonGit && ds.diffNotGit {
+					bannerTitle = "非 Git 目录"
 				} else {
-					col.FillHeight()
+					bannerTitle = "暂无变更"
 				}
-				col.Children(func() {
-					if ds.diffLoading && ds.diffState.Old == nil && ds.diffState.New == nil {
-						ui.Column(c).Fill().Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
-							cds.Spinner(c, pal, cds.IconSizeMD, pal.Brand)
-						})
-						return
-					}
-					if ds.diffIsBinary {
-						ui.Column(c).Fill().Center().Padding(cds.Space4).Children(func() {
-							ui.Text(c, "二进制文件").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-						})
-						return
-					}
-					if ds.diffHasPatch && ds.diffState.Old != nil && ds.diffState.New != nil {
-						editor.DiffView(c, &ds.diffState).Fill()
-						return
-					}
-					ui.Column(c).Fill().Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
-						ui.Text(c, "暂无差异").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-						if ds.diffRaw != "" {
-							ui.Scroll(c).FillWidth().Grow(1).Padding(cds.Space2).Children(func() {
-								ui.Text(c, ds.diffRaw).Font(cds.FontMono).FontSize(cds.TextCaption).TextColor(pal.TextSecondary)
-							})
-						}
-					})
-				})
-			}
-
-			if len(ds.diffEntries) <= 1 || ds.fileTreeCollapsed {
-				renderViewer(true)
-				return
-			}
-
-			ui.Row(c).FillWidth().Grow(1).MinHeight(0).MinWidth(0).Children(func() {
-				entries := ds.diffEntries
-				ds.diffFileList.Key = func(i int) any {
-					if i >= 0 && i < len(entries) {
-						return entries[i].Path
-					}
-					return i
+				titleRow := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Clip()
+				if bannerPath != "" {
+					titleRow.Tooltip(bannerPath)
 				}
-				ui.List(c, &ds.diffFileList, len(entries), func(i int) {
-					entry := entries[i]
-					active := entry.Path == ds.diffActivePath
-					btn := ui.ButtonBase(c).
-						FillWidth().
-						Height(28).
-						Padding(0, 8).
-						Radius(5).
-						Justify(ui.Start).
-						AlignItems(ui.Center).
-						Gap(cds.Space1).
-						Label(entry.Path).
-						Checked(active)
-					cds.InteractiveCursor(btn)
-
-					bg := ui.Transparent
-					fg := pal.TextSecondary
-					switch {
-					case active:
-						bg = pal.BrandSubtle
-						fg = pal.TextPrimary
-					case btn.Pressed():
-						bg = pal.SurfacePressed
-						fg = pal.TextPrimary
-					case btn.Hovered():
-						bg = pal.SurfaceHover
-						fg = pal.TextPrimary
+				titleRow.Children(func() {
+					if ds.diffActivePath != "" {
+						cds.FileTreeIcon(c, pal, filepath.Base(ds.diffActivePath), false, false, cds.IconSizeMD)
+					} else {
+						cds.IconView(c, "file", cds.IconSizeSM, pal.TextMuted)
 					}
-					btn.Background(bg).Transition(cds.ColorTransition(c))
-					relPath := entry.Path
-					absPath := relPath
-					if dir != "" && !filepath.IsAbs(relPath) {
-						absPath = filepath.Join(dir, filepath.FromSlash(relPath))
-					}
-					btn.ContextMenu(func(m *ui.Menu) {
-						if m.Item("复制相对路径").Chosen() {
-							c.WriteClipboard(relPath)
-							a.Notify("已复制相对路径")
-						}
-						if m.Item("复制绝对路径").Chosen() {
-							c.WriteClipboard(absPath)
-							a.Notify("已复制绝对路径")
-						}
-						if files != nil && dir != "" {
-							m.Separator()
-							if m.Item("打开文件预览").Chosen() {
-								ds.showDiff = false
-								files.openPreview(a, dir, relPath, stillActive)
-							}
-						}
-					})
-					btn.Children(func() {
-						cds.FileTreeIcon(c, pal, filepath.Base(entry.Path), false, false, cds.IconSizeMD)
-						ui.Text(c, entry.Path).
+					ui.Text(c, bannerTitle).
+						FontSize(cds.TextCaption).
+						FontWeight(cds.WeightSemibold).
+						TextColor(pal.TextPrimary).
+						SingleLine().
+						Shrink(0)
+					if bannerDir != "" {
+						ui.Text(c, bannerDir).
 							Font(cds.FontMono).
-							FontSize(cds.TextMicro).
-							FontWeight(400).
-							TextColor(fg).
+							FontSize(cds.TextBadge).
+							TextColor(pal.TextMuted).
 							SingleLine().
 							MinWidth(0).
-							Grow(1)
-						if st, ok := ds.diffFileStats[entry.Path]; ok && (st.Additions > 0 || st.Deletions > 0) {
-							ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(3).Children(func() {
-								if st.Additions > 0 {
-									ui.Text(c, fmt.Sprintf("+%d", st.Additions)).
+							Shrink(1)
+					}
+					addCount, delCount := 0, 0
+					if st, ok := ds.diffFileStats[ds.diffActivePath]; ok {
+						addCount, delCount = st.Additions, st.Deletions
+					} else if ds.diffParsed != nil {
+						addCount, delCount = ds.diffParsed.Additions, ds.diffParsed.Deletions
+					}
+					if addCount > 0 || delCount > 0 {
+						ui.Row(c).
+							Shrink(0).
+							AlignItems(ui.Center).
+							Gap(5).
+							Padding(2, cds.Space2).
+							Radius(cds.RadiusBtn).
+							Background(pal.Surface2).
+							Children(func() {
+								if addCount > 0 {
+									ui.Text(c, fmt.Sprintf("+%d", addCount)).
 										Font(cds.FontMono).
-										FontSize(11).
-										TextColor(pal.Success).
+										FontSize(cds.TextBadge).
+										FontWeight(cds.WeightSemibold).
+										FontFeatures("tnum").
+										TextColor(addColor).
 										SingleLine()
 								}
-								if st.Deletions > 0 {
-									ui.Text(c, fmt.Sprintf("-%d", st.Deletions)).
+								if delCount > 0 {
+									ui.Text(c, fmt.Sprintf("-%d", delCount)).
 										Font(cds.FontMono).
-										FontSize(11).
-										TextColor(pal.Danger).
+										FontSize(cds.TextBadge).
+										FontWeight(cds.WeightSemibold).
+										FontFeatures("tnum").
+										TextColor(delColor).
 										SingleLine()
 								}
 							})
+					}
+					if ds.allowNonGit && ds.diffNotGit {
+						cds.Badge(c, pal, "非 Git", cds.ToneNeutral)
+					}
+				})
+
+				ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space1).Children(func() {
+					if ds.canCompareBranch(a) {
+						cds.SegmentedTrack(c, pal, func() {
+							for _, sc := range []struct {
+								scope codediff.DiffScope
+								label string
+							}{
+								{codediff.ScopeWorkingTree, "工作区"},
+								{codediff.ScopeTaskBaseline, "分支"},
+							} {
+								c.Key("diff-scope-" + string(sc.scope))
+								active := ds.diffScope == sc.scope || (ds.diffScope == "" && sc.scope == codediff.ScopeWorkingTree)
+								if cds.SegmentedOption(c, pal, sc.label, active, false).Clicked() && ds.diffScope != sc.scope {
+									ds.diffScope = sc.scope
+									ds.fetchCodeDiff(a, dir, true, true, stillActive)
+								}
+							}
+						})
+					}
+					if hunkCount > 0 {
+						ui.Row(c).
+							Shrink(0).
+							AlignItems(ui.Center).
+							Gap(2).
+							Padding(2, cds.Space1).
+							Radius(cds.RadiusBtnSM).
+							Background(pal.Surface0).
+							Children(func() {
+								if cds.IconButtonSized(c, pal, "chevron-up", "上一处变更", cds.ButtonHeightXS, false).Clicked() {
+									ds.diffHunkIdx = (ds.diffHunkIdx - 1 + hunkCount) % hunkCount
+									ds.diffState.GoToHunk(ds.diffHunkIdx)
+								}
+								ui.Text(c, fmt.Sprintf("%d/%d", ds.diffHunkIdx+1, hunkCount)).
+									Font(cds.FontMono).
+									FontSize(cds.TextMicro).
+									FontFeatures("tnum").
+									TextColor(pal.TextMuted).
+									Padding(0, cds.Space1).
+									SingleLine().
+									Shrink(0)
+								if cds.IconButtonSized(c, pal, "chevron-down", "下一处变更", cds.ButtonHeightXS, false).Clicked() {
+									ds.diffHunkIdx = (ds.diffHunkIdx + 1) % hunkCount
+									ds.diffState.GoToHunk(ds.diffHunkIdx)
+								}
+							})
+						expandIcon, expandLabel := "unfold", "展开全部"
+						if ds.diffExpandAll {
+							expandIcon, expandLabel = "fold", "折叠上下文"
 						}
-						letter, letterColor, _ := diffStatusBadge(pal, entry.Status)
-						ui.Text(c, letter).
-							Width(12).
-							Font(cds.FontMono).
-							FontSize(11).
-							FontWeight(700).
-							TextColor(letterColor).
-							SingleLine().
-							Shrink(0)
-					})
-					if btn.Clicked() {
-						if ds.enableCodeADE {
-							ds.selectCodeDiffFile(a, dir, entry.Path, entry.Status, stillActive)
-						} else {
-							ds.loadFileDiffWithStatus(a, dir, entry.Path, entry.Status, stillActive)
+						if cds.IconButtonSized(c, pal, expandIcon, expandLabel, cds.ButtonHeightSM, ds.diffExpandAll).Clicked() {
+							ds.diffExpandAll = !ds.diffExpandAll
+							if ds.diffExpandAll {
+								ds.diffState.ExpandAll()
+							} else {
+								ds.diffState.CollapseAll()
+							}
 						}
 					}
-				}).
-					Width(228).
-					FillHeight().
-					Shrink(0).
-					Padding(cds.Space1).
-					Background(pal.Surface1).
-					BorderWidth(0, 1, 0, 0).
-					BorderColor(pal.Border)
-
-				renderViewer(false)
+					if showFileTreeToggle {
+						treeLabel := "折叠文件列表"
+						if ds.fileTreeCollapsed {
+							treeLabel = "展开文件列表"
+						}
+						if cds.IconButtonSized(c, pal, "sidebar", treeLabel, cds.ButtonHeightSM, !ds.fileTreeCollapsed).Clicked() {
+							ds.fileTreeCollapsed = !ds.fileTreeCollapsed
+						}
+					}
+					if cds.IconButtonSized(c, pal, layoutIcon, layoutLabel, cds.ButtonHeightSM, false).Clicked() {
+						ds.diffLayoutManual = true
+						if layout == editor.DiffUnified {
+							ds.diffManualLayout = editor.DiffSplit
+						} else {
+							ds.diffManualLayout = editor.DiffUnified
+						}
+					}
+					if cds.IconButtonSized(c, pal, "refresh", "刷新变更", cds.ButtonHeightSM, ds.diffLoading).Clicked() {
+						ds.loadDiff(a, dir, stillActive)
+					}
+					if cds.IconButtonSized(c, pal, "close", "返回对话", cds.ButtonHeightSM, false).Clicked() {
+						ds.showDiff = false
+					}
+				})
 			})
+
+		if ds.diffLoading && len(ds.diffEntries) == 0 {
+			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Children(func() {
+				ui.Text(c, "正在加载变更…").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+			})
+			return
+		}
+		if ds.diffErr != "" {
+			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
+				cds.BoundedStatusBanner(c, pal, "读取变更失败："+ds.diffErr, cds.ToneDanger, 160)
+				if cds.IconButton(c, pal, "refresh", "重试", false).Shrink(0).Clicked() {
+					ds.loadDiff(a, dir, stillActive)
+				}
+			})
+			return
+		}
+		if len(ds.diffEntries) == 0 {
+			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Children(func() {
+				ui.Text(c, "当前工作区没有未提交的变更").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+			})
+			return
+		}
+
+		renderViewer := func() {
+			col := ui.Column(c).
+				Fill().
+				MinWidth(0).
+				MinHeight(0).
+				Radius(cds.RadiusPanel).
+				Border(1, pal.SheetBorder).
+				Background(pal.SheetBg).
+				Clip()
+			col.Children(func() {
+				if ds.diffLoading && ds.diffState.Old == nil && ds.diffState.New == nil {
+					ui.Column(c).Fill().Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
+						cds.Spinner(c, pal, cds.IconSizeMD, pal.Brand)
+					})
+					return
+				}
+				if ds.diffIsBinary {
+					ui.Column(c).Fill().Center().Padding(cds.Space4).Children(func() {
+						ui.Text(c, "二进制文件").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+					})
+					return
+				}
+				if ds.diffHasPatch && ds.diffState.Old != nil && ds.diffState.New != nil {
+					editor.DiffView(c, &ds.diffState).Fill()
+					return
+				}
+				if ds.diffRaw != "" {
+					ds.syncDiffRawLines(ds.diffRaw)
+					lines := ds.diffRawLines
+					ds.diffRawList.Key = func(i int) any { return i }
+					tintAlpha := float32(0.08)
+					if pal.Dark {
+						tintAlpha = 0.12
+					}
+					ui.Column(c).Fill().Padding(cds.Space2).Gap(cds.Space1).Children(func() {
+						ui.Text(c, fmt.Sprintf("原始补丁视图（%d 行）", len(lines))).
+							FontSize(cds.TextMicro).
+							TextColor(pal.TextMuted).
+							Padding(0, cds.Space2).
+							Shrink(0)
+						ui.List(c, &ds.diffRawList, len(lines), func(i int) {
+							line := lines[i]
+							prefix := ""
+							body := line
+							prefixColor := pal.TextMuted
+							bodyColor := pal.TextPrimary
+							bg := ui.Transparent
+							switch {
+							case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
+								bodyColor = pal.TextMuted
+							case strings.HasPrefix(line, "@@"):
+								bodyColor = pal.TextMuted
+								bg = pal.Surface1
+							case strings.HasPrefix(line, "+"):
+								prefix = "+"
+								body = line[1:]
+								prefixColor = addColor
+								bg = addColor.Alpha(tintAlpha)
+							case strings.HasPrefix(line, "-"):
+								prefix = "-"
+								body = line[1:]
+								prefixColor = delColor
+								bg = delColor.Alpha(tintAlpha)
+							}
+							ui.Row(c).
+								FillWidth().
+								MinHeight(20).
+								Padding(1, cds.Space2).
+								Background(bg).
+								Children(func() {
+									if prefix != "" {
+										ui.Text(c, prefix).
+											Font(cds.FontMono).
+											FontSize(cds.TextCode).
+											FontWeight(cds.WeightSemibold).
+											LineHeight(diffLineHeightRatio).
+											TextColor(prefixColor).
+											SingleLine().
+											Shrink(0)
+									}
+									ui.Text(c, body).
+										Font(cds.FontMono).
+										FontSize(cds.TextCode).
+										LineHeight(diffLineHeightRatio).
+										TextColor(bodyColor).
+										SingleLine()
+								})
+						}).
+							FillWidth().
+							Grow(1).
+							MinHeight(0)
+					})
+					return
+				}
+				ui.Column(c).Fill().Center().Padding(cds.Space4).Children(func() {
+					ui.Text(c, "暂无差异").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+				})
+			})
+		}
+
+		if !showFileTreeToggle || ds.fileTreeCollapsed {
+			ui.Box(c).FillWidth().Grow(1).MinWidth(0).MinHeight(0).Children(renderViewer)
+			return
+		}
+
+		if ds.diffFileListPct <= 0 {
+			ds.diffFileListPct = diffDefaultFileListPct
+		}
+		ds.diffFileListPct = min(max(ds.diffFileListPct, diffMinFileListPct), diffMaxFileListPct)
+
+		totalAdd, totalDel := 0, 0
+		for _, entry := range previewableEntries {
+			if st, ok := ds.diffFileStats[entry.Path]; ok {
+				totalAdd += st.Additions
+				totalDel += st.Deletions
+			}
+		}
+
+		renderEntryRow := func(entry git.Entry, muted bool) {
+			active := entry.Path == ds.diffActivePath
+			baseName, relDir := diffSplitPath(entry.Path)
+			btn := ui.ButtonBase(c).
+				FillWidth().
+				MinHeight(cds.ButtonHeightSM).
+				Padding(6, cds.Space2).
+				Radius(cds.RadiusBtn).
+				Justify(ui.Start).
+				AlignItems(ui.Center).
+				Gap(cds.Space2).
+				Label(entry.Path).
+				Tooltip(entry.Path).
+				Checked(active)
+			cds.InteractiveCursor(btn)
+
+			bg := ui.Transparent
+			fg := pal.TextPrimary
+			if muted {
+				fg = pal.TextMuted
+			}
+			switch {
+			case active:
+				bg = pal.BrandSubtle
+			case btn.Pressed():
+				bg = pal.SurfacePressed
+			case btn.Hovered():
+				bg = pal.SurfaceHover
+			}
+			btn.Background(bg).Transition(cds.ColorTransition(c))
+			relPath := entry.Path
+			absPath := relPath
+			if dir != "" && !filepath.IsAbs(relPath) {
+				absPath = filepath.Join(dir, filepath.FromSlash(relPath))
+			}
+			btn.ContextMenu(func(m *ui.Menu) {
+				if m.Item("复制相对路径").Chosen() {
+					c.WriteClipboard(relPath)
+					a.Notify("已复制相对路径")
+				}
+				if m.Item("复制绝对路径").Chosen() {
+					c.WriteClipboard(absPath)
+					a.Notify("已复制绝对路径")
+				}
+				if files != nil && dir != "" && !muted {
+					m.Separator()
+					if m.Item("打开文件预览").Chosen() {
+						ds.showDiff = false
+						files.openPreview(a, dir, relPath, stillActive)
+					}
+				}
+			})
+			btn.Children(func() {
+				cds.FileTreeIcon(c, pal, baseName, false, false, cds.IconSizeMD)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Text(c, baseName).
+						FontSize(cds.TextCaption).
+						FontWeight(cds.WeightMedium).
+						TextColor(fg).
+						SingleLine().
+						MinWidth(0)
+					if relDir != "" {
+						ui.Text(c, relDir).
+							FontSize(cds.TextBadge).
+							TextColor(pal.TextMuted).
+							SingleLine().
+							MinWidth(0)
+					}
+				})
+				if !muted {
+					if st, ok := ds.diffFileStats[entry.Path]; ok && (st.Additions > 0 || st.Deletions > 0) {
+						ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(3).Children(func() {
+							if st.Additions > 0 {
+								ui.Text(c, fmt.Sprintf("+%d", st.Additions)).
+									Font(cds.FontMono).
+									FontSize(cds.TextBadge).
+									FontFeatures("tnum").
+									TextColor(addColor).
+									SingleLine()
+							}
+							if st.Deletions > 0 {
+								ui.Text(c, fmt.Sprintf("-%d", st.Deletions)).
+									Font(cds.FontMono).
+									FontSize(cds.TextBadge).
+									FontFeatures("tnum").
+									TextColor(delColor).
+									SingleLine()
+							}
+						})
+					}
+				}
+				letter, letterColor, statusLabel := diffStatusBadge(pal, entry.Status)
+				ui.Box(c).
+					Size(18, 18).
+					Radius(cds.RadiusBtnXS).
+					Background(letterColor.Alpha(0.14)).
+					Center().
+					Shrink(0).
+					Tooltip(statusLabel).
+					Children(func() {
+						ui.Text(c, letter).
+							Font(cds.FontMono).
+							FontSize(cds.TextBadge).
+							FontWeight(cds.WeightSemibold).
+							TextColor(letterColor).
+							SingleLine()
+					})
+			})
+			if btn.Clicked() {
+				if ds.enableCodeADE {
+					ds.selectCodeDiffFile(a, dir, entry.Path, entry.Status, stillActive)
+				} else {
+					ds.loadFileDiffWithStatus(a, dir, entry.Path, entry.Status, stillActive)
+				}
+			}
+		}
+
+		renderFileListCard := func() {
+			entries := previewableEntries
+			ds.diffFileList.Key = func(i int) any {
+				if i >= 0 && i < len(entries) {
+					return entries[i].Path
+				}
+				return i
+			}
+			ui.Column(c).
+				Fill().
+				MinWidth(0).
+				MinHeight(0).
+				Radius(cds.RadiusPanel).
+				Background(pal.Surface1).
+				Clip().
+				Children(func() {
+					ui.Row(c).
+						FillWidth().
+						Height(cds.ButtonHeightMD).
+						Shrink(0).
+						Padding(0, cds.Space3).
+						Gap(cds.Space2).
+						AlignItems(ui.Center).
+						Justify(ui.SpaceBetween).
+						Children(func() {
+							ui.Text(c, fmt.Sprintf("变更 · %d", len(entries))).
+								FontSize(cds.TextMicro).
+								FontWeight(cds.WeightSemibold).
+								TextColor(pal.TextSecondary).
+								SingleLine()
+							if totalAdd > 0 || totalDel > 0 {
+								ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space1).Children(func() {
+									if totalAdd > 0 {
+										ui.Text(c, fmt.Sprintf("+%d", totalAdd)).
+											Font(cds.FontMono).
+											FontSize(cds.TextBadge).
+											FontWeight(cds.WeightMedium).
+											FontFeatures("tnum").
+											TextColor(addColor).
+											SingleLine()
+									}
+									if totalDel > 0 {
+										ui.Text(c, fmt.Sprintf("-%d", totalDel)).
+											Font(cds.FontMono).
+											FontSize(cds.TextBadge).
+											FontWeight(cds.WeightMedium).
+											FontFeatures("tnum").
+											TextColor(delColor).
+											SingleLine()
+									}
+								})
+							}
+						})
+					if len(entries) == 0 {
+						ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space3).Children(func() {
+							ui.Text(c, "无可预览的文本变更").FontSize(cds.TextMicro).TextColor(pal.TextMuted)
+						})
+					} else {
+						ui.List(c, &ds.diffFileList, len(entries), func(i int) {
+							renderEntryRow(entries[i], false)
+						}).
+							FillWidth().
+							Grow(1).
+							MinHeight(0).
+							Padding(cds.Space1, cds.Space2, cds.Space2, cds.Space2)
+					}
+					if len(hiddenEntries) > 0 {
+						cds.Divider(c, pal)
+						footerLabel := fmt.Sprintf("已隐藏 %d 个不可预览文件", len(hiddenEntries))
+						toggle := ui.ButtonBase(c).
+							FillWidth().
+							Height(cds.ButtonHeightSM).
+							Padding(0, cds.Space3).
+							Gap(6).
+							AlignItems(ui.Center).
+							Justify(ui.Start).
+							Shrink(0).
+							Label(footerLabel).
+							Expanded(ds.showHiddenDiffFiles)
+						cds.InteractiveCursor(toggle)
+						if toggle.Pressed() {
+							toggle.Background(pal.SurfacePressed)
+						} else if toggle.Hovered() {
+							toggle.Background(pal.SurfaceHover)
+						}
+						toggle.Children(func() {
+							chev := "chevron-right"
+							if ds.showHiddenDiffFiles {
+								chev = "chevron-down"
+							}
+							cds.IconView(c, chev, cds.IconSizeXS, pal.TextMuted)
+							ui.Text(c, footerLabel).
+								FontSize(cds.TextMicro).
+								TextColor(pal.TextMuted).
+								SingleLine().
+								MinWidth(0).
+								Shrink(1)
+						})
+						if toggle.Clicked() {
+							ds.showHiddenDiffFiles = !ds.showHiddenDiffFiles
+						}
+						if ds.showHiddenDiffFiles {
+							ui.Scroll(c).
+								FillWidth().
+								MaxHeight(160).
+								Shrink(0).
+								Padding(0, cds.Space2, cds.Space2, cds.Space2).
+								Gap(2).
+								Children(func() {
+									for _, entry := range hiddenEntries {
+										c.Key("hidden:" + entry.Path)
+										renderEntryRow(entry, true)
+									}
+								})
+						}
+					}
+				})
+		}
+
+		ui.Box(c).FillWidth().Grow(1).MinHeight(0).MinWidth(0).Children(func() {
+			cds.FloatingSplit(c, pal, &ds.diffFileListPct, false, renderFileListCard, renderViewer)
+			ds.diffFileListPct = min(max(ds.diffFileListPct, diffMinFileListPct), diffMaxFileListPct)
 		})
+	})
 }
 
 func diffStatusBadge(pal cds.Palette, status string) (letter string, color ui.Color, label string) {
+	addCol := diffAddedColor(pal)
+	delCol := diffDeletedColor(pal)
 	switch {
 	case strings.Contains(status, "U") || status == "AA" || status == "DD":
-		return "U", pal.Danger, "合并冲突"
+		return "U", delCol, "合并冲突"
 	case status == "??":
-		return "?", pal.Success, "未跟踪"
+		return "?", addCol, "未跟踪"
 	case strings.Contains(status, "A"):
-		return "A", pal.Success, "新增文件"
+		return "A", addCol, "新增文件"
 	case strings.Contains(status, "D"):
-		return "D", pal.Danger, "已删除"
+		return "D", delCol, "已删除"
 	case strings.Contains(status, "R"):
 		return "R", pal.Brand, "已重命名"
 	case strings.Contains(status, "C"):

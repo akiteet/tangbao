@@ -98,10 +98,12 @@ func (j *ProcessTreeJob) Close() error {
 	return nil
 }
 
-// StartInProcessTree hides the console window, starts cmd, and assigns it to a
-// newly created ProcessTreeJob. Callers must Close the returned job.
+// StartInProcessTree hides the console window, starts cmd suspended, assigns it
+// to a newly created ProcessTreeJob before any user-mode code executes, and
+// then resumes its primary thread. Callers must Close the returned job.
 func StartInProcessTree(cmd *exec.Cmd) (*ProcessTreeJob, error) {
 	Hide(cmd)
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	job, err := NewProcessTreeJob()
 	if err != nil {
 		return nil, err
@@ -111,16 +113,60 @@ func StartInProcessTree(cmd *exec.Cmd) (*ProcessTreeJob, error) {
 		return nil, err
 	}
 	if err := job.Assign(cmd.Process.Pid); err != nil {
-		if !processAlive(cmd.Process.Pid) {
-			// Process exited before it could be assigned; let caller reap it via Wait.
-			return job, nil
-		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = job.Close()
+		return nil, err
+	}
+	if err := resumeProcessThreads(cmd.Process.Pid); err != nil {
+		_ = job.Terminate(1)
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		_ = job.Close()
 		return nil, err
 	}
 	return job, nil
+}
+
+func resumeProcessThreads(pid int) error {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return fmt.Errorf("create thread snapshot for pid %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(snapshot)
+
+	var entry windows.ThreadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Thread32First(snapshot, &entry); err != nil {
+		return fmt.Errorf("enumerate threads for pid %d: %w", pid, err)
+	}
+
+	resumed := 0
+	for {
+		if entry.OwnerProcessID == uint32(pid) {
+			th, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+			if err != nil {
+				return fmt.Errorf("open thread %d of pid %d: %w", entry.ThreadID, pid, err)
+			}
+			_, resumeErr := windows.ResumeThread(th)
+			_ = windows.CloseHandle(th)
+			if resumeErr != nil {
+				return fmt.Errorf("resume thread %d of pid %d: %w", entry.ThreadID, pid, resumeErr)
+			}
+			resumed++
+		}
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		if err := windows.Thread32Next(snapshot, &entry); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			return fmt.Errorf("next thread for pid %d: %w", pid, err)
+		}
+	}
+	if resumed == 0 {
+		return fmt.Errorf("no suspended thread found for pid %d", pid)
+	}
+	return nil
 }
 
 // RunInProcessTree starts cmd inside a ProcessTreeJob and waits for it to exit
@@ -155,13 +201,13 @@ func RunInProcessTree(ctx context.Context, cmd *exec.Cmd) error {
 	}
 }
 
-// ShellCommand constructs a Windows cmd.exe command using a verbatim command
-// line so quoted arguments (e.g. `go test -run "TestFoo"` or inline PowerShell)
-// are not mangled by Go's default MSVCRT argument escaping.
+// ShellCommand constructs a Windows cmd.exe command using /S /C "..." so outer
+// quotes are stripped predictably and inner quoted executable paths and
+// arguments (e.g. `"C:\Program Files\tool.exe" "arg 1"`) are preserved verbatim.
 func ShellCommand(command string) *exec.Cmd {
 	cmd := exec.Command("cmd.exe")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CmdLine: "cmd.exe /C " + command,
+		CmdLine: `cmd.exe /S /C "` + command + `"`,
 	}
 	return cmd
 }

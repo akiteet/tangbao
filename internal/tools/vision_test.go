@@ -29,16 +29,20 @@ func writeTestPNG(t *testing.T, dir, name string, w, h int) string {
 	return p
 }
 
-func TestVisionToolInspectsExternalAndRelativeImagesWithoutApproval(t *testing.T) {
+func TestVisionToolConfinesPathsAndRequiresApproval(t *testing.T) {
 	root := t.TempDir()
+	mediaDir := t.TempDir()
 	externalDir := t.TempDir()
-	extImg := writeTestPNG(t, externalDir, "screenshot.png", 4, 4)
+	extImg := writeTestPNG(t, externalDir, "secret.png", 4, 4)
+	mediaImg := writeTestPNG(t, mediaDir, "attachment.png", 4, 4)
 	relImg := writeTestPNG(t, root, "diagram.png", 6, 6)
 
-	approval := &failOnApproval{}
 	var seenURI, seenQuestion string
+	var inspectCalls atomic.Int32
 	ws := Workspace{
+		MediaDir: mediaDir,
 		InspectImage: func(_ context.Context, req provider.VisionInspectRequest) (provider.VisionInspectResult, error) {
+			inspectCalls.Add(1)
 			seenURI = req.ImageDataURI
 			seenQuestion = req.Question
 			return provider.VisionInspectResult{
@@ -49,7 +53,25 @@ func TestVisionToolInspectsExternalAndRelativeImagesWithoutApproval(t *testing.T
 		},
 		VisionModelKey: func() string { return "vision-p\x00gpt-4o" },
 	}
-	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, approval, nil, nil, nil)
+
+	// 1. Missing approval service fails closed.
+	regNoApproval, err := NewWorkspaceRegistry(root, ws, nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolNoApproval, _ := regNoApproval.Get(VisionToolName)
+	rawRel, _ := json.Marshal(map[string]any{"path": filepath.Base(relImg)})
+	outNoApproval, err := toolNoApproval.Run(context.Background(), rawRel)
+	if err != nil || outNoApproval != "operation denied: approval service unavailable" {
+		t.Fatalf("expected fail-closed denial without approval service, got out=%q err=%v", outNoApproval, err)
+	}
+	if inspectCalls.Load() != 0 {
+		t.Fatal("InspectImage must not run without approval")
+	}
+
+	// 2. With approving service: external path outside root/Roots/MediaDir is rejected by sandbox.
+	approveSvc, _ := autoResolve(t, "approve")
+	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, approveSvc, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,16 +81,29 @@ func TestVisionToolInspectsExternalAndRelativeImagesWithoutApproval(t *testing.T
 	}
 
 	ctx := WithToolState(context.Background(), &TurnToolState{})
-	rawIn, _ := json.Marshal(map[string]any{
+	rawExt, _ := json.Marshal(map[string]any{
 		"path":     extImg,
 		"question": "Read the error message",
 	})
-	out, err := tool.Run(ctx, rawIn)
+	outExt, err := tool.Run(ctx, rawExt)
 	if err != nil {
-		t.Fatalf("inspect_image external failed: %v", err)
+		t.Fatalf("expected recoverable sandbox error, got hard err: %v", err)
 	}
-	if approval.called {
-		t.Fatal("inspect_image must not request approval")
+	if !strings.Contains(outExt, "Error:") || !strings.Contains(outExt, "project root") {
+		t.Fatalf("expected sandbox rejection for external absolute path, got %q", outExt)
+	}
+	if inspectCalls.Load() != 0 {
+		t.Fatal("InspectImage must not run for external path outside sandbox")
+	}
+
+	// 3. Configured MediaDir attachment path succeeds when approved.
+	rawMedia, _ := json.Marshal(map[string]any{
+		"path":     mediaImg,
+		"question": "Read the error message",
+	})
+	out, err := tool.Run(ctx, rawMedia)
+	if err != nil {
+		t.Fatalf("inspect_image media attachment failed: %v", err)
 	}
 	if !strings.HasPrefix(seenURI, "data:image/png;base64,") || seenQuestion != "Read the error message" {
 		t.Fatalf("unexpected inspect request: uri=%q question=%q", seenURI, seenQuestion)
@@ -91,14 +126,29 @@ func TestVisionToolInspectsExternalAndRelativeImagesWithoutApproval(t *testing.T
 		t.Fatalf("unexpected parsed output: %+v", parsed)
 	}
 
-	// Relative path inside workspace root also works.
-	rawRel, _ := json.Marshal(map[string]any{"path": filepath.Base(relImg)})
+	// 4. Relative path inside workspace root also works when approved.
 	outRel, err := tool.Run(ctx, rawRel)
 	if err != nil {
 		t.Fatalf("inspect_image relative failed: %v", err)
 	}
 	if !strings.Contains(outRel, "Build failed with exit code 2") {
 		t.Fatalf("unexpected relative output: %s", outRel)
+	}
+
+	// 5. User rejection blocks InspectImage.
+	denySvc, _ := autoResolve(t, "reject")
+	regDeny, err := NewWorkspaceRegistry(root, ws, nil, nil, denySvc, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolDeny, _ := regDeny.Get(VisionToolName)
+	beforeDeny := inspectCalls.Load()
+	outDeny, err := toolDeny.Run(ctx, rawRel)
+	if err != nil || !strings.Contains(outDeny, "denied") {
+		t.Fatalf("expected user denial, got out=%q err=%v", outDeny, err)
+	}
+	if inspectCalls.Load() != beforeDeny {
+		t.Fatal("InspectImage must not run when user denies approval")
 	}
 }
 
@@ -125,7 +175,8 @@ func TestVisionToolCachingAcrossRetriesRelaysAndModelChanges(t *testing.T) {
 				}, nil
 			},
 		}
-		reg, err := NewWorkspaceRegistry(dir, ws, nil, nil, nil, nil, nil, nil)
+		approveSvc, _ := autoResolve(t, "approve")
+		reg, err := NewWorkspaceRegistry(dir, ws, nil, nil, approveSvc, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,12 +249,13 @@ func TestVisionToolRejectsInvalidFiles(t *testing.T) {
 	}
 
 	called := false
+	approveSvc, _ := autoResolve(t, "approve")
 	reg, err := NewWorkspaceRegistry(dir, Workspace{
 		InspectImage: func(_ context.Context, _ provider.VisionInspectRequest) (provider.VisionInspectResult, error) {
 			called = true
 			return provider.VisionInspectResult{Observation: "should not run"}, nil
 		},
-	}, nil, nil, nil, nil, nil, nil)
+	}, nil, nil, approveSvc, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -26,8 +26,8 @@ type DB struct {
 }
 
 // Open opens or creates code.db inside dataDir. It creates dataDir if needed,
-// configures WAL mode, busy_timeout=5000, and foreign_keys=ON, and runs any
-// pending schema migrations.
+// configures WAL mode, busy_timeout=5000, synchronous=NORMAL, and foreign_keys=ON,
+// and runs any pending schema migrations.
 func Open(ctx context.Context, dataDir string) (*DB, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("codedb: data directory is empty")
@@ -69,6 +69,7 @@ func OpenFile(ctx context.Context, dbPath string) (*DB, error) {
 			"_pragma": {
 				"journal_mode=WAL",
 				"busy_timeout=5000",
+				"synchronous=NORMAL",
 				"foreign_keys=ON",
 			},
 		}.Encode(),
@@ -97,6 +98,7 @@ func (d *DB) configurePragmas(ctx context.Context) error {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA busy_timeout=5000;",
+		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 	}
 	for _, p := range pragmas {

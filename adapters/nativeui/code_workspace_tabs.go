@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"path/filepath"
 	"runtime"
@@ -13,7 +14,9 @@ import (
 	"tangbao/internal/acphost"
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
+	shellreg "tangbao/internal/terminal"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- Right Dock (Terminal + Files) ----------
@@ -105,17 +108,14 @@ func (a *App) createWorkspaceChatTab(task *codeTask, paneID string, req codehost
 	if task == nil || a.deps.CodeHost == nil {
 		return codedb.TaskSession{}, fmt.Errorf("请先选择工作区")
 	}
-	if isRemovedNativeEngine(engineID, "") {
-		engineID = ""
-	}
 	if engineID == "" {
 		engineID = a.code.selectedEngine
 	}
-	if engineID == "" || isRemovedNativeEngine(engineID, "") {
+	if engineID == "" {
 		engineID = a.pickPreferredVisibleEngine(a.code.engines)
 	}
 	if engineID == "" {
-		err := fmt.Errorf("未检测到支持 Chat UI 的编程引擎，请先在设置中安装或新建终端标签")
+		err := fmt.Errorf("未检测到支持对话模式的编程引擎，请先在设置中安装或新建终端标签页")
 		a.Notify(err.Error())
 		return codedb.TaskSession{}, err
 	}
@@ -127,7 +127,9 @@ func (a *App) createWorkspaceChatTab(task *codeTask, paneID string, req codehost
 	}
 
 	req.TaskID, req.EngineID, req.Kind, req.Activate = task.ID, engineID, codedb.ChatTab, true
-	created, err := a.deps.CodeHost.CreateSession(context.Background(), req)
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
+	created, err := a.deps.CodeHost.CreateSession(ctx, req)
 	if err != nil {
 		a.Notify(err.Error())
 		return codedb.TaskSession{}, err
@@ -181,7 +183,7 @@ func (a *App) selectWorkspaceAgentTab(task *codeTask, sessionID string) {
 		if ts.ID == sessionID {
 			task.ActiveSessionID = ts.ID
 			task.TabID = ts.ID
-			if ts.EngineID != "" && !isRemovedNativeEngine(ts.EngineID, "") {
+			if ts.EngineID != "" {
 				task.EngineID = ts.EngineID
 				a.code.selectedEngine = ts.EngineID
 			}
@@ -207,11 +209,17 @@ func (a *App) selectWorkspaceAgentTab(task *codeTask, sessionID string) {
 			}
 			a.hydrateLiveACPSession(task, ts.ID)
 			if a.deps.CodeHost != nil {
-				_ = a.deps.CodeHost.MarkSessionRead(context.Background(), ts.ID)
-				_, _ = a.deps.CodeHost.UpdateTask(context.Background(), codehost.UpdateTaskReq{
-					TaskID:          task.ID,
-					ActiveSessionID: &ts.ID,
-				})
+				ch := a.deps.CodeHost
+				tID := task.ID
+				sID := ts.ID
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					_ = ch.MarkSessionRead(ctx, sID)
+					_, err := ch.UpdateTask(ctx, codehost.UpdateTaskReq{
+						TaskID:          tID,
+						ActiveSessionID: &sID,
+					})
+					return err
+				}, nil)
 			}
 			a.invalidateCodeUI()
 			return
@@ -224,7 +232,9 @@ func (a *App) deleteWorkspaceTab(id string) error {
 	if !ok {
 		return fmt.Errorf("当前工作区主机不支持关闭标签")
 	}
-	return host.DeleteSession(context.Background(), id)
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
+	return host.DeleteSession(ctx, id)
 }
 
 func (a *App) disposeWorkspaceAgentTab(task *codeTask, sessionID string) bool {
@@ -244,9 +254,25 @@ func (a *App) disposeWorkspaceAgentTab(task *codeTask, sessionID string) bool {
 	if idx < 0 {
 		return false
 	}
-	if err := a.deleteWorkspaceTab(sessionID); err != nil {
-		a.Notify(err.Error())
-		return false
+	if a.hasAttachedWindow() {
+		host, ok := a.deps.CodeHost.(codehost.TaskLifecycleClient)
+		if !ok {
+			a.Notify("当前工作区主机不支持关闭标签")
+			return false
+		}
+		sID := sessionID
+		a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+			return host.DeleteSession(ctx, sID)
+		}, func(err error) {
+			if err != nil {
+				a.Notify(err.Error())
+			}
+		})
+	} else {
+		if err := a.deleteWorkspaceTab(sessionID); err != nil {
+			a.Notify(err.Error())
+			return false
+		}
 	}
 	a.closeCodeSession(sessionID)
 	delete(a.code.sessions, sessionID)
@@ -277,15 +303,21 @@ func (a *App) closeWorkspaceAgentTab(task *codeTask, sessionID string) {
 			next := task.Sessions[nextIdx]
 			task.ActiveSessionID = next.ID
 			task.TabID = next.ID
-			if next.EngineID != "" && !isRemovedNativeEngine(next.EngineID, "") {
+			if next.EngineID != "" {
 				task.EngineID = next.EngineID
 				a.code.selectedEngine = next.EngineID
 			}
 			if task.ActiveTermTabID == "" && a.deps.CodeHost != nil {
-				_, _ = a.deps.CodeHost.UpdateTask(context.Background(), codehost.UpdateTaskReq{
-					TaskID:          task.ID,
-					ActiveSessionID: &next.ID,
-				})
+				ch := a.deps.CodeHost
+				tID := task.ID
+				nextID := next.ID
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					_, err := ch.UpdateTask(ctx, codehost.UpdateTaskReq{
+						TaskID:          tID,
+						ActiveSessionID: &nextID,
+					})
+					return err
+				}, nil)
 			}
 		} else {
 			task.ActiveSessionID = ""
@@ -365,21 +397,48 @@ func (a *App) commitRenameWorkspaceTab(task *codeTask, tabID string, isTerm bool
 	if task != nil && title != "" {
 		if isTerm {
 			if tt := a.findWorkspaceTermTab(task.ID, tabID); tt != nil {
-				if _, err := a.deps.CodeHost.UpdateSessionStatus(context.Background(), codehost.UpdateSessionStatusReq{SessionID: tabID, Title: &title}); err != nil {
-					a.Notify(err.Error())
-					return
+				if a.deps.CodeHost == nil {
+					tt.Title = title
+				} else {
+					ch := a.deps.CodeHost
+					tID := task.ID
+					sID := tabID
+					tTitle := title
+					failed := false
+					a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+						_, err := ch.UpdateSessionStatus(ctx, codehost.UpdateSessionStatusReq{SessionID: sID, Title: &tTitle})
+						return err
+					}, func(err error) {
+						if err != nil {
+							failed = true
+							a.Notify(err.Error())
+							return
+						}
+						if cur := a.findWorkspaceTermTab(tID, sID); cur != nil {
+							cur.Title = tTitle
+							a.invalidateCodeUI()
+						}
+					})
+					if failed {
+						return
+					}
 				}
-				tt.Title = title
 			}
 		} else {
 			for i := range task.Sessions {
 				if task.Sessions[i].ID == tabID {
 					task.Sessions[i].Title = title
 					if a.deps.CodeHost != nil {
-						_, _ = a.deps.CodeHost.UpdateSessionStatus(context.Background(), codehost.UpdateSessionStatusReq{
-							SessionID: tabID,
-							Title:     &title,
-						})
+						ch := a.deps.CodeHost
+						sID := tabID
+						tTitle := title
+						a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+							_, err := ch.UpdateSessionStatus(ctx, codehost.UpdateSessionStatusReq{
+								SessionID: sID,
+								Title:     &tTitle,
+							})
+							return err
+						}, nil)
 					}
 					break
 				}
@@ -403,20 +462,33 @@ func (a *App) addWorkspaceTerminalTab(task *codeTask) *codeWorkspaceTermTab {
 }
 
 func (a *App) addWorkspaceTerminalTabToPane(task *codeTask, paneID string) *codeWorkspaceTermTab {
-	return a.createTerminalTabInPane(task, paneID, codedb.ShellTab, "", "本地 Shell")
+	if spec := a.preferredShellOption(); spec.Path != "" {
+		return a.createShellTabInPane(task, paneID, spec)
+	}
+	return a.createTerminalTabInPane(task, paneID, codedb.ShellTab, "", "本地终端")
 }
 
 func (a *App) addWorkspaceAgentTerminalTab(task *codeTask, eng acphost.EngineInfo) *codeWorkspaceTermTab {
-	return a.createCLITerminalTabInPane(task, "", eng.ID, eng.Label+" CLI", acphost.CLILaunchOptions{})
+	return a.createCLITerminalTabInPane(task, "", eng.ID, eng.Label+" 终端", acphost.CLILaunchOptions{})
 }
 
 func (a *App) createCLITerminalTabInPane(task *codeTask, paneID, engine, title string, opts acphost.CLILaunchOptions) *codeWorkspaceTermTab {
-	tab, err := a.deps.CodeHost.CreateSession(context.Background(), codehost.CreateSessionReq{TaskID: task.ID, Activate: true, Kind: codedb.CLITab, EngineID: engine, Title: title})
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
+	tab, err := a.deps.CodeHost.CreateSession(ctx, codehost.CreateSessionReq{
+		TaskID:   task.ID,
+		Activate: true,
+		Kind:     codedb.CLITab,
+		EngineID: engine,
+		Title:    title,
+		Model:    strings.TrimSpace(opts.Model),
+	})
 	if err != nil {
 		a.Notify("创建终端失败：" + err.Error())
 		return nil
 	}
 	tt := a.restoreTerminalTab(task, tab)
+	tt.canResume = false
 	tt.launchOpts = opts
 	a.addTabToPane(task, paneID, tt.ID)
 	a.showTerminalTab(task, tt.ID)
@@ -428,7 +500,9 @@ func (a *App) createTerminalTabInPane(task *codeTask, paneID string, kind codedb
 }
 
 func (a *App) createTerminalTabInPaneWithCmd(task *codeTask, paneID string, kind codedb.TabKind, engine, title string, cmd []string) *codeWorkspaceTermTab {
-	tab, err := a.deps.CodeHost.CreateSession(context.Background(), codehost.CreateSessionReq{TaskID: task.ID, Activate: true, Kind: kind, EngineID: engine, Title: title})
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
+	tab, err := a.deps.CodeHost.CreateSession(ctx, codehost.CreateSessionReq{TaskID: task.ID, Activate: true, Kind: kind, EngineID: engine, Title: title})
 	if err != nil {
 		a.Notify("创建终端失败：" + err.Error())
 		return nil
@@ -448,15 +522,28 @@ func (a *App) restoreTerminalTab(task *codeTask, tab codedb.TaskSession) *codeWo
 	}
 	tt := &codeWorkspaceTermTab{ID: tab.ID, Title: tab.Title, Dir: task.effectiveCwd(), EngineID: tab.EngineID, Kind: tab.Kind}
 	if tt.Title == "" {
-		tt.Title = tab.EngineID + " CLI"
+		if tab.Kind == codedb.ShellTab || strings.TrimSpace(tab.EngineID) == "" {
+			if sh := cleanShellNameFromSpec(tab.EngineID, nil); sh != "" {
+				tt.Title = sh
+			} else {
+				tt.Title = "本地终端"
+			}
+		} else {
+			tt.Title = tab.EngineID + " 终端"
+		}
 	}
 	if tab.Kind == codedb.CLITab {
-		// Persisted CLI tabs restored across restarts resume their previous session;
-		// createCLITerminalTabInPane overwrites launchOpts for brand-new tabs.
+		// Only resume CLI sessions that actually established conversation state
+		// (persisted CanResume or explicit ExternalSessionRef). Untouched empty
+		// CLI tabs must launch fresh so reopening never hijacks an unrelated old
+		// session from the same working directory via `--continue` / `resume --last`.
+		sessionID := strings.TrimSpace(tab.ExternalSessionRef)
+		canResume := tab.CanResume || sessionID != ""
+		tt.canResume = canResume
 		tt.launchOpts = acphost.CLILaunchOptions{
 			Model:     strings.TrimSpace(tab.Model),
-			Resume:    true,
-			SessionID: strings.TrimSpace(tab.ExternalSessionRef),
+			Resume:    canResume,
+			SessionID: sessionID,
 		}
 	}
 	a.code.termTabsByTask[task.ID] = append(a.code.termTabsByTask[task.ID], tt)
@@ -464,11 +551,30 @@ func (a *App) restoreTerminalTab(task *codeTask, tab codedb.TaskSession) *codeWo
 }
 
 func (a *App) selectWorkspaceTermTab(task *codeTask, tabID string) {
-	if _, err := a.deps.CodeHost.UpdateTask(context.Background(), codehost.UpdateTaskReq{TaskID: task.ID, ActiveSessionID: &tabID}); err != nil {
-		a.Notify(err.Error())
+	if task == nil || tabID == "" {
 		return
 	}
-	a.showTerminalTab(task, tabID)
+	if a.deps.CodeHost == nil {
+		a.showTerminalTab(task, tabID)
+		return
+	}
+	ch := a.deps.CodeHost
+	tID := task.ID
+	sID := tabID
+	a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+		_, err := ch.UpdateTask(ctx, codehost.UpdateTaskReq{TaskID: tID, ActiveSessionID: &sID})
+		return err
+	}, func(err error) {
+		if err != nil {
+			a.Notify(err.Error())
+			return
+		}
+		cur := a.findCodeTaskByID(tID)
+		if cur == nil {
+			cur = task
+		}
+		a.showTerminalTab(cur, sID)
+	})
 }
 
 func (a *App) showTerminalTab(task *codeTask, tabID string) {
@@ -489,6 +595,114 @@ func (a *App) showTerminalTab(task *codeTask, tabID string) {
 	a.invalidateCodeUI()
 }
 
+func (a *App) markCLITabResumable(tt *codeWorkspaceTermTab) {
+	if tt == nil || tt.Kind != codedb.CLITab {
+		return
+	}
+	already := tt.canResume
+	tt.canResume = true
+	tt.launchOpts.Resume = true
+	if already || a.deps.CodeHost == nil || strings.TrimSpace(tt.ID) == "" {
+		return
+	}
+	ch := a.deps.CodeHost
+	canResume := true
+	req := codehost.UpdateSessionStatusReq{
+		SessionID: tt.ID,
+		CanResume: &canResume,
+	}
+	if a.hasAttachedWindow() {
+		a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+			_, err := ch.UpdateSessionStatus(ctx, req)
+			return err
+		}, nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
+	_, _ = ch.UpdateSessionStatus(ctx, req)
+}
+
+func (a *App) scheduleCLITabResumableConfirm(tt *codeWorkspaceTermTab, gen uint64, hadDraft bool, beforeText string) {
+	if tt == nil || tt.Kind != codedb.CLITab || tt.canResume {
+		return
+	}
+	confirm := func() {
+		if a.code.termClosed.Load() || tt.gen.Load() != gen || tt.shellFallback || tt.exited || tt.canResume {
+			return
+		}
+		if hadDraft || (tt.term != nil && tt.term.Text() != beforeText) {
+			a.markCLITabResumable(tt)
+		}
+	}
+	if a.win == nil {
+		confirm()
+		return
+	}
+	time.AfterFunc(400*time.Millisecond, func() {
+		a.runOnUI(confirm)
+	})
+}
+
+func isPrintableDraftKey(key ui.Key) bool {
+	if key == ui.KeySpace {
+		return true
+	}
+	if key >= ui.Key0 && key <= ui.Key9 {
+		return true
+	}
+	if key >= ui.KeyA && key <= ui.KeyZ {
+		return true
+	}
+	switch key {
+	case ui.KeyMinus, ui.KeyEqual, ui.KeyComma, ui.KeyPeriod, ui.KeySlash,
+		ui.KeySemicolon, ui.KeyQuote, ui.KeyBracketLeft, ui.KeyBracketRight,
+		ui.KeyBackslash, ui.KeyBackquote:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) noteCLITerminalKey(tt *codeWorkspaceTermTab, gen uint64, mods ui.Modifiers, key ui.Key) {
+	if tt == nil || tt.Kind != codedb.CLITab || tt.canResume || tt.shellFallback || tt.exited {
+		return
+	}
+	switch {
+	case key == ui.KeyEscape || (mods == ui.Ctrl && (key == ui.KeyC || key == ui.KeyD || key == ui.KeyU)):
+		tt.hasUserDraft = false
+	case key == ui.KeyEnter && mods == 0:
+		hadDraft := tt.hasUserDraft
+		tt.hasUserDraft = false
+		beforeText := ""
+		if tt.term != nil {
+			beforeText = tt.term.Text()
+		}
+		a.scheduleCLITabResumableConfirm(tt, gen, hadDraft, beforeText)
+	case key == ui.KeyEnter && mods == ui.Shift:
+		tt.hasUserDraft = true
+	case (mods == 0 || mods == ui.Shift) && isPrintableDraftKey(key):
+		tt.hasUserDraft = true
+	}
+}
+
+func (a *App) noteCLITerminalPaste(tt *codeWorkspaceTermTab, gen uint64, text string) {
+	if tt == nil || tt.Kind != codedb.CLITab || tt.canResume || tt.shellFallback || tt.exited {
+		return
+	}
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	tt.hasUserDraft = true
+	if strings.HasSuffix(text, "\r") || strings.HasSuffix(text, "\n") {
+		beforeText := ""
+		if tt.term != nil {
+			beforeText = tt.term.Text()
+		}
+		a.scheduleCLITabResumableConfirm(tt, gen, true, beforeText)
+	}
+}
+
 func (a *App) restartWorkspaceTermTab(task *codeTask, tabID string) {
 	if task == nil || tabID == "" {
 		return
@@ -497,9 +711,12 @@ func (a *App) restartWorkspaceTermTab(task *codeTask, tabID string) {
 	if tt == nil {
 		return
 	}
-	if tt.Kind == codedb.CLITab && !tt.shellFallback && (tt.term != nil || tt.state == codeTermReady) {
-		tt.launchOpts.Resume = true
-		tt.launchOpts.Prompt = ""
+	if tt.Kind == codedb.CLITab {
+		canResume := tt.canResume || strings.TrimSpace(tt.launchOpts.SessionID) != ""
+		tt.launchOpts.Resume = canResume
+		if canResume {
+			tt.launchOpts.Prompt = ""
+		}
 	}
 	a.closeWorkspaceTermTabInstance(tt)
 	a.startWorkspaceTermTabInit(tt)
@@ -517,9 +734,25 @@ func (a *App) disposeWorkspaceTermTab(task *codeTask, tabID string) bool {
 	idx := -1
 	for i, tt := range tabs {
 		if tt.ID == tabID {
-			if err := a.deleteWorkspaceTab(tabID); err != nil {
-				a.Notify(err.Error())
-				return false
+			if a.hasAttachedWindow() {
+				host, ok := a.deps.CodeHost.(codehost.TaskLifecycleClient)
+				if !ok {
+					a.Notify("当前工作区主机不支持关闭标签")
+					return false
+				}
+				sID := tabID
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					return host.DeleteSession(ctx, sID)
+				}, func(err error) {
+					if err != nil {
+						a.Notify(err.Error())
+					}
+				})
+			} else {
+				if err := a.deleteWorkspaceTab(tabID); err != nil {
+					a.Notify(err.Error())
+					return false
+				}
 			}
 			idx = i
 			a.closeWorkspaceTermTabInstance(tt)
@@ -602,14 +835,8 @@ func (a *App) closeWorkspaceTermTabInstance(tt *codeWorkspaceTermTab) {
 	tt.exitCode = 0
 	tt.liveTitle = ""
 	tt.shellFallback = false
+	tt.hasUserDraft = false
 	tt.errMsg = ""
-}
-
-func defaultInteractiveShellCmd() []string {
-	if shells := detectLocalShells(); len(shells) > 0 && len(shells[0].Cmd) > 0 {
-		return append([]string(nil), shells[0].Cmd...)
-	}
-	return nil
 }
 
 func (a *App) injectWorkspaceTermCommand(tt *codeWorkspaceTermTab, term *terminal.Terminal, gen uint64, cmdLine string) {
@@ -617,7 +844,7 @@ func (a *App) injectWorkspaceTermCommand(tt *codeWorkspaceTermTab, term *termina
 		return
 	}
 	go func() {
-		deadline := time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(8 * time.Second)
 		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -665,7 +892,7 @@ func (a *App) startWorkspaceTermTabInit(tt *codeWorkspaceTermTab) {
 		}
 		// Always spawn a real interactive shell so CLI startup errors, Ctrl+C,
 		// or /exit return to a live prompt instead of turning into a dead tab.
-		shellCmd = defaultInteractiveShellCmd()
+		shellCmd = a.preferredInteractiveShellCmd()
 		if ok && eng.Available && eng.SupportsTerminalCLI() {
 			plan := acphost.BuildTerminalCLILaunch(eng, tt.launchOpts)
 			extraEnv = plan.Env
@@ -674,30 +901,34 @@ func (a *App) startWorkspaceTermTabInit(tt *codeWorkspaceTermTab) {
 				cliCmdLine = acphost.FormatShellCommandLine(dialect, plan.Command, plan.Args)
 			}
 		} else {
-			a.Notify("引擎 CLI 不可用：" + tt.EngineID + "（已打开交互式终端）")
+			a.Notify("引擎命令行不可用：" + tt.EngineID + "（已打开交互式终端）")
 		}
 	} else {
 		shellCmd = append([]string(nil), tt.Command...)
+		if len(shellCmd) == 0 && strings.TrimSpace(tt.EngineID) != "" {
+			if sh, ok := shellreg.FindDetectedShell(tt.EngineID); ok {
+				shellCmd = sh.InteractiveCommand()
+			}
+		}
+		if len(shellCmd) == 0 {
+			shellCmd = a.preferredInteractiveShellCmd()
+		}
 	}
 	tt.lastCLICommand = cliCmdLine
 	tt.shellFallback = tt.Kind == codedb.CLITab && cliCmdLine == ""
+	hadInitialPrompt := tt.Kind == codedb.CLITab && strings.TrimSpace(tt.launchOpts.Prompt) != ""
 	dir := tt.Dir
 	gen := tt.gen.Add(1)
 	shellMarker := "tangbao-shell-" + codedb.GenerateID()
+	spawnCmd := shellCmd
+	injectLine := ""
 	if cliCmdLine != "" {
-		switch acphost.DetectShellDialect(shellCmd) {
-		case acphost.ShellPowerShell:
-			cliCmdLine = "try { " + cliCmdLine + " } finally { $Host.UI.RawUI.WindowTitle = '" + shellMarker + "' }"
-		case acphost.ShellCMD:
-			cliCmdLine += " & title " + shellMarker
-		default:
-			cliCmdLine += "; printf '\\033]2;" + shellMarker + "\\007'"
-		}
+		spawnCmd, injectLine = acphost.BuildInteractiveShellCLICommand(shellCmd, cliCmdLine, shellMarker)
 	}
 	isDark := a.effectiveDark()
 	accent := a.accentColorValue()
 	lightTheme, darkTheme := terminalThemePair(accent)
-	env := terminalThemeEnv(isDark)
+	env := appendShellEnvForCmd(terminalThemeEnv(isDark), shellCmd)
 	if len(extraEnv) > 0 {
 		keys := make([]string, 0, len(extraEnv))
 		for k := range extraEnv {
@@ -708,50 +939,76 @@ func (a *App) startWorkspaceTermTabInit(tt *codeWorkspaceTermTab) {
 			env = append(env, k+"="+extraEnv[k])
 		}
 	}
-	newTerm := a.code.newTerm
-	if newTerm == nil {
-		if a.win == nil {
-			tt.state = codeTermFailed
-			tt.errMsg = "当前环境未加载嵌入式终端组件。"
-			return
-		}
-		newTerm = func(dir string) (*terminal.Terminal, error) {
-			return terminal.New(terminal.Options{
-				Command:   shellCmd,
-				Env:       env,
-				Font:      terminal.Font{Family: cds.FontMono, Size: cds.TextCaption},
-				Theme:     lightTheme,
-				DarkTheme: darkTheme,
-				Cursor:    terminal.CursorBar,
-				Dir:       dir,
-				OnExit: func(code int) {
-					a.runOnUI(func() {
-						if tt.gen.Load() == gen {
-							tt.exited = true
-							tt.exitCode = code
-							a.invalidateCodeUI()
-						}
-					})
-				},
-				OnTitle: func(title string) {
-					title = strings.TrimSpace(title)
-					if title == "" {
-						return
-					}
-					a.runOnUI(func() {
-						if tt.gen.Load() == gen {
-							if title == shellMarker {
-								tt.shellFallback = true
-								tt.liveTitle = ""
-							} else {
-								tt.liveTitle = title
-							}
-							a.invalidateCodeUI()
-						}
-					})
-				},
+	termOpts := terminal.Options{
+		Command:   spawnCmd,
+		Env:       env,
+		Font:      terminal.Font{Family: cds.FontMono, Size: cds.TextCaption},
+		Theme:     lightTheme,
+		DarkTheme: darkTheme,
+		Cursor:    terminal.CursorBar,
+		Dir:       dir,
+		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
+			if tt.Kind == codedb.CLITab && cliCmdLine != "" && tt.gen.Load() == gen {
+				a.noteCLITerminalKey(tt, gen, mods, key)
+			}
+			return false
+		},
+		OnPaste: func(d transfer.Data) bool {
+			if tt.Kind == codedb.CLITab && cliCmdLine != "" && tt.gen.Load() == gen {
+				if raw, err := d.Read(transfer.Text); err == nil {
+					a.noteCLITerminalPaste(tt, gen, string(raw))
+				} else if len(d.Formats()) > 0 {
+					tt.hasUserDraft = true
+				}
+			}
+			return false
+		},
+		OnExit: func(code int) {
+			a.runOnUI(func() {
+				if tt.gen.Load() == gen {
+					tt.exited = true
+					tt.exitCode = code
+					a.invalidateCodeUI()
+				}
 			})
+		},
+		OnTitle: func(title string) {
+			title = strings.TrimSpace(title)
+			if title == "" {
+				return
+			}
+			a.runOnUI(func() {
+				if tt.gen.Load() == gen {
+					if title == shellMarker {
+						tt.shellFallback = true
+						tt.liveTitle = ""
+					} else {
+						tt.liveTitle = title
+					}
+					a.invalidateCodeUI()
+				}
+			})
+		},
+	}
+	var createTerm func() (*terminal.Terminal, error)
+	switch {
+	case a.code.newTermWithOpts != nil:
+		fn := a.code.newTermWithOpts
+		createTerm = func() (*terminal.Terminal, error) { return fn(termOpts) }
+	case a.code.newTerm != nil:
+		// Legacy test hook spawns a plain interactive shell ignoring spawnCmd,
+		// so preserve command injection fallback for CLI tabs.
+		if cliCmdLine != "" && injectLine == "" {
+			injectLine = acphost.WrapShellExitMarker(acphost.DetectShellDialect(shellCmd), cliCmdLine, shellMarker)
 		}
+		fn := a.code.newTerm
+		createTerm = func() (*terminal.Terminal, error) { return fn(dir) }
+	case a.win == nil:
+		tt.state = codeTermFailed
+		tt.errMsg = "当前环境未加载嵌入式终端组件。"
+		return
+	default:
+		createTerm = func() (*terminal.Terminal, error) { return terminal.New(termOpts) }
 	}
 	apply := func(term *terminal.Terminal, err error) {
 		if a.code.termClosed.Load() || tt.gen.Load() != gen {
@@ -774,30 +1031,28 @@ func (a *App) startWorkspaceTermTabInit(tt *codeWorkspaceTermTab) {
 			tt.errMsg = "未能创建终端实例"
 			tt.state = codeTermFailed
 		} else {
-			if isDark {
-				term.UseTheme(darkTheme)
-				tt.termTheme = newTerminalThemeStamp(cds.DarkPaletteWithAccent(accent))
-			} else {
-				term.UseTheme(lightTheme)
-				tt.termTheme = newTerminalThemeStamp(cds.LightPaletteWithAccent(accent))
-			}
+			applyInitialTerminalTheme(term, a.effectiveDark(), a.accentColorValue(), &tt.termTheme)
 			tt.term = term
 			tt.errMsg = ""
 			tt.state = codeTermReady
 			tt.launchOpts.Prompt = ""
 			if cliCmdLine != "" {
-				tt.launchOpts.Resume = true
-				a.injectWorkspaceTermCommand(tt, term, gen, cliCmdLine)
+				if injectLine != "" {
+					a.injectWorkspaceTermCommand(tt, term, gen, injectLine)
+				}
+				if hadInitialPrompt {
+					a.scheduleCLITabResumableConfirm(tt, gen, true, "")
+				}
 			}
 		}
 	}
 	if a.win == nil {
-		apply(newTerm(dir))
+		apply(createTerm())
 		return
 	}
 	tt.state = codeTermLoading
 	go func() {
-		term, err := newTerm(dir)
+		term, err := createTerm()
 		if a.code.termClosed.Load() || tt.gen.Load() != gen {
 			if term != nil {
 				_ = term.Close()
@@ -820,7 +1075,7 @@ func (a *App) startWorkspaceTermTabInit(tt *codeWorkspaceTermTab) {
 }
 
 func (a *App) agentTabBaseLabel(ts codedb.TaskSession) string {
-	if strings.TrimSpace(ts.EngineID) == "" || isRemovedNativeEngine(ts.EngineID, "") {
+	if strings.TrimSpace(ts.EngineID) == "" {
 		if pref := a.pickPreferredVisibleEngine(a.code.engines); pref != "" {
 			return a.codeEngineSelectorLabel(pref)
 		}
@@ -831,7 +1086,7 @@ func (a *App) agentTabBaseLabel(ts codedb.TaskSession) string {
 
 func (a *App) agentTabBrandHints(ts codedb.TaskSession) []string {
 	var hints []string
-	if strings.TrimSpace(ts.EngineID) != "" && !isRemovedNativeEngine(ts.EngineID, "") {
+	if strings.TrimSpace(ts.EngineID) != "" {
 		if eng, ok := a.codeEngineByID(ts.EngineID); ok {
 			if strings.TrimSpace(eng.Icon) != "" {
 				hints = append(hints, eng.Icon)
@@ -859,11 +1114,80 @@ func (a *App) agentTabBrandHints(ts codedb.TaskSession) []string {
 	return hints
 }
 
+func shellBrandIconForCmd(engineID string, cmd []string) string {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	switch {
+	case id == "shell-pwsh" || id == "pwsh" || id == "pwsh-preview":
+		return "shell-pwsh"
+	case id == "shell-powershell" || id == "powershell":
+		return "shell-powershell"
+	case id == "shell-cmd" || id == "cmd":
+		return "shell-cmd"
+	case id == "shell-git-bash" || id == "git-bash":
+		return "shell-git-bash"
+	case id == "shell-zsh" || id == "zsh" || id == "msys2-zsh":
+		return "shell-zsh"
+	case id == "shell-msys2" || strings.HasPrefix(id, "msys2"):
+		return "shell-msys2"
+	case id == "shell-cygwin" || strings.HasPrefix(id, "cygwin"):
+		return "shell-cygwin"
+	case id == "shell-wsl" || id == "wsl" || strings.HasPrefix(id, "wsl:"):
+		return "shell-wsl"
+	case id == "shell-nu" || id == "nu" || id == "nushell":
+		return "shell-nu"
+	case id == "shell-fish" || id == "fish":
+		return "shell-fish"
+	case id == "shell-bash" || id == "sh" || id == "dash":
+		return "shell-bash"
+	case id == "bash":
+		if len(cmd) > 0 && strings.TrimSpace(cmd[0]) != "" {
+			return shellreg.ShellSpecForPath(cmd[0]).Icon
+		}
+		return "shell-bash"
+	case id == "shell-custom" || id == "custom":
+		if len(cmd) > 0 && strings.TrimSpace(cmd[0]) != "" {
+			return shellreg.ShellSpecForPath(cmd[0]).Icon
+		}
+		return "shell-custom"
+	}
+	if len(cmd) > 0 && strings.TrimSpace(cmd[0]) != "" {
+		return shellreg.ShellSpecForPath(cmd[0]).Icon
+	}
+	return ""
+}
+
 func (a *App) termTabBrandHints(tt *codeWorkspaceTermTab) []string {
 	if tt == nil {
 		return nil
 	}
-	if tt.shellFallback || tt.exited {
+	if !isCLITermTab(tt) {
+		var hints []string
+		if icon := shellBrandIconForCmd(tt.EngineID, tt.Command); icon != "" {
+			hints = append(hints, icon)
+		}
+		if strings.TrimSpace(tt.EngineID) != "" {
+			hints = append(hints, tt.EngineID)
+		}
+		if len(tt.Command) > 0 && strings.TrimSpace(tt.Command[0]) != "" {
+			hints = append(hints, filepath.Base(tt.Command[0]))
+		}
+		if strings.TrimSpace(tt.Title) != "" {
+			hints = append(hints, tt.Title)
+		}
+		if !cds.HasBrandIcon(hints...) {
+			if icon := shellBrandIconForCmd("", a.preferredInteractiveShellCmd()); icon != "" {
+				hints = append([]string{icon}, hints...)
+			}
+		}
+		return hints
+	}
+	if tt.shellFallback {
+		if icon := shellBrandIconForCmd("", a.preferredInteractiveShellCmd()); icon != "" {
+			return []string{icon}
+		}
+		return nil
+	}
+	if tt.exited {
 		return nil
 	}
 	var hints []string
@@ -889,11 +1213,189 @@ func (a *App) termTabBrandHints(tt *codeWorkspaceTermTab) []string {
 	return hints
 }
 
-func (tt *codeWorkspaceTermTab) displayTitle() string {
+func stripConsoleTitlePrefix(s string) string {
+	s = strings.TrimSpace(s)
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"administrator: ",
+		"select administrator: ",
+		"管理员: ",
+		"管理员：",
+		"选择管理员: ",
+		"选择管理员：",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(s[len(prefix):])
+		}
+	}
+	return s
+}
+
+func isRawTerminalPathTitle(raw string) bool {
+	s := stripConsoleTitlePrefix(raw)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "tangbao-shell-") {
+		return true
+	}
+	if len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
+		return true
+	}
+	if strings.Contains(s, `\`) || strings.Contains(s, ":/") {
+		return true
+	}
+	for _, marker := range []string{
+		"windowsapps",
+		"system32",
+		"syswow64",
+		"program files",
+		"/bin/",
+		"/usr/bin/",
+		"/usr/local/",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".ps1"} {
+		if strings.HasSuffix(lower, ext) || strings.Contains(lower, ext+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isShellExecutableTitle(s string) bool {
+	lower := strings.ToLower(stripConsoleTitlePrefix(s))
+	for _, tok := range []string{"windows powershell", "powershell", "command prompt", "命令提示符", "mingw", "msys"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanShellNameFromSpec(engineID string, cmd []string) string {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id == "" && len(cmd) > 0 {
+		base := strings.ToLower(filepath.Base(strings.TrimSpace(cmd[0])))
+		base = strings.TrimSuffix(base, ".exe")
+		id = base
+	}
+	switch id {
+	case "pwsh":
+		return "PowerShell 7"
+	case "powershell":
+		return "PowerShell"
+	case "cmd":
+		return "命令提示符"
+	case "bash", "git-bash":
+		return "Git Bash"
+	case "wsl":
+		return "WSL"
+	case "zsh", "sh", "fish":
+		return id
+	}
+	return ""
+}
+
+func isDefaultTerminalTitle(title string, tt *codeWorkspaceTermTab) bool {
+	t := strings.TrimSpace(title)
+	if t == "" || t == "本地终端" || t == "本地 Shell" || t == "终端" {
+		return true
+	}
+	if tt != nil {
+		if sh := cleanShellNameFromSpec(tt.EngineID, tt.Command); sh != "" && t == sh {
+			return true
+		}
+		if isCLITermTab(tt) && (strings.HasSuffix(t, " 终端") || strings.HasSuffix(t, " CLI")) {
+			return true
+		}
+	}
+	return false
+}
+
+// terminalDisplayTitle returns a clean, human-readable title shared by both
+// the left sidebar and workspace tab bar, stripping ConPTY raw executable paths.
+func terminalDisplayTitle(tt *codeWorkspaceTermTab) string {
+	if tt == nil {
+		return "本地终端"
+	}
+	live := stripConsoleTitlePrefix(tt.liveTitle)
+	hasCleanLive := live != "" &&
+		!isRawTerminalPathTitle(live) &&
+		utf8.RuneCountInString(live) <= 32 &&
+		!strings.ContainsAny(live, "\r\n\t")
 	if tt.shellFallback {
+		if hasCleanLive && !isShellExecutableTitle(live) {
+			return live
+		}
 		return "终端"
 	}
-	return tt.Title
+	rawBase := strings.TrimSpace(tt.Title)
+	base := rawBase
+	if base == "" || isRawTerminalPathTitle(base) {
+		if isCLITermTab(tt) {
+			if eng := strings.TrimSpace(tt.EngineID); eng != "" {
+				base = eng + " 终端"
+			} else {
+				base = "命令行终端"
+			}
+		} else if sh := cleanShellNameFromSpec(tt.EngineID, tt.Command); sh != "" {
+			base = sh
+		} else {
+			base = "本地终端"
+		}
+	}
+	if hasCleanLive &&
+		isDefaultTerminalTitle(rawBase, tt) &&
+		!(isCLITermTab(tt) && isShellExecutableTitle(live)) {
+		return live
+	}
+	return base
+}
+
+func terminalTooltip(tt *codeWorkspaceTermTab) string {
+	if tt == nil {
+		return ""
+	}
+	title := terminalDisplayTitle(tt)
+	var parts []string
+	if title != "" {
+		parts = append(parts, title)
+	}
+	if live := strings.TrimSpace(tt.liveTitle); live != "" && live != title {
+		parts = append(parts, live)
+	}
+	if dir := strings.TrimSpace(tt.Dir); dir != "" {
+		parts = append(parts, dir)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func shortDisplayPath(raw string) string {
+	clean := filepath.Clean(strings.TrimSpace(raw))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		return clean
+	}
+	parent := filepath.Base(filepath.Dir(clean))
+	if parent == "" || parent == "." || parent == string(filepath.Separator) || parent == base {
+		return base
+	}
+	return parent + "/" + base
+}
+
+func (tt *codeWorkspaceTermTab) displayTitle() string {
+	return terminalDisplayTitle(tt)
 }
 
 type workspaceTabEntry struct {
@@ -979,10 +1481,11 @@ func (a *App) workspaceTaskTabEntries(task *codeTask) map[string]workspaceTabEnt
 		}
 		entries[tt.ID] = workspaceTabEntry{
 			id:         tt.ID,
-			label:      tt.displayTitle(),
+			label:      terminalDisplayTitle(tt),
 			isTerm:     true,
 			showDot:    false,
 			dot:        cds.StatusReady,
+			tooltip:    terminalTooltip(tt),
 			brandHints: hints,
 			fallback:   "terminal",
 		}
@@ -1025,11 +1528,12 @@ func (a *App) renderWorkspacePaneTabBar(
 		FillWidth().
 		Height(cds.WorkspaceTabHeight).
 		Shrink(0).
-		Padding(0, 6, 0, 0).
+		Padding(3, 6, 2, 4).
+		Gap(4).
 		Background(pal.Surface0).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(pal.Border).
-		AlignItems(ui.Stretch).
+		AlignItems(ui.Center).
 		Label("工作区标签栏")
 	if isSplit && !isActivePane {
 		bar.Background(pal.Surface0.Mix(pal.CanvasBg, 0.35))
@@ -1045,18 +1549,17 @@ func (a *App) renderWorkspacePaneTabBar(
 	bar.Children(func() {
 		if overflowing {
 			canLeft := scrollSt.X > 1
-			ui.Box(c).FillHeight().Center().Padding(0, 2).Shrink(0).Children(func() {
-				if cds.IconButtonSized(c, pal, "chevron-left", "向左滚动标签", 22, false).Disabled(!canLeft).Clicked() {
-					scrollSt.ScrollTo(max(float32(0), scrollSt.X-160), 0, ui.Smooth)
-				}
-			})
+			if cds.IconButtonSized(c, pal, "chevron-left", "向左滚动标签", 22, false).Disabled(!canLeft).Clicked() {
+				scrollSt.ScrollTo(max(float32(0), scrollSt.X-160), 0, ui.Smooth)
+			}
 		}
 
 		tabScroll := ui.ScrollHorizontal(c).
 			Shrink(1).
 			MinWidth(0).
-			Height(cds.WorkspaceTabHeight).
-			AlignItems(ui.Stretch).
+			FillHeight().
+			AlignItems(ui.Center).
+			Gap(4).
 			Scrollbars(false).
 			TrackScroll(scrollSt).
 			Label("标签滚动区")
@@ -1075,25 +1578,21 @@ func (a *App) renderWorkspacePaneTabBar(
 
 		if overflowing {
 			canRight := scrollSt.X < scrollSt.MaxX-1
-			ui.Box(c).FillHeight().Center().Padding(0, 2).Shrink(0).Children(func() {
-				if cds.IconButtonSized(c, pal, "chevron-right", "向右滚动标签", 22, false).Disabled(!canRight).Clicked() {
-					scrollSt.ScrollTo(min(scrollSt.MaxX, scrollSt.X+160), 0, ui.Smooth)
-				}
-			})
+			if cds.IconButtonSized(c, pal, "chevron-right", "向右滚动标签", 22, false).Disabled(!canRight).Clicked() {
+				scrollSt.ScrollTo(min(scrollSt.MaxX, scrollSt.X+160), 0, ui.Smooth)
+			}
 		}
 
-		ui.Box(c).FillHeight().Center().Padding(0, 4).Shrink(0).Children(func() {
-			a.workspaceLauncher(c, pal, task, pane.ID)
-		})
+		a.workspaceLauncher(c, pal, task, pane.ID)
 
 		if !overflowing {
 			ui.Spacer(c)
 		}
 
-		ui.Row(c).Shrink(0).Padding(0, 6, 0, 2).AlignItems(ui.Center).Gap(2).Children(func() {
+		ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(2).Children(func() {
 			if task.zoomedPaneID == pane.ID {
 				restoreBtn := ui.ButtonBase(c).
-					Height(20).
+					Height(22).
 					Padding(0, 6).
 					Radius(cds.RadiusBtnXS).
 					AlignItems(ui.Center).
@@ -1103,7 +1602,7 @@ func (a *App) renderWorkspacePaneTabBar(
 					Label("还原分屏").
 					Tooltip("退出窗格放大视图")
 				restoreBtn.Children(func() {
-					ui.Text(c, "还原分屏").FontSize(11).FontWeight(600).TextColor(pal.Brand).SingleLine()
+					ui.Text(c, "还原分屏").FontSize(cds.TextMicro).FontWeight(500).TextColor(pal.Brand).SingleLine()
 				})
 				if restoreBtn.Clicked() {
 					a.toggleZoomPane(task, pane.ID)
@@ -1170,7 +1669,7 @@ func (a *App) renderWorkspacePaneTabBar(
 			if totalTabs >= 3 || overflowing {
 				listBtn := ui.ButtonBase(c).
 					Height(22).
-					Padding(0, 5).
+					Padding(0, 6).
 					Radius(cds.RadiusBtnXS).
 					Shrink(0).
 					AlignItems(ui.Center).
@@ -1182,8 +1681,8 @@ func (a *App) renderWorkspacePaneTabBar(
 				}
 				listBtn.Background(bg).Children(func() {
 					ui.Text(c, fmt.Sprint(totalTabs)).
-						FontSize(11).
-						FontWeight(600).
+						FontSize(cds.TextMicro).
+						FontWeight(500).
 						TextColor(pal.TextMuted).
 						SingleLine()
 					cds.IconView(c, "chevron-down", cds.IconSizeXS, pal.TextSecondary)
@@ -1221,21 +1720,20 @@ func (a *App) renderWorkspacePaneTabChip(
 ) bool {
 	if a.code.renamingTabID == e.id {
 		editRow := ui.Row(c).
-			Height(cds.WorkspaceTabHeight-6).
+			Height(26).
 			MinWidth(130).
 			MaxWidth(210).
 			Shrink(0).
-			Margin(3, 4, 3, 4).
 			Padding(0, 8).
 			Radius(cds.RadiusBtnXS).
 			Background(pal.SheetBg).
 			Border(1, pal.Brand).
 			AlignItems(ui.Center).
-			Gap(3)
+			Gap(4)
 		editRow.Children(func() {
 			in := ui.TextInputBase(c, &a.code.renameTabDraft).
 				Label("重命名标签").
-				FontSize(cds.TextCaption).
+				FontSize(cds.TextMicro).
 				TextColor(pal.TextPrimary).
 				Grow(1).
 				MinWidth(56).
@@ -1264,22 +1762,28 @@ func (a *App) renderWorkspacePaneTabChip(
 	}
 
 	chip := ui.Row(c).
-		Width(codeWorkspaceTabWidthDIP).
-		FillHeight().
+		MinWidth(96).
+		MaxWidth(168).
+		Height(26).
 		Shrink(0).
-		Padding(0, 6, 0, 10).
+		Padding(0, 8).
+		Radius(cds.RadiusBtnXS).
 		AlignItems(ui.Center).
-		Gap(4).
+		Gap(6).
 		Clip()
 	hovered := chip.Hovered()
 	bg := ui.Transparent
-	fg, glyph, weight := pal.TextSecondary, pal.TextMuted, 400
+	border := ui.Transparent
+	fg, glyph := pal.TextSecondary, pal.TextMuted
 	if e.active {
-		bg = pal.SheetBg
-		fg, weight = pal.TextPrimary, 600
+		fg = pal.TextPrimary
 		if isActivePane {
+			bg = pal.SheetBg
+			border = pal.BorderStrong
 			glyph = pal.Brand
 		} else {
+			bg = pal.Surface1
+			border = pal.Border
 			glyph = pal.TextSecondary
 		}
 	} else if hovered {
@@ -1298,33 +1802,17 @@ func (a *App) renderWorkspacePaneTabChip(
 	}
 
 	dragging := false
-	chip.Background(bg).Transition(cds.ColorTransition(c))
-	if e.active {
-		leftBorder := float32(1)
-		if idx == 0 {
-			leftBorder = 0
-		}
-		chip.BorderWidth(0, 1, 0, leftBorder).BorderColor(pal.Border)
-	} else {
-		chip.BorderWidth(0, 1, 0, 0).BorderColor(pal.Border.Alpha(0.55))
-	}
+	chip.Background(bg).Border(1, border).Transition(cds.ColorTransition(c))
 	chip.Children(func() {
-		if e.active {
-			barColor := pal.BorderStrong
-			if isActivePane {
-				barColor = pal.Brand
-			}
-			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(2).Background(barColor).PassThrough()
-		}
 		if dragOverHere {
-			ui.Box(c).Absolute().Left(0).Top(4).Bottom(4).Width(2).Background(pal.Brand).PassThrough()
+			ui.Box(c).Absolute().Left(0).Top(4).Bottom(4).Width(2).Radius(1).Background(pal.Brand).PassThrough()
 		}
 
 		btn := ui.ButtonBase(c).
 			FillHeight().
 			Grow(1).
 			MinWidth(0).
-			Padding(0, 3, 0, 0).
+			Padding(0).
 			Gap(6).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
@@ -1332,18 +1820,21 @@ func (a *App) renderWorkspacePaneTabChip(
 			Checked(e.active).
 			Label("标签：" + e.label).
 			Drag(workspaceTabDrag{TaskID: task.ID, TabID: e.id, SourcePaneID: pane.ID})
+		if e.tooltip != "" {
+			btn.Tooltip(e.tooltip)
+		}
 		btn.Background(ui.Transparent).Children(func() {
 			if len(e.brandHints) > 0 {
-				cds.BrandIconWithFallback(c, pal, 14, e.fallback, glyph, glyph, e.brandHints...)
+				cds.BrandIconWithFallback(c, pal, 13, e.fallback, glyph, glyph, e.brandHints...)
 			} else {
-				cds.IconView(c, e.fallback, 14, glyph)
+				cds.IconView(c, e.fallback, 13, glyph)
 			}
 			ui.Text(c, e.label).
 				Grow(1).
 				MinWidth(0).
 				Font(cds.FontSans).
-				FontSize(cds.TextCaption).
-				FontWeight(weight).
+				FontSize(cds.TextMicro).
+				FontWeight(500).
 				TextColor(fg).
 				SingleLine()
 			if e.showDot {
@@ -1417,8 +1908,7 @@ func (a *App) renderWorkspacePaneTabChip(
 
 func (a *App) renderWorkspaceTabCloseButton(c *ui.Context, pal cds.Palette, tabLabel string, active, tabHovered bool) ui.Element {
 	btn := ui.ButtonBase(c).
-		Size(18, 18).
-		Margin(0, 1, 0, 0).
+		Size(16, 16).
 		Radius(4).
 		Shrink(0).
 		Center().
@@ -1439,7 +1929,7 @@ func (a *App) renderWorkspaceTabCloseButton(c *ui.Context, pal cds.Palette, tabL
 		btn.Opacity(0)
 	}
 	btn.Background(bg).Children(func() {
-		cds.IconView(c, "close", 10, fg)
+		cds.IconView(c, "close", 9, fg)
 	})
 	return btn
 }
@@ -1458,7 +1948,17 @@ func (a *App) renderWorkspaceTerminalTabPane(c *ui.Context, pal cds.Palette, tas
 			if tt.state == codeTermReady && tt.term != nil {
 				syncTerminalTheme(tt.term, pal, &tt.termTheme)
 				if len(tt.pendingInput) > 0 || tt.pendingLine != "" {
-					tt.term.Send(append(tt.pendingInput, tt.pendingLine...))
+					payload := append(tt.pendingInput, tt.pendingLine...)
+					tt.term.Send(payload)
+					if tt.Kind == codedb.CLITab && !tt.shellFallback && !tt.exited && !tt.canResume {
+						raw := string(payload)
+						if strings.TrimSpace(raw) != "" {
+							tt.hasUserDraft = true
+							if strings.ContainsAny(raw, "\r\n") {
+								a.scheduleCLITabResumableConfirm(tt, tt.gen.Load(), true, "")
+							}
+						}
+					}
 					tt.pendingInput = nil
 					tt.pendingLine = ""
 				}

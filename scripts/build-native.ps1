@@ -10,14 +10,8 @@ $releaseDir = Join-Path $repo 'build/windows-amd64'
 $appName = ([string][char]0x7cd6) + [char]0x5305 + '.exe'
 $app = Join-Path $releaseDir $appName
 if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { throw "Missing native executable: $app" }
-$daemonExe = Join-Path $releaseDir 'tangbaod.exe'
-$env:GOOS = 'windows'
-$env:GOARCH = 'amd64'
-& go build -mod=readonly -ldflags "-H=windowsgui -s -w" -o $daemonExe ./cmd/tangbaod
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-if (-not (Test-Path -LiteralPath $daemonExe -PathType Leaf)) { throw "Missing daemon executable: $daemonExe" }
 $ghosttyDll = Join-Path $releaseDir 'ghostty-vt.dll'
-if (-not (Test-Path -LiteralPath $ghosttyDll -PathType Leaf)) { throw "Missing Ghostty VT library alongside tangbaod.exe: $ghosttyDll" }
+if (-not (Test-Path -LiteralPath $ghosttyDll -PathType Leaf)) { throw "Missing Ghostty VT library: $ghosttyDll" }
 $installer = Get-ChildItem -LiteralPath $releaseDir -Filter 'tangbao-setup-*-amd64.exe' -File |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (!$installer) { throw 'Windows installer missing' }

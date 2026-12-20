@@ -138,10 +138,10 @@ func GlobalShortcutCatalog() []ShortcutSpec {
 			Key:      ui.KeyN,
 		},
 		{
-			ID:       "bot.new-baozi",
+			ID:       "bot.new-companion",
 			Category: ShortcutScopeBot,
 			Keys:     formatShortcutCombo(ui.Cmd|ui.Shift, ui.KeyN),
-			Title:    "新建包子",
+			Title:    "新建伙伴",
 			Mods:     ui.Cmd | ui.Shift,
 			Key:      ui.KeyN,
 		},
@@ -149,7 +149,7 @@ func GlobalShortcutCatalog() []ShortcutSpec {
 			ID:       "ade.new-agent-tab",
 			Category: ShortcutScopeADE,
 			Keys:     formatShortcutCombo(ui.Cmd, ui.KeyN),
-			Title:    "新建引擎 Chat",
+			Title:    "新建会话",
 			Mods:     ui.Cmd,
 			Key:      ui.KeyN,
 		},
@@ -229,7 +229,7 @@ func GlobalShortcutCatalog() []ShortcutSpec {
 			ID:       "ade.new-workspace",
 			Category: ShortcutScopeADE,
 			Keys:     formatShortcutCombo(ui.Cmd|ui.Shift, ui.KeyN),
-			Title:    "新建工作区",
+			Title:    "新建会话 / 工作区",
 			Mods:     ui.Cmd | ui.Shift,
 			Key:      ui.KeyN,
 		},
@@ -426,7 +426,7 @@ func (a *App) registerGlobalShortcuts(c *ui.Context) {
 
 	// Mode-scoped shortcuts (Bot / ADE)
 	bindPrimary(ui.Cmd, ui.KeyN, a.shortcutNewSessionOrTab)
-	bindPrimary(ui.Cmd|ui.Shift, ui.KeyN, a.shortcutNewBaoziOrWorkspace)
+	bindPrimary(ui.Cmd|ui.Shift, ui.KeyN, a.shortcutNewCompanionOrWorkspace)
 	bindPrimary(ui.Cmd|ui.Shift, ui.KeyT, a.shortcutNewTerminalTab)
 	bindPrimary(ui.Cmd, ui.KeyW, a.shortcutCloseActiveTab)
 	bindPrimary(ui.Cmd, ui.KeyBackslash, func() { a.shortcutSplitPane(splitHorizontal) })
@@ -517,14 +517,14 @@ func (a *App) shortcutNewSessionOrTab() {
 		return
 	}
 	a.ensureBotInit()
-	if a.bot.activeBaozi != "" {
-		a.createSideChat(a.bot.activeBaozi, "", "")
+	if a.bot.activeCompanion != "" {
+		a.createSideChat(a.bot.activeCompanion, "", "")
 		return
 	}
-	a.openCreateBaoziModal()
+	a.openCreateCompanionModal()
 }
 
-func (a *App) shortcutNewBaoziOrWorkspace() {
+func (a *App) shortcutNewCompanionOrWorkspace() {
 	if a.workspace == cds.WorkspaceCode {
 		a.ensureCodeInit()
 		if a.code.activeProject != "" {
@@ -535,7 +535,7 @@ func (a *App) shortcutNewBaoziOrWorkspace() {
 		return
 	}
 	a.ensureBotInit()
-	a.openCreateBaoziModal()
+	a.openCreateCompanionModal()
 }
 
 func (a *App) shortcutNewTerminalTab() {
@@ -543,7 +543,11 @@ func (a *App) shortcutNewTerminalTab() {
 		return
 	}
 	a.ensureCodeInit()
-	if task := a.activeCodeTask(); task != nil {
+	task := a.activeCodeTask()
+	if task == nil && a.code.activeProject != "" {
+		task = a.ensureMainWorkspaceForProject(a.code.activeProject)
+	}
+	if task != nil {
 		a.addWorkspaceTerminalTabToPane(task, task.activePaneID)
 	}
 }

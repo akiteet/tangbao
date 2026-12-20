@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"tangbao/agent/dialect"
 	"testing"
 )
 
@@ -161,9 +162,9 @@ func TestIterationCap(t *testing.T) {
 	}{
 		{name: "summary succeeds", limit: 2, toolRounds: 2},
 		{name: "summary fails", summaryErr: ErrIterationLimit, limit: 2, toolRounds: 2},
-		{name: "zero uses safety ceiling", toolRounds: 1000},
-		{name: "negative uses safety ceiling", limit: -1, toolRounds: 1000},
-		{name: "positive overrides safety ceiling", limit: 1001, toolRounds: 1001},
+		{name: "zero uses safety ceiling", toolRounds: DefaultMaxToolIterations},
+		{name: "negative uses safety ceiling", limit: -1, toolRounds: DefaultMaxToolIterations},
+		{name: "positive overrides safety ceiling", limit: DefaultMaxToolIterations + 1, toolRounds: DefaultMaxToolIterations + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			round := func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
@@ -256,83 +257,147 @@ func TestInterruptedToolBatchRecovery(t *testing.T) {
 			tools := setupTools(t)
 			if err := tools.Register(fakeTool{"fail", func(context.Context, json.RawMessage) (string, error) {
 				switch mode {
-				case "cancel": cancel(); return "", ctx.Err()
-				case "panic": panic("broken")
-				default: return "", errors.New("broken")
+				case "cancel":
+					cancel()
+					return "", ctx.Err()
+				case "panic":
+					panic("broken")
+				default:
+					return "", errors.New("broken")
 				}
-			}}); err != nil { t.Fatal(err) }
+			}}); err != nil {
+				t.Fatal(err)
+			}
 			calls := []ToolCall{{ID: "1", Name: "echo", Input: json.RawMessage(`{}`)}, {ID: "2", Name: "fail", Input: json.RawMessage(`{}`)}, {ID: "3", Name: "upper", Input: json.RawMessage(`{}`)}}
 			p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
 				func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error) { return calls, nil },
 				func(_ context.Context, history []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
 					counts := map[string]int{}
-					for _, m := range history { if m.Role == "tool" { counts[m.ToolCallID]++ } }
-					for _, call := range calls { if counts[call.ID] != 1 { t.Fatalf("invalid resumed history: %#v", history) } }
+					for _, m := range history {
+						if m.Role == "tool" {
+							counts[m.ToolCallID]++
+						}
+					}
+					for _, call := range calls {
+						if counts[call.ID] != 1 {
+							t.Fatalf("invalid resumed history: %#v", history)
+						}
+					}
 					return nil, nil
 				},
 			}}
 			var journal []Message
 			s := Session{Provider: p, Tools: tools, Append: func(m Message) error {
-				if mode == "persistence" && m.Role == "tool" && m.ToolCallID == "2" { return errors.New("disk failed") }
-				journal = append(journal, m); return nil
+				if mode == "persistence" && m.Role == "tool" && m.ToolCallID == "2" {
+					return errors.New("disk failed")
+				}
+				journal = append(journal, m)
+				return nil
 			}}
 			var frames []Frame
 			rejected := false
 			err := s.Run(ctx, "run", func(f Frame) error {
-				if rejected { t.Fatal("emitter called after rejection") }
+				if rejected {
+					t.Fatal("emitter called after rejection")
+				}
 				frames = append(frames, f)
-				if f.Type == FrameToolCall && f.ToolCallID == "1" && ((mode == "emit-start" && f.ToolInput != "") || (mode == "emit-result" && f.ToolInput == "")) { rejected = true; return errors.New("emit failed") }
+				if f.Type == FrameToolCall && f.ToolCallID == "1" && ((mode == "emit-start" && f.ToolInput != "") || (mode == "emit-result" && f.ToolInput == "")) {
+					rejected = true
+					return errors.New("emit failed")
+				}
 				return nil
 			})
-			if err == nil { t.Fatal("expected turn failure") }
+			if err == nil {
+				t.Fatal("expected turn failure")
+			}
 			if mode == "persistence" {
-				if !strings.Contains(err.Error(), "disk failed") { t.Fatalf("lost persistence error: %v", err) }
-				if err := s.Run(context.Background(), "retry", capture(&frames)); err == nil || p.index != 1 { t.Fatalf("provider called with incomplete history: %v", err) }
+				if !strings.Contains(err.Error(), "disk failed") {
+					t.Fatalf("lost persistence error: %v", err)
+				}
+				if err := s.Run(context.Background(), "retry", capture(&frames)); err == nil || p.index != 1 {
+					t.Fatalf("provider called with incomplete history: %v", err)
+				}
 				return
 			}
 			counts := map[string]int{}
-			for _, m := range journal { if m.Role == "tool" { counts[m.ToolCallID]++; if m.ToolCallID != "1" && !strings.HasPrefix(m.Content, "Tool interrupted:") { t.Fatalf("unexpected result: %#v", m) } } }
-			for _, call := range calls { if counts[call.ID] != 1 { t.Fatalf("results: %#v", journal) } }
-			if mode != "emit-start" {
-				for _, m := range journal {
-					if m.Role == "tool" && m.ToolCallID == "1" && m.Content != `{}` { t.Fatalf("successful result overwritten: %#v", journal) }
+			for _, m := range journal {
+				if m.Role == "tool" {
+					counts[m.ToolCallID]++
+					if m.ToolCallID != "1" && !strings.HasPrefix(m.Content, "Tool interrupted:") {
+						t.Fatalf("unexpected result: %#v", m)
+					}
 				}
 			}
-			if !rejected && frames[len(frames)-1].Type != FrameError { t.Fatalf("missing error frame: %#v", frames) }
-			if err := s.Run(context.Background(), "retry", capture(&frames)); err != nil { t.Fatal(err) }
+			for _, call := range calls {
+				if counts[call.ID] != 1 {
+					t.Fatalf("results: %#v", journal)
+				}
+			}
+			if mode != "emit-start" {
+				for _, m := range journal {
+					if m.Role == "tool" && m.ToolCallID == "1" && m.Content != `{}` {
+						t.Fatalf("successful result overwritten: %#v", journal)
+					}
+				}
+			}
+			if !rejected && frames[len(frames)-1].Type != FrameError {
+				t.Fatalf("missing error frame: %#v", frames)
+			}
+			if err := s.Run(context.Background(), "retry", capture(&frames)); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
 
 func TestUnknownToolResultContinues(t *testing.T) {
 	p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
-		func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error) { return []ToolCall{{ID: "missing", Name: "absent", Input: json.RawMessage(`{}`)}}, nil },
+		func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error) {
+			return []ToolCall{{ID: "missing", Name: "absent", Input: json.RawMessage(`{}`)}}, nil
+		},
 		func(_ context.Context, history []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
-			if got := history[len(history)-1]; got.Role != "tool" || got.ToolCallID != "missing" || got.Content != "unknown tool: absent; available: echo, upper" { t.Fatalf("result: %#v", got) }
+			if got := history[len(history)-1]; got.Role != "tool" || got.ToolCallID != "missing" || got.Content != "unknown tool: absent; available: echo, upper" {
+				t.Fatalf("result: %#v", got)
+			}
 			return nil, emit(Frame{Type: FrameDelta, Text: "done"})
 		},
 	}}
 	var frames []Frame
 	s := Session{Provider: p, Tools: setupTools(t)}
-	if err := s.Run(context.Background(), "run", capture(&frames)); err != nil { t.Fatal(err) }
-	if frames[len(frames)-1].Type != FrameDone { t.Fatalf("frames: %#v", frames) }
+	if err := s.Run(context.Background(), "run", capture(&frames)); err != nil {
+		t.Fatal(err)
+	}
+	if frames[len(frames)-1].Type != FrameDone {
+		t.Fatalf("frames: %#v", frames)
+	}
 }
 
 func TestS3P3ReasoningJSONAndClone(t *testing.T) {
 	original := Message{Role: "assistant", Content: "answer", Reasoning: "private reasoning"}
 	data, err := json.Marshal(original)
-	if err != nil { t.Fatal(err) }
-	if !strings.Contains(string(data), `"reasoning":"private reasoning"`) { t.Fatalf("JSON: %s", data) }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"reasoning":"private reasoning"`) {
+		t.Fatalf("JSON: %s", data)
+	}
 	var restored Message
-	if err := json.Unmarshal(data, &restored); err != nil { t.Fatal(err) }
-	if restored.Reasoning != original.Reasoning || cloneMessage(restored).Reasoning != original.Reasoning { t.Fatalf("restored: %#v", restored) }
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored.Reasoning != original.Reasoning || cloneMessage(restored).Reasoning != original.Reasoning {
+		t.Fatalf("restored: %#v", restored)
+	}
 }
 
 func TestBeforeToolStartSkipsUnstartedAndBalancesBatch(t *testing.T) {
 	secondCalled := false
 	reg := &Registry{}
 	_ = reg.Register(fakeTool{name: "first", run: func(_ context.Context, _ json.RawMessage) (string, error) { return "first-ok", nil }})
-	_ = reg.Register(fakeTool{name: "second", run: func(_ context.Context, _ json.RawMessage) (string, error) { secondCalled = true; return "second-ok", nil }})
+	_ = reg.Register(fakeTool{name: "second", run: func(_ context.Context, _ json.RawMessage) (string, error) {
+		secondCalled = true
+		return "second-ok", nil
+	}})
 
 	var ledgerRecords []ToolLedgerRecord
 	var injectedDelivered bool
@@ -428,4 +493,199 @@ func TestCancelBeforeTTFTDoesNotAppendEmptyAbortedAssistant(t *testing.T) {
 	if len(s.Messages) != 1 || s.Messages[0].Role != "user" {
 		t.Fatalf("expected no empty aborted assistant message, got %+v", s.Messages)
 	}
+}
+
+func TestConsecutiveIdenticalToolFailureCircuitBreaker(t *testing.T) {
+	t.Run("trips on 3 consecutive identical tool failures without burning extra quota", func(t *testing.T) {
+		reg := &Registry{}
+		_ = reg.Register(fakeTool{name: "read", run: func(_ context.Context, _ json.RawMessage) (string, error) {
+			return "Error: file not found", nil
+		}})
+		inputs := []string{`{"path":"missing.txt"}`, `{ "path" : "missing.txt" }`, `{"path":"missing.txt"}`}
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return []ToolCall{{ID: "c1", Name: "read", Input: json.RawMessage(inputs[0])}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return []ToolCall{{ID: "c2", Name: "read", Input: json.RawMessage(inputs[1])}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return []ToolCall{{ID: "c3", Name: "read", Input: json.RawMessage(inputs[2])}}, nil
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: reg}
+		err := s.Run(context.Background(), "read missing", capture(&frames))
+		if !errors.Is(err, ErrToolCircuitBreaker) {
+			t.Fatalf("Run err = %v, want ErrToolCircuitBreaker", err)
+		}
+		if p.index != 3 {
+			t.Fatalf("provider calls = %d, want 3 (must not burn a 4th call)", p.index)
+		}
+		hasNotice := false
+		for _, f := range frames {
+			if f.Type == FrameSystem && strings.Contains(f.Text, "熔断") {
+				hasNotice = true
+			}
+			if f.Type == FrameDone {
+				t.Fatal("must not emit FrameDone when circuit breaker fails")
+			}
+		}
+		if !hasNotice {
+			t.Fatalf("missing FrameSystem circuit breaker notice: %#v", frames)
+		}
+		last := s.Messages[len(s.Messages)-1]
+		if last.Role != "tool" || !strings.Contains(last.Content, "Circuit breaker") {
+			t.Fatalf("expected balanced tool result with circuit breaker notice, got %#v", last)
+		}
+	})
+
+	t.Run("resets streak on different args, different error, or success", func(t *testing.T) {
+		reg := &Registry{}
+		attempt := 0
+		_ = reg.Register(fakeTool{name: "probe", run: func(_ context.Context, in json.RawMessage) (string, error) {
+			attempt++
+			if strings.Contains(string(in), `"ok":true`) {
+				return "ok", nil
+			}
+			if attempt == 3 {
+				return "Error: permission denied", nil
+			}
+			return "Error: transient failure", nil
+		}})
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return []ToolCall{{ID: "1", Name: "probe", Input: json.RawMessage(`{"k":1}`)}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return []ToolCall{{ID: "2", Name: "probe", Input: json.RawMessage(`{"k":1}`)}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				// Different error resets streak to 1.
+				return []ToolCall{{ID: "3", Name: "probe", Input: json.RawMessage(`{"k":1}`)}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				// Success resets streak to 0.
+				return []ToolCall{{ID: "4", Name: "probe", Input: json.RawMessage(`{"ok":true}`)}}, nil
+			},
+			func(_ context.Context, _ []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
+				return nil, emit(Frame{Type: FrameDelta, Text: "done"})
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: reg}
+		if err := s.Run(context.Background(), "run", capture(&frames)); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}
+
+func TestImageRequestRejectedScopedFallback(t *testing.T) {
+	img := "data:image/png;base64,aGVsbG8="
+
+	t.Run("non-vision HTTP 400 does NOT strip or drop session images", func(t *testing.T) {
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return nil, errors.New("provider HTTP 400: invalid request: tool_call_id mismatch")
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: setupTools(t)}
+		err := s.RunWithImages(context.Background(), "inspect", []string{img}, capture(&frames))
+		if err == nil || !strings.Contains(err.Error(), "tool_call_id mismatch") {
+			t.Fatalf("expected original HTTP 400 error, got %v", err)
+		}
+		if len(s.Messages[0].Images) != 1 || s.Messages[0].Images[0] != img {
+			t.Fatalf("session history images were mutated on non-vision HTTP 400: %#v", s.Messages[0].Images)
+		}
+	})
+
+	t.Run("vision-rejected HTTP 400 retries without images in request copy only while preserving session history", func(t *testing.T) {
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, req []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				if len(req[0].Images) != 1 {
+					t.Fatalf("first attempt should include image, got %#v", req[0].Images)
+				}
+				return nil, errors.New("provider HTTP 400: this model does not support image inputs")
+			},
+			func(_ context.Context, req []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
+				if len(req[0].Images) != 0 {
+					t.Fatalf("retried request copy must strip images, got %#v", req[0].Images)
+				}
+				return nil, emit(Frame{Type: FrameDelta, Text: "text-only fallback answer"})
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: setupTools(t)}
+		if err := s.RunWithImages(context.Background(), "describe", []string{img}, capture(&frames)); err != nil {
+			t.Fatalf("RunWithImages failed: %v", err)
+		}
+		if p.index != 2 {
+			t.Fatalf("provider calls = %d, want 2", p.index)
+		}
+		if len(s.Messages[0].Images) != 1 || s.Messages[0].Images[0] != img {
+			t.Fatalf("session history images must be preserved after request-scoped fallback: %#v", s.Messages[0].Images)
+		}
+		if frames[len(frames)-1].Type != FrameDone {
+			t.Fatalf("final frame = %#v, want FrameDone", frames[len(frames)-1])
+		}
+	})
+}
+
+func TestLoopSkipsEmptyStopErrorStubAndPreservesThinkingBlocks(t *testing.T) {
+	t.Run("provider error before output does not persist empty StopError stub", func(t *testing.T) {
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, _ []Message, _ []Spec, _ func(Frame) error) ([]ToolCall, error) {
+				return nil, errors.New("provider HTTP 500")
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: setupTools(t)}
+		if err := s.Run(context.Background(), "hello", capture(&frames)); err == nil {
+			t.Fatal("expected provider error")
+		}
+		if len(s.Messages) != 1 || s.Messages[0].Role != "user" {
+			t.Fatalf("empty StopError stub must not be persisted, got %+v", s.Messages)
+		}
+	})
+
+	t.Run("multi-round tool call preserves ThinkingBlocks without leaking internal frame", func(t *testing.T) {
+		tb1 := dialect.ThinkingBlock{Type: "thinking", Thinking: "plan", Signature: "sig_round1"}
+		tb2 := dialect.ThinkingBlock{Type: "redacted_thinking", Data: "redacted_1"}
+		p := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+			func(_ context.Context, _ []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
+				_ = emit(Frame{Type: FrameReasoning, Text: "plan"})
+				_ = emit(Frame{Type: FrameThinkingBlock, ThinkingBlock: &tb1})
+				_ = emit(Frame{Type: FrameThinkingBlock, ThinkingBlock: &tb2})
+				_ = emit(Frame{Type: FrameDone, StopReason: dialect.StopToolUse})
+				return []ToolCall{{ID: "c1", Name: "echo", Input: json.RawMessage(`{"x":1}`)}}, nil
+			},
+			func(_ context.Context, history []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
+				if len(history) != 3 || history[1].Role != "assistant" {
+					t.Fatalf("unexpected round 2 history: %+v", history)
+				}
+				want := []dialect.ThinkingBlock{tb1, tb2}
+				if !reflect.DeepEqual(history[1].ThinkingBlocks, want) {
+					t.Fatalf("round 2 assistant ThinkingBlocks = %+v, want %+v", history[1].ThinkingBlocks, want)
+				}
+				_ = emit(Frame{Type: FrameDelta, Text: "done"})
+				_ = emit(Frame{Type: FrameDone, StopReason: dialect.StopStop})
+				return nil, nil
+			},
+		}}
+		var frames []Frame
+		s := Session{Provider: p, Tools: setupTools(t)}
+		if err := s.Run(context.Background(), "run", capture(&frames)); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		for _, f := range frames {
+			if f.Type == FrameThinkingBlock {
+				t.Fatalf("internal FrameThinkingBlock must not be forwarded to UI emitter: %+v", f)
+			}
+		}
+		want := []dialect.ThinkingBlock{tb1, tb2}
+		if len(s.Messages) != 4 || !reflect.DeepEqual(s.Messages[1].ThinkingBlocks, want) {
+			t.Fatalf("persisted assistant ThinkingBlocks = %+v, want %+v", s.Messages[1].ThinkingBlocks, want)
+		}
+	})
 }

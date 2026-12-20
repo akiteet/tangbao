@@ -526,3 +526,30 @@ func TestOAuthDisplayNameNormalizationAndCustomNamePreservation(t *testing.T) {
 		t.Fatal("chat-completions API-key provider should report SupportsImageGeneration() == true")
 	}
 }
+
+func TestCodexAndImageFallbackModelOverridesAndGeminiSpoofGuard(t *testing.T) {
+	t.Setenv("TANGBAO_CODEX_MODEL", "gpt-6.5-codex")
+	models := DefaultCodexModels()
+	if len(models) != 1 || models[0].ID != "gpt-6.5-codex" {
+		t.Fatalf("DefaultCodexModels with env override = %+v", models)
+	}
+
+	// Spoofed URL containing generativelanguage.googleapis.com in path must NOT
+	// select the Gemini fallback image model.
+	t.Setenv("TANGBAO_GEMINI_IMAGE_MODEL", "gemini-override")
+	t.Setenv("TANGBAO_OPENAI_IMAGE_MODEL", "openai-override")
+	spoofed := ProviderInfo{
+		ID:      "spoof",
+		BaseURL: "https://evil.example.com/generativelanguage.googleapis.com/v1",
+	}
+	if got := resolveImageModelForProvider(spoofed, ""); got != "openai-override" {
+		t.Fatalf("spoofed Gemini URL selected %q, want openai-override", got)
+	}
+	official := ProviderInfo{
+		ID:      "official",
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta",
+	}
+	if got := resolveImageModelForProvider(official, ""); got != "gemini-override" {
+		t.Fatalf("official Gemini URL selected %q, want gemini-override", got)
+	}
+}

@@ -19,8 +19,9 @@ const (
 )
 
 const (
-	sidebarMinWidth float32 = 180
-	sidebarMaxWidth float32 = 420
+	sidebarMinWidth        float32 = 180
+	sidebarMaxWidth        float32 = 420
+	topbarNavControlsWidth float32 = 106 // 74(WorkspaceSwitcher) + 4(gap) + 28(search)
 )
 
 func clampSidebarWidth(w float32) float32 {
@@ -68,68 +69,34 @@ func (a *App) effectiveSidebarWidth() float32 {
 // command palette, and floating notifications.
 func (a *App) View(c *ui.Context) {
 	a.settingsDrain()
+	a.drainBotUI()
 	a.maybeStartSilentUpdateCheck(c)
 
-	pal, motion, dark := a.resolvePalette(c)
+	pal, uiTheme, motion, dark := a.resolvePaletteAndTheme(c)
+	if a.lastDarkValid && a.lastDark != dark && cds.ThemeMode(a.themeMode) == cds.ThemeAuto {
+		a.mu.RLock()
+		obs := a.themeObserver
+		a.mu.RUnlock()
+		if obs != nil {
+			obs("system")
+		}
+	}
 	a.lastDark = dark
+	a.lastDarkValid = true
 	cds.ApplyMotion(c, motion)
 	cds.EnsureOverlayHost(c)
-	c.SetTheme(cds.ThemeWithAccent(dark, a.accentColorValue()))
+	c.SetTheme(uiTheme)
+	a.syncAllTerminalThemes(pal)
 
 	a.registerGlobalShortcuts(c)
 
-	renderMainColumn := func() {
+	renderMainColumn := func(wrapTools bool, status func()) {
 		ui.Column(c).
 			Grow(1).
 			MinWidth(0).
 			FillHeight().
 			Background(pal.CanvasBg).
 			Children(func() {
-				width, _ := c.Size()
-				sidebarWidth := a.effectiveSidebarWidth()
-				available := width - sidebarWidth
-				requiredWidth := float32(900)
-				if a.workspace == cds.WorkspaceCode {
-					requiredWidth = 620
-				} else if a.bot.groups.active != "" {
-					requiredWidth = 540
-				}
-				wrapTools := available < requiredWidth
-				status := func() {
-					if a.workspace == cds.WorkspaceCode {
-						a.codeTopbarStatus(c)
-					} else {
-						a.botTopbarStatus(c)
-					}
-				}
-				cds.TopBar(c, pal,
-					func() {
-						weight := 600
-						if a.workspace == cds.WorkspaceCode {
-							weight = 400
-						}
-						ui.Text(c, a.activeTopbarTitle()).MinWidth(0).
-							FontSize(cds.TextBody).
-							FontWeight(weight).
-							TextColor(pal.TextPrimary).
-							SingleLine()
-					},
-					func() {
-						if !wrapTools {
-							status()
-						}
-						if a.win != nil {
-							cds.WindowControls(c, pal, a.win.IsMaximized(), a.win.Minimize, func() {
-								if a.win.IsMaximized() {
-									a.win.Unmaximize()
-								} else {
-									a.win.Maximize()
-								}
-							}, a.win.Close)
-						}
-					},
-				)
-
 				if wrapTools {
 					ui.Row(c).
 						FillWidth().
@@ -179,30 +146,105 @@ func (a *App) View(c *ui.Context) {
 		displayW = animSidebarW
 	}
 
+	collapseLabel := "折叠侧栏"
+	if a.sidebarCollapsed {
+		collapseLabel = "展开侧栏"
+	}
+
 	shellBody.Children(func() {
-		ui.Row(c).
+		winW, _ := c.Size()
+		leftChromeW := max(displayW, cds.SidebarRailWidth+topbarNavControlsWidth+cds.Space2)
+		available := winW - leftChromeW
+		wrapTools := available < 620
+		status := func() {
+			if a.workspace == cds.WorkspaceCode {
+				a.codeTopbarStatus(c)
+			} else {
+				a.botTopbarStatus(c)
+			}
+		}
+
+		ui.Column(c).
 			Fill().
-			AlignItems(ui.Stretch).
 			Background(pal.CanvasBg).
 			Children(func() {
-				a.renderSidebar(c, pal, displayW)
-				renderMainColumn()
+				cds.TopBarFullWidth(c, pal,
+					func() {
+						ui.Box(c).
+							Width(cds.SidebarRailWidth).
+							Height(cds.HeaderHeight).
+							Shrink(0).
+							Center().
+							Children(func() {
+								if cds.IconButton(c, pal, "sidebar", collapseLabel, false).Clicked() {
+									a.sidebarCollapsed = !a.sidebarCollapsed
+								}
+							})
+						navSpacerW := max(float32(0), displayW-cds.SidebarRailWidth-topbarNavControlsWidth-cds.Space2)
+						ui.Box(c).Width(navSpacerW).Shrink(0)
+						ui.Row(c).
+							Shrink(0).
+							AlignItems(ui.Center).
+							Gap(cds.Space1).
+							Label("顶栏导航控制").
+							Children(func() {
+								if cds.WorkspaceSwitcher(c, pal, &a.workspace, nil).Changed() {
+									a.SetSettingsOpen(false)
+								}
+								if cds.IconButton(c, pal, "search", "搜索与命令 Ctrl+K", a.commandOpen).Clicked() {
+									a.openCommandPalette()
+								}
+							})
+						ui.Box(c).Width(cds.Space2).Shrink(0)
+						ui.Text(c, a.activeTopbarTitle()).MinWidth(0).
+							FontSize(cds.TextBody).
+							FontWeight(cds.WeightSemibold).
+							TextColor(pal.TextPrimary).
+							SingleLine()
+					},
+					func() {
+						if !wrapTools {
+							status()
+						}
+						if a.win != nil {
+							cds.WindowControls(c, pal, a.win.IsMaximized(), a.win.Minimize, func() {
+								if a.win.IsMaximized() {
+									a.win.Unmaximize()
+								} else {
+									a.win.Maximize()
+								}
+							}, a.win.Close)
+						}
+					},
+				)
+
+				ui.Row(c).
+					FillWidth().
+					Grow(1).
+					MinHeight(0).
+					AlignItems(ui.Stretch).
+					Background(pal.CanvasBg).
+					Children(func() {
+						a.renderSidebar(c, pal, displayW)
+						renderMainColumn(wrapTools, status)
+					})
 			})
 		if !a.sidebarCollapsed && !*sidebarAnimating {
-			winW, _ := c.Size()
 			maxDragW := sidebarMaxWidth
 			if winW > 0 {
 				maxDragW = min(sidebarMaxWidth, max(sidebarMinWidth, winW-cds.Space6))
 			}
 			handle := ui.Box(c).
 				Absolute().
-				Top(0).
+				Top(cds.HeaderHeight).
 				Bottom(0).
 				Left(displayW - 3).
 				Width(7).
 				Center().
 				Cursor(ui.CursorResizeEW).
 				Label("调整侧栏宽度")
+			wasHeld := ui.Local(handle, "sidebarWasHeld", func() bool { return false })
+			dragDirty := ui.Local(handle, "sidebarDragDirty", func() bool { return false })
 			dx, _, held := handle.Dragged()
 			if held || handle.Hovered() {
 				handle.Children(func() {
@@ -216,9 +258,16 @@ func (a *App) View(c *ui.Context) {
 				}
 				if next != a.sidebarWidth {
 					a.sidebarWidth = next
-					if a.deps.SaveSetting != nil {
-						_ = a.deps.SaveSetting("native.ui.sidebarWidth", float64(a.sidebarWidth))
-					}
+					*dragDirty = true
+				}
+			}
+			if held {
+				*wasHeld = true
+			} else if *wasHeld {
+				*wasHeld = false
+				if *dragDirty {
+					*dragDirty = false
+					a.saveSettingDebounced("native.ui.sidebarWidth", float64(a.sidebarWidth))
 				}
 			}
 		}
@@ -254,50 +303,22 @@ func (a *App) View(c *ui.Context) {
 	if a.shortcutsOpen {
 		a.renderShortcutsOverlay(c, pal)
 	}
+	if a.code.displayModal.open {
+		a.renderProjectDisplayModal(c, pal)
+	}
 	a.renderNotifications(c, pal)
 }
 
 func (a *App) renderSidebar(c *ui.Context, pal cds.Palette, width float32) {
-	collapseLabel := "折叠侧栏"
-	if a.sidebarCollapsed {
-		collapseLabel = "展开侧栏"
-	}
-
 	cds.SidebarShellWidth(c, pal, a.sidebarCollapsed, width,
-		func() {
-			if cds.IconButton(c, pal, "sidebar", collapseLabel, false).Clicked() {
-				a.sidebarCollapsed = !a.sidebarCollapsed
-			}
-			if !a.sidebarCollapsed {
-				ui.Spacer(c)
-				if cds.IconButton(c, pal, "search", "搜索与命令 Ctrl+K", a.commandOpen).Clicked() {
-					a.openCommandPalette()
-				}
-				if cds.WorkspaceSwitcher(c, pal, &a.workspace, nil).Changed() {
-					a.SetSettingsOpen(false)
-				}
-			}
-		},
+		nil,
 		func() {
 			if a.sidebarCollapsed {
-				ui.Column(c).
-					FillWidth().
-					Padding(cds.Space2, 0).
-					AlignItems(ui.Center).
-					Gap(cds.Space1).
-					Children(func() {
-						if cds.RailButton(c, pal, "tangbao", "糖包", a.workspace == cds.WorkspaceChat).Clicked() {
-							a.workspace = cds.WorkspaceChat
-							a.SetSettingsOpen(false)
-						}
-						if cds.RailButton(c, pal, "code", "糖码", a.workspace == cds.WorkspaceCode).Clicked() {
-							a.workspace = cds.WorkspaceCode
-							a.SetSettingsOpen(false)
-						}
-						if cds.RailButton(c, pal, "search", "搜索与命令 Ctrl+K", a.commandOpen).Clicked() {
-							a.openCommandPalette()
-						}
-					})
+				if a.workspace == cds.WorkspaceCode {
+					a.codeSidebarCollapsedRail(c, pal)
+				} else {
+					a.botSidebarCollapsedRail(c, pal)
+				}
 				return
 			}
 			if a.workspace == cds.WorkspaceCode {
@@ -312,39 +333,39 @@ func (a *App) renderSidebar(c *ui.Context, pal cds.Palette, width float32) {
 	)
 }
 
-func isWorkingBaoziState(state BaoziState) bool {
-	switch normalizeBaoziState(state) {
-	case BaoziStateThinking, BaoziStateWorking, BaoziStateSearching, BaoziStateConfused, BaoziStateFailed:
+func isWorkingCompanionState(state CompanionState) bool {
+	switch normalizeCompanionState(state) {
+	case CompanionStateThinking, CompanionStateWorking, CompanionStateSearching, CompanionStateConfused, CompanionStateFailed:
 		return true
 	default:
 		return false
 	}
 }
 
-func isActiveWorkingBaoziState(state BaoziState) bool {
-	switch normalizeBaoziState(state) {
-	case BaoziStateThinking, BaoziStateWorking, BaoziStateSearching, BaoziStateConfused:
+func isActiveWorkingCompanionState(state CompanionState) bool {
+	switch normalizeCompanionState(state) {
+	case CompanionStateThinking, CompanionStateWorking, CompanionStateSearching, CompanionStateConfused:
 		return true
 	default:
 		return false
 	}
 }
 
-func (a *App) mainBotEntry() (botBaoziEntry, BaoziState) {
-	if !a.bot.initialized && (a.deps.Tangma != nil || a.deps.BaoziDir != nil || a.deps.Dir != "") {
+func (a *App) mainBotEntry() (botCompanionEntry, CompanionState) {
+	if !a.bot.initialized && (a.deps.Tangma != nil || a.deps.CompanionDir != nil || a.deps.Dir != "") {
 		a.ensureBotInit()
 	}
 
-	var entry botBaoziEntry
-	var state BaoziState
+	var entry botCompanionEntry
+	var state CompanionState
 	found := false
 
-	// 1. Prefer the currently active baozi if it is working/failing.
-	if a.bot.activeBaozi != "" {
-		for _, bz := range a.bot.baozis {
-			if bz.Spec.Slug == a.bot.activeBaozi {
-				st := a.deriveBaoziMascotState(bz.Spec.Slug)
-				if isWorkingBaoziState(st) {
+	// 1. Prefer the currently active companion if it is working/failing.
+	if a.bot.activeCompanion != "" {
+		for _, bz := range a.bot.companions {
+			if bz.Spec.Slug == a.bot.activeCompanion {
+				st := a.deriveCompanionMascotState(bz.Spec.Slug)
+				if isWorkingCompanionState(st) {
 					entry, state, found = bz, st, true
 				}
 				break
@@ -352,64 +373,64 @@ func (a *App) mainBotEntry() (botBaoziEntry, BaoziState) {
 		}
 	}
 
-	// 2. Otherwise pick any baozi currently actively working (thinking/working/searching/confused).
+	// 2. Otherwise pick any companion currently actively working (thinking/working/searching/confused).
 	if !found {
-		for _, bz := range a.bot.baozis {
-			st := a.deriveBaoziMascotState(bz.Spec.Slug)
-			if isActiveWorkingBaoziState(st) {
+		for _, bz := range a.bot.companions {
+			st := a.deriveCompanionMascotState(bz.Spec.Slug)
+			if isActiveWorkingCompanionState(st) {
 				entry, state, found = bz, st, true
 				break
 			}
 		}
 	}
 
-	// 3. Otherwise pick any baozi in failed state.
+	// 3. Otherwise pick any companion in failed state.
 	if !found {
-		for _, bz := range a.bot.baozis {
-			st := a.deriveBaoziMascotState(bz.Spec.Slug)
-			if normalizeBaoziState(st) == BaoziStateFailed {
+		for _, bz := range a.bot.companions {
+			st := a.deriveCompanionMascotState(bz.Spec.Slug)
+			if normalizeCompanionState(st) == CompanionStateFailed {
 				entry, state, found = bz, st, true
 				break
 			}
 		}
 	}
 
-	// 4. Fall back to currently active/selected baozi.
-	if !found && a.bot.activeBaozi != "" {
-		for _, bz := range a.bot.baozis {
-			if bz.Spec.Slug == a.bot.activeBaozi {
-				entry, state, found = bz, a.deriveBaoziMascotState(bz.Spec.Slug), true
+	// 4. Fall back to currently active/selected companion.
+	if !found && a.bot.activeCompanion != "" {
+		for _, bz := range a.bot.companions {
+			if bz.Spec.Slug == a.bot.activeCompanion {
+				entry, state, found = bz, a.deriveCompanionMascotState(bz.Spec.Slug), true
 				break
 			}
 		}
 	}
 
-	// 5. Fall back to primary builtin baozi, then first baozi, then default.
+	// 5. Fall back to primary builtin companion, then first companion, then default.
 	if !found {
-		for _, bz := range a.bot.baozis {
-			if tangma.IsBuiltinBaozi(bz.Spec.Slug) {
-				entry, state, found = bz, a.deriveBaoziMascotState(bz.Spec.Slug), true
+		for _, bz := range a.bot.companions {
+			if tangma.IsBuiltinCompanion(bz.Spec.Slug) {
+				entry, state, found = bz, a.deriveCompanionMascotState(bz.Spec.Slug), true
 				break
 			}
 		}
 	}
-	if !found && len(a.bot.baozis) > 0 {
-		entry = a.bot.baozis[0]
-		state = a.deriveBaoziMascotState(entry.Spec.Slug)
+	if !found && len(a.bot.companions) > 0 {
+		entry = a.bot.companions[0]
+		state = a.deriveCompanionMascotState(entry.Spec.Slug)
 		found = true
 	}
 	if !found {
-		entry = botBaoziEntry{
-			Spec: tangma.BaoziSpec{
-				Slug: tangma.DefaultBaoziSlug,
+		entry = botCompanionEntry{
+			Spec: tangma.CompanionSpec{
+				Slug: tangma.DefaultCompanionSlug,
 				Name: "糖包",
 			},
 			DisplayName: "糖包",
 		}
-		state = a.deriveBaoziMascotState(entry.Spec.Slug)
+		state = a.deriveCompanionMascotState(entry.Spec.Slug)
 	}
 
-	if a.bot.identityEditOpen && a.bot.activeBaozi == entry.Spec.Slug {
+	if a.bot.identityEditOpen && a.bot.activeCompanion == entry.Spec.Slug {
 		entry.Spec.Avatar = a.bot.personaAvatar
 		if trimmed := strings.TrimSpace(a.bot.personaName); trimmed != "" {
 			entry.DisplayName = trimmed
@@ -690,7 +711,7 @@ func (a *App) paletteItems() []cds.CommandItem {
 		{
 			ID:       cmdWorkspaceChat,
 			Title:    "切换到糖包",
-			Subtitle: "打开对话与包子工作区",
+			Subtitle: "打开对话与伙伴工作区",
 			Category: "工作区",
 			Shortcut: formatShortcutCombo(ui.Cmd|ui.Shift, ui.KeyM),
 			Icon:     "chat",
@@ -698,7 +719,7 @@ func (a *App) paletteItems() []cds.CommandItem {
 		{
 			ID:       cmdWorkspaceCode,
 			Title:    "切换到糖码",
-			Subtitle: "打开项目与代码任务工作区",
+			Subtitle: "打开项目与代码工作区",
 			Category: "工作区",
 			Shortcut: formatShortcutCombo(ui.Cmd|ui.Shift, ui.KeyM),
 			Icon:     "code",

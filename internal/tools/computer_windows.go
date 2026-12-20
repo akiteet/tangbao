@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -23,41 +24,45 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 
-	pSetProcessDPIAware   = user32.NewProc("SetProcessDPIAware")
-	pGetSystemMetrics     = user32.NewProc("GetSystemMetrics")
-	pEnumWindows          = user32.NewProc("EnumWindows")
-	pIsWindowVisible      = user32.NewProc("IsWindowVisible")
-	pIsIconic             = user32.NewProc("IsIconic")
-	pGetWindowTextW       = user32.NewProc("GetWindowTextW")
-	pGetWindowThreadPID   = user32.NewProc("GetWindowThreadProcessId")
-	pGetWindowRect        = user32.NewProc("GetWindowRect")
-	pGetForegroundWindow  = user32.NewProc("GetForegroundWindow")
-	pSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
-	pShowWindow           = user32.NewProc("ShowWindow")
-	pPostMessageW         = user32.NewProc("PostMessageW")
-	pSetCursorPos         = user32.NewProc("SetCursorPos")
-	pSendInput            = user32.NewProc("SendInput")
-	pGetDC                = user32.NewProc("GetDC")
-	pReleaseDC            = user32.NewProc("ReleaseDC")
-	pOpenClipboard        = user32.NewProc("OpenClipboard")
-	pCloseClipboard       = user32.NewProc("CloseClipboard")
-	pEmptyClipboard       = user32.NewProc("EmptyClipboard")
-	pGetClipboardData     = user32.NewProc("GetClipboardData")
-	pSetClipboardData     = user32.NewProc("SetClipboardData")
-	pCreateCompatibleDC   = gdi32.NewProc("CreateCompatibleDC")
-	pCreateCompatibleBmp  = gdi32.NewProc("CreateCompatibleBitmap")
-	pSelectObject         = gdi32.NewProc("SelectObject")
-	pBitBlt               = gdi32.NewProc("BitBlt")
-	pGetDIBits            = gdi32.NewProc("GetDIBits")
-	pDeleteObject         = gdi32.NewProc("DeleteObject")
-	pDeleteDC             = gdi32.NewProc("DeleteDC")
-	pGlobalAlloc          = kernel32.NewProc("GlobalAlloc")
-	pGlobalLock           = kernel32.NewProc("GlobalLock")
-	pGlobalUnlock         = kernel32.NewProc("GlobalUnlock")
-	pShellExecuteW        = shell32.NewProc("ShellExecuteW")
+	pGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	pEnumWindows         = user32.NewProc("EnumWindows")
+	pIsWindowVisible     = user32.NewProc("IsWindowVisible")
+	pIsIconic            = user32.NewProc("IsIconic")
+	pGetWindowTextW      = user32.NewProc("GetWindowTextW")
+	pGetWindowThreadPID  = user32.NewProc("GetWindowThreadProcessId")
+	pGetWindowRect       = user32.NewProc("GetWindowRect")
+	pGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	pSetForegroundWindow = user32.NewProc("SetForegroundWindow")
+	pShowWindow          = user32.NewProc("ShowWindow")
+	pPostMessageW        = user32.NewProc("PostMessageW")
+	pSetCursorPos        = user32.NewProc("SetCursorPos")
+	pSendInput           = user32.NewProc("SendInput")
+	pGetDC               = user32.NewProc("GetDC")
+	pReleaseDC           = user32.NewProc("ReleaseDC")
+	pOpenClipboard       = user32.NewProc("OpenClipboard")
+	pCloseClipboard      = user32.NewProc("CloseClipboard")
+	pEmptyClipboard      = user32.NewProc("EmptyClipboard")
+	pGetClipboardData    = user32.NewProc("GetClipboardData")
+	pSetClipboardData    = user32.NewProc("SetClipboardData")
+	pCreateCompatibleDC  = gdi32.NewProc("CreateCompatibleDC")
+	pCreateCompatibleBmp = gdi32.NewProc("CreateCompatibleBitmap")
+	pSelectObject        = gdi32.NewProc("SelectObject")
+	pBitBlt              = gdi32.NewProc("BitBlt")
+	pGetDIBits           = gdi32.NewProc("GetDIBits")
+	pDeleteObject        = gdi32.NewProc("DeleteObject")
+	pDeleteDC            = gdi32.NewProc("DeleteDC")
+	pGlobalAlloc         = kernel32.NewProc("GlobalAlloc")
+	pGlobalFree          = kernel32.NewProc("GlobalFree")
+	pGlobalLock          = kernel32.NewProc("GlobalLock")
+	pGlobalSize          = kernel32.NewProc("GlobalSize")
+	pGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
+	pShellExecuteW       = shell32.NewProc("ShellExecuteW")
 )
 
-func init() { pSetProcessDPIAware.Call() }
+const (
+	createNoWindow    = 0x08000000
+	maxClipboardBytes = 4 << 20
+)
 
 // ptr converts a Win32 address without tripping vet's unsafeptr check.
 func ptr(p uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&p)) }
@@ -91,23 +96,30 @@ func captureScreen(rect image.Rectangle) (*image.RGBA, error) {
 	}
 	defer pReleaseDC.Call(0, screen)
 	mem, _, _ := pCreateCompatibleDC.Call(screen)
+	if mem == 0 {
+		return nil, errors.New("CreateCompatibleDC failed")
+	}
 	defer pDeleteDC.Call(mem)
 	bmp, _, _ := pCreateCompatibleBmp.Call(screen, uintptr(w), uintptr(h))
 	if bmp == 0 {
 		return nil, errors.New("CreateCompatibleBitmap failed")
 	}
 	defer pDeleteObject.Call(bmp)
-	pSelectObject.Call(mem, bmp)
+	oldBmp, _, _ := pSelectObject.Call(mem, bmp)
+	if oldBmp == 0 {
+		return nil, errors.New("SelectObject failed")
+	}
+	defer pSelectObject.Call(mem, oldBmp)
 	if ok, _, _ := pBitBlt.Call(mem, 0, 0, uintptr(w), uintptr(h), screen, uintptr(rect.Min.X), uintptr(rect.Min.Y), 0x00CC0020); ok == 0 {
 		return nil, errors.New("BitBlt failed")
 	}
 	header := struct {
-		Size                         uint32
-		Width, Height                int32
-		Planes, BitCount             uint16
-		Compression, SizeImage       uint32
-		XPels, YPels                 int32
-		ClrUsed, ClrImportant        uint32
+		Size                   uint32
+		Width, Height          int32
+		Planes, BitCount       uint16
+		Compression, SizeImage uint32
+		XPels, YPels           int32
+		ClrUsed, ClrImportant  uint32
 	}{Size: 40, Width: int32(w), Height: -int32(h), Planes: 1, BitCount: 32}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	if n, _, _ := pGetDIBits.Call(mem, bmp, 0, uintptr(h), uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&header)), 0); n == 0 {
@@ -119,27 +131,74 @@ func captureScreen(rect image.Rectangle) (*image.RGBA, error) {
 	return img, nil
 }
 
+type enumWindowsState struct {
+	fg  uintptr
+	out []deskWindow
+}
+
+var (
+	enumWindowsOnce   sync.Once
+	enumWindowsCB     uintptr
+	enumWindowsMu     sync.Mutex
+	enumWindowsNextID uintptr
+	enumWindowsStates = make(map[uintptr]*enumWindowsState)
+)
+
+func enumWindowsProc(hwnd, lParam uintptr) uintptr {
+	if vis, _, _ := pIsWindowVisible.Call(hwnd); vis == 0 {
+		return 1
+	}
+	buf := make([]uint16, 256)
+	n, _, _ := pGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), 256)
+	if n == 0 {
+		return 1
+	}
+	var pid uint32
+	pGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	rect, _ := windowRect(hwnd)
+	icon, _, _ := pIsIconic.Call(hwnd)
+
+	enumWindowsMu.Lock()
+	state := enumWindowsStates[lParam]
+	if state != nil {
+		state.out = append(state.out, deskWindow{
+			Handle:     int64(hwnd),
+			Title:      syscall.UTF16ToString(buf[:n]),
+			PID:        pid,
+			Rect:       rect,
+			Minimized:  icon != 0,
+			Foreground: hwnd == state.fg,
+		})
+	}
+	enumWindowsMu.Unlock()
+	return 1
+}
+
+func getEnumWindowsCallback() uintptr {
+	enumWindowsOnce.Do(func() {
+		enumWindowsCB = syscall.NewCallback(enumWindowsProc)
+	})
+	return enumWindowsCB
+}
+
 func listWindows() ([]deskWindow, error) {
 	fg, _, _ := pGetForegroundWindow.Call()
-	var out []deskWindow
-	cb := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-		if vis, _, _ := pIsWindowVisible.Call(hwnd); vis == 0 {
-			return 1
-		}
-		buf := make([]uint16, 256)
-		n, _, _ := pGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), 256)
-		if n == 0 {
-			return 1
-		}
-		var pid uint32
-		pGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		rect, _ := windowRect(hwnd)
-		icon, _, _ := pIsIconic.Call(hwnd)
-		out = append(out, deskWindow{Handle: int64(hwnd), Title: syscall.UTF16ToString(buf[:n]), PID: pid, Rect: rect, Minimized: icon != 0, Foreground: hwnd == fg})
-		return 1
-	})
-	pEnumWindows.Call(cb, 0)
-	return out, nil
+	state := &enumWindowsState{fg: fg}
+	enumWindowsMu.Lock()
+	enumWindowsNextID++
+	if enumWindowsNextID == 0 {
+		enumWindowsNextID++
+	}
+	id := enumWindowsNextID
+	enumWindowsStates[id] = state
+	enumWindowsMu.Unlock()
+	defer func() {
+		enumWindowsMu.Lock()
+		delete(enumWindowsStates, id)
+		enumWindowsMu.Unlock()
+	}()
+	pEnumWindows.Call(getEnumWindowsCallback(), id)
+	return state.out, nil
 }
 
 func controlWindow(hwnd uintptr, action string) error {
@@ -167,24 +226,24 @@ func controlWindow(hwnd uintptr, action string) error {
 }
 
 type mouseInput struct {
-	typ        uint32
-	_          uint32
-	dx, dy     int32
-	data       uint32
-	flags      uint32
-	time       uint32
-	_          uint32
-	extra      uintptr
+	typ    uint32
+	_      uint32
+	dx, dy int32
+	data   uint32
+	flags  uint32
+	time   uint32
+	_      uint32
+	extra  uintptr
 }
 
 type keyInput struct {
-	typ        uint32
-	_          uint32
-	vk, scan   uint16
-	flags      uint32
-	time       uint32
-	extra      uintptr
-	_          [8]byte
+	typ      uint32
+	_        uint32
+	vk, scan uint16
+	flags    uint32
+	time     uint32
+	extra    uintptr
+	_        [8]byte
 }
 
 func sendMouse(flags uint32, data int32) {
@@ -257,10 +316,32 @@ func withClipboard(fn func() error) error {
 	return errors.New("clipboard is busy")
 }
 
+func decodeBoundedClipboardUTF16(raw []uint16) string {
+	end := len(raw)
+	for i, u := range raw {
+		if u == 0 {
+			end = i
+			break
+		}
+	}
+	return string(utf16.Decode(raw[:end]))
+}
+
 func clipboardGet() (text string, err error) {
 	err = withClipboard(func() error {
 		h, _, _ := pGetClipboardData.Call(13)
 		if h == 0 {
+			return nil
+		}
+		size, _, _ := pGlobalSize.Call(h)
+		if size == 0 {
+			return nil
+		}
+		if size > maxClipboardBytes {
+			size = maxClipboardBytes
+		}
+		maxUnits := int(size / 2)
+		if maxUnits <= 0 {
 			return nil
 		}
 		p, _, _ := pGlobalLock.Call(h)
@@ -268,15 +349,8 @@ func clipboardGet() (text string, err error) {
 			return errors.New("GlobalLock failed")
 		}
 		defer pGlobalUnlock.Call(h)
-		var units []uint16
-		for off := uintptr(0); ; off += 2 {
-			u := *(*uint16)(ptr(p + off))
-			if u == 0 {
-				break
-			}
-			units = append(units, u)
-		}
-		text = string(utf16.Decode(units))
+		raw := unsafe.Slice((*uint16)(ptr(p)), maxUnits)
+		text = decodeBoundedClipboardUTF16(raw)
 		return nil
 	})
 	return text, err
@@ -291,9 +365,14 @@ func clipboardSet(text string) error {
 			return errors.New("GlobalAlloc failed")
 		}
 		p, _, _ := pGlobalLock.Call(h)
+		if p == 0 {
+			pGlobalFree.Call(h)
+			return errors.New("GlobalLock failed")
+		}
 		copy(unsafe.Slice((*uint16)(ptr(p)), len(units)), units)
 		pGlobalUnlock.Call(h)
 		if r, _, _ := pSetClipboardData.Call(13, h); r == 0 {
+			pGlobalFree.Call(h)
 			return errors.New("SetClipboardData failed")
 		}
 		return nil
@@ -315,7 +394,7 @@ func openTarget(target string) error {
 func runPowerShell(ctx context.Context, script string, env []string) (string, error) {
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script)
 	cmd.Env = append(os.Environ(), env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

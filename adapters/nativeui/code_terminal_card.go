@@ -18,7 +18,8 @@ func (a *App) startCodeTerminalInit() {
 	isDark := a.effectiveDark()
 	accent := a.accentColorValue()
 	lightTheme, darkTheme := terminalThemePair(accent)
-	env := terminalThemeEnv(isDark)
+	shellCmd := a.preferredInteractiveShellCmd()
+	env := appendShellEnvForCmd(terminalThemeEnv(isDark), shellCmd)
 
 	newTerm := a.code.newTerm
 	if newTerm == nil {
@@ -28,6 +29,7 @@ func (a *App) startCodeTerminalInit() {
 		}
 		newTerm = func(dir string) (*terminal.Terminal, error) {
 			return terminal.New(terminal.Options{
+				Command:   shellCmd,
 				Env:       env,
 				Font:      terminal.Font{Family: cds.FontMono, Size: cds.TextCaption},
 				Theme:     lightTheme,
@@ -66,13 +68,7 @@ func (a *App) startCodeTerminalInit() {
 			a.code.termErr = "未能创建终端实例"
 			a.code.termState = codeTermFailed
 		} else {
-			if isDark {
-				term.UseTheme(darkTheme)
-				a.code.termTheme = newTerminalThemeStamp(cds.DarkPaletteWithAccent(accent))
-			} else {
-				term.UseTheme(lightTheme)
-				a.code.termTheme = newTerminalThemeStamp(cds.LightPaletteWithAccent(accent))
-			}
+			applyInitialTerminalTheme(term, a.effectiveDark(), a.accentColorValue(), &a.code.termTheme)
 			a.code.term = term
 			a.code.termState = codeTermReady
 		}

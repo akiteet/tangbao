@@ -353,11 +353,14 @@ func (a *App) startEditBuiltinACPEngine(engine acphost.EngineInfo) {
 
 	tuiCmd := strings.TrimSpace(engine.DefaultTUICommand)
 	if tuiCmd == "" {
+		tuiCmd = strings.TrimSpace(engine.CLIPath)
+	}
+	if tuiCmd == "" {
 		tuiCmd = strings.TrimSpace(engine.TUICommand)
 	}
 	tuiArgs := engine.DefaultTUIArgs
-	if engine.HasOverride && engine.TUIArgs != nil {
-		tuiArgs = engine.TUIArgs
+	if engine.HasOverride && engine.TUILaunchArgs != nil {
+		tuiArgs = engine.TUILaunchArgs
 	}
 	tuiCmd, tuiArgs = acphost.NormalizeCommandAndArgs(tuiCmd, tuiArgs)
 	env := engine.Env
@@ -512,16 +515,24 @@ func enginePathDisplay(engine acphost.EngineInfo, customSpec *acphost.CustomEngi
 		}
 	}
 	if engine.SupportsTUI {
-		tuiCmd := strings.TrimSpace(engine.DefaultTUICommand)
-		tuiArgs := engine.DefaultTUIArgs
+		tuiCmd := strings.TrimSpace(engine.CLIPath)
+		tuiArgs := engine.TUILaunchArgs
+		if tuiCmd == "" {
+			tuiCmd = strings.TrimSpace(engine.DefaultTUICommand)
+			if len(tuiArgs) == 0 && !engine.HasOverride {
+				tuiArgs = engine.DefaultTUIArgs
+			}
+		}
 		if tuiCmd == "" {
 			tuiCmd = strings.TrimSpace(engine.TUICommand)
-			tuiArgs = engine.TUIArgs
+			if len(tuiArgs) == 0 {
+				tuiArgs = engine.TUIArgs
+			}
 		}
 		if formatted := formatCmdWithArgs(tuiCmd, tuiArgs); formatted != "" {
-			return "仅终端 CLI：" + formatted
+			return "仅终端：" + formatted
 		}
-		return "仅终端 CLI"
+		return "仅终端"
 	}
 	if engine.Custom && customSpec != nil {
 		if formatted := formatCmdWithArgs(customSpec.Command, customSpec.Args); formatted != "" {
@@ -535,14 +546,6 @@ func enginePathDisplay(engine acphost.EngineInfo, customSpec *acphost.CustomEngi
 		return formatted
 	}
 	return "未检测到路径"
-}
-
-func (a *App) syncCodeEngineEnabled(id string, enabled bool) {
-	for i := range a.code.engines {
-		if strings.EqualFold(a.code.engines[i].ID, id) {
-			a.code.engines[i].Enabled = enabled
-		}
-	}
 }
 
 func (a *App) reconcileDefaultEngineAfterDisable(disabledID string) {
@@ -583,7 +586,7 @@ func (a *App) setSettingsEngineEnabled(c *ui.Context, engine acphost.EngineInfo,
 	a.code.capabilities.close()
 	s.acpCustom = a.deps.ACP.ListCustomEngines()
 	s.engines = a.deps.ACP.ListAll()
-	a.syncCodeEngineEnabled(engine.ID, nextEnabled)
+	a.applyCodeEngines(s.engines)
 	if !nextEnabled {
 		a.reconcileDefaultEngineAfterDisable(engine.ID)
 	}
@@ -597,6 +600,257 @@ func (a *App) setSettingsEngineEnabled(c *ui.Context, engine acphost.EngineInfo,
 	} else {
 		a.Notify("已停用引擎 " + label)
 	}
+}
+
+func formatEngineVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if strings.HasPrefix(v, "v") || strings.HasPrefix(v, "V") {
+		return v
+	}
+	return "v" + v
+}
+
+type engineVersionLine struct {
+	text  string
+	color ui.Color
+}
+
+func buildEngineVersionLines(
+	pal cds.Palette,
+	engine acphost.EngineInfo,
+	updateStatus acphost.EngineUpdateStatus,
+	hasUpdate, isRunningThis, isQueuedThis bool,
+	runningAction string,
+	qPos int,
+) ([]engineVersionLine, string) {
+	if isRunningThis {
+		return []engineVersionLine{{text: engineActionRunningLabel(runningAction), color: pal.Brand}}, ""
+	}
+	if isQueuedThis {
+		return []engineVersionLine{{text: fmt.Sprintf("排队中 (#%d)", qPos), color: pal.Warning}}, ""
+	}
+	primaryColor := pal.TextSecondary
+	if !engine.Enabled {
+		primaryColor = pal.TextMuted
+	}
+	hasUpdAvail := hasUpdate && updateStatus.Status == "update-available" && strings.TrimSpace(updateStatus.LatestVersion) != "" && engine.Enabled
+	updScope := strings.TrimSpace(updateStatus.Scope)
+	if updScope == "" {
+		if engine.ACPMode == acphost.ACPModeAdapter {
+			updScope = "adapter"
+		} else {
+			updScope = "engine"
+		}
+	}
+	tip := updateStatus.Message
+
+	if engine.Custom {
+		ver := formatEngineVersion(engine.Version)
+		if ver == "" {
+			ver = formatEngineVersion(engine.ACPVersion)
+		}
+		if ver == "" && hasUpdate {
+			ver = formatEngineVersion(updateStatus.InstalledVersion)
+		}
+		prefix := "ACP"
+		subLabel := "自定义引擎"
+		if !engine.SupportsACP && engine.SupportsTUI {
+			prefix = "Agent"
+			subLabel = "自定义终端"
+		}
+		if hasUpdAvail {
+			cur := formatEngineVersion(updateStatus.InstalledVersion)
+			if cur == "" {
+				cur = ver
+			}
+			latest := formatEngineVersion(updateStatus.LatestVersion)
+			line1 := prefix + " → " + latest
+			if cur != "" {
+				line1 = prefix + " " + cur + " → " + latest
+			}
+			return []engineVersionLine{
+				{text: line1, color: pal.Brand},
+				{text: subLabel, color: pal.TextMuted},
+			}, tip
+		}
+		if ver != "" {
+			return []engineVersionLine{
+				{text: prefix + " " + ver, color: primaryColor},
+				{text: subLabel, color: pal.TextMuted},
+			}, tip
+		}
+		return []engineVersionLine{
+			{text: prefix + " 版本未知", color: pal.TextMuted},
+			{text: subLabel, color: pal.TextMuted},
+		}, tip
+	}
+
+	if engine.ACPMode == acphost.ACPModeAdapter {
+		var lines []engineVersionLine
+		cliVer := formatEngineVersion(engine.CLIVersion)
+		switch {
+		case hasUpdAvail && updScope == "engine":
+			cur := formatEngineVersion(updateStatus.InstalledVersion)
+			if cur == "" {
+				cur = cliVer
+			}
+			latest := formatEngineVersion(updateStatus.LatestVersion)
+			if cur != "" {
+				lines = append(lines, engineVersionLine{text: "Agent " + cur + " → " + latest, color: pal.Brand})
+			} else {
+				lines = append(lines, engineVersionLine{text: "Agent → " + latest, color: pal.Brand})
+			}
+		case engine.CLIInstalled || engine.SupportsTUI:
+			if cliVer != "" {
+				lines = append(lines, engineVersionLine{text: "Agent " + cliVer, color: primaryColor})
+			} else {
+				lines = append(lines, engineVersionLine{text: "Agent 版本未知", color: pal.TextMuted})
+			}
+		default:
+			lines = append(lines, engineVersionLine{text: "Agent 未安装", color: pal.Warning})
+		}
+
+		acpVer := formatEngineVersion(engine.ACPVersion)
+		switch {
+		case hasUpdAvail && updScope == "adapter":
+			cur := formatEngineVersion(updateStatus.InstalledVersion)
+			if cur == "" {
+				cur = acpVer
+			}
+			latest := formatEngineVersion(updateStatus.LatestVersion)
+			if cur != "" {
+				lines = append(lines, engineVersionLine{text: "ACP " + cur + " → " + latest, color: pal.Brand})
+			} else {
+				lines = append(lines, engineVersionLine{text: "ACP → " + latest, color: pal.Brand})
+			}
+		case engine.SupportsACP || engine.ACPInstalled:
+			if acpVer != "" {
+				lines = append(lines, engineVersionLine{text: "ACP " + acpVer, color: pal.TextMuted})
+			} else {
+				lines = append(lines, engineVersionLine{text: "ACP 版本未知", color: pal.TextMuted})
+			}
+		default:
+			lines = append(lines, engineVersionLine{text: "ACP 未安装", color: pal.Warning})
+		}
+		return lines, tip
+	}
+
+	// Builtin-ACP engine: always render a uniform 2-line layout matching
+	// adapter engines so the 版本 column aligns cleanly and row heights stay identical.
+	secondLine := "内置 ACP"
+	if !engine.SupportsACP && !engine.ACPInstalled && engine.Kind != "acp" && engine.ACPMode != acphost.ACPModeBuiltin {
+		secondLine = "仅终端"
+	}
+	ver := formatEngineVersion(engine.CLIVersion)
+	if ver == "" {
+		ver = formatEngineVersion(engine.ACPVersion)
+	}
+	if ver == "" {
+		ver = formatEngineVersion(engine.Version)
+	}
+	if ver == "" && hasUpdate {
+		ver = formatEngineVersion(updateStatus.InstalledVersion)
+	}
+	if hasUpdAvail {
+		cur := formatEngineVersion(updateStatus.InstalledVersion)
+		if cur == "" {
+			cur = ver
+		}
+		latest := formatEngineVersion(updateStatus.LatestVersion)
+		lineText := "Agent → " + latest
+		if cur != "" {
+			lineText = "Agent " + cur + " → " + latest
+		}
+		return []engineVersionLine{
+			{text: lineText, color: pal.Brand},
+			{text: secondLine, color: pal.TextMuted},
+		}, tip
+	}
+	if ver != "" {
+		return []engineVersionLine{
+			{text: "Agent " + ver, color: primaryColor},
+			{text: secondLine, color: pal.TextMuted},
+		}, tip
+	}
+	return []engineVersionLine{
+		{text: "Agent 版本未知", color: pal.TextMuted},
+		{text: secondLine, color: pal.TextMuted},
+	}, tip
+}
+
+func engineTwoLayerSummary(engine acphost.EngineInfo, sourceReason string) string {
+	if engine.Custom {
+		if engine.SupportsACP && engine.SupportsTUI {
+			return "自定义对话与终端"
+		}
+		if engine.SupportsACP {
+			return "自定义 ACP 引擎"
+		}
+		if engine.SupportsTUI {
+			return "自定义终端引擎"
+		}
+		return "未检测到可执行文件"
+	}
+
+	withSource := func(base string) string {
+		if sourceReason != "" && !strings.Contains(base, sourceReason) {
+			return base + " · " + sourceReason
+		}
+		return base
+	}
+	switch engine.LayerState() {
+	case acphost.EngineLayerReady:
+		if engine.ACPMode == acphost.ACPModeAdapter {
+			return withSource("主程序 + 独立 ACP 适配器")
+		}
+		return withSource("内置 ACP 模式")
+	case acphost.EngineLayerCLIOnly:
+		if engine.ACPMode == acphost.ACPModeAdapter {
+			return withSource("主程序已安装 · 未安装 ACP 适配器")
+		}
+		return withSource("主程序已安装 · 仅终端可用")
+	case acphost.EngineLayerAdapterOnly:
+		return withSource("缺少主程序 · 仅有 ACP 适配器")
+	}
+	if sourceReason != "" {
+		return sourceReason
+	}
+	if engine.Kind == "acp" {
+		return "内置 ACP 模式"
+	}
+	return "仅终端"
+}
+
+func enginePathTooltip(engine acphost.EngineInfo, customSpec *acphost.CustomEngineSpec, sourceReason string) string {
+	var lines []string
+	cliPath := strings.TrimSpace(engine.CLIPath)
+	if cliPath == "" && engine.SupportsTUI {
+		cliPath = strings.TrimSpace(engine.DefaultTUICommand)
+		if cliPath == "" {
+			cliPath = strings.TrimSpace(engine.TUICommand)
+		}
+	}
+	tuiArgs := engine.TUILaunchArgs
+	if len(tuiArgs) == 0 && !engine.HasOverride {
+		tuiArgs = engine.DefaultTUIArgs
+	}
+	acpPath := strings.TrimSpace(engine.ACPPath)
+	if acpPath == "" {
+		acpPath = strings.TrimSpace(engine.Path)
+	}
+	if cliPath != "" && acpPath != "" && (!strings.EqualFold(filepath.Clean(cliPath), filepath.Clean(acpPath)) || len(tuiArgs) > 0 || len(engine.LaunchArgs) > 0) {
+		lines = append(lines, "终端程序："+formatCmdWithArgs(cliPath, tuiArgs))
+		lines = append(lines, "ACP 入口："+formatCmdWithArgs(acpPath, engine.LaunchArgs))
+	} else if disp := enginePathDisplay(engine, customSpec, sourceReason); disp != "" {
+		lines = append(lines, disp)
+	}
+	if sourceReason != "" && len(lines) > 0 && !strings.Contains(lines[0], sourceReason) {
+		lines = append(lines, sourceReason)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func engineInstallHint(engine acphost.EngineInfo, canInstall bool) string {
@@ -724,6 +978,13 @@ func (a *App) settingsBehaviorSection(c *ui.Context, pal cds.Palette) {
 	})
 }
 
+const (
+	engineCapColWidth     float32 = 100
+	engineVersionColWidth float32 = 216
+	engineEnableColWidth  float32 = 44
+	engineMoreColWidth    float32 = 28
+)
+
 func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 	s := &a.settings
 	a.ensureACPQueueSubscribed()
@@ -764,10 +1025,14 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 			seenCustom[engine.ID] = true
 			copySpec := sp
 			specPtr = &copySpec
-			installed = append(installed, engineEntry{info: engine, customSpec: specPtr})
+			if engine.Available {
+				installed = append(installed, engineEntry{info: engine, customSpec: specPtr})
+			} else {
+				uninstalled = append(uninstalled, engineEntry{info: engine, customSpec: specPtr})
+			}
 			continue
 		}
-		if engine.Available || engine.HasOverride {
+		if engine.Available {
 			installed = append(installed, engineEntry{info: engine})
 		} else {
 			uninstalled = append(uninstalled, engineEntry{info: engine})
@@ -778,7 +1043,7 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 			continue
 		}
 		copySpec := spec
-		installed = append(installed, engineEntry{
+		uninstalled = append(uninstalled, engineEntry{
 			info: acphost.EngineInfo{
 				ID:        spec.ID,
 				Label:     spec.Label,
@@ -788,12 +1053,25 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 				Icon:      spec.Icon,
 				Custom:    true,
 				Enabled:   spec.Enabled,
-				Available: spec.Enabled,
+				Available: false,
 				Kind:      "acp",
 			},
 			customSpec: &copySpec,
 		})
 	}
+	uninstalledPriority := func(e acphost.EngineInfo) int {
+		switch {
+		case e.AdapterOrphaned:
+			return 0
+		case e.HasOverride || e.Custom:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(uninstalled, func(i, j int) bool {
+		return uninstalledPriority(uninstalled[i].info) < uninstalledPriority(uninstalled[j].info)
+	})
 
 	var updatableIDs []string
 	for _, item := range installed {
@@ -817,7 +1095,7 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				ui.Text(c, "本机 ACP 引擎").
 					FontSize(cds.TextHeading).
-					FontWeight(600).
+					FontWeight(cds.UIWeight(cds.WeightSemibold)).
 					TextColor(pal.TextPrimary).
 					Role(ui.RoleHeading).
 					Level(2)
@@ -883,19 +1161,23 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 
 		if len(installed) > 0 {
 			ui.Column(c).FillWidth().Gap(cds.Space2).Children(func() {
-				ui.Row(c).FillWidth().Padding(0, cds.Space2, 0, cds.Space1).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
+				ui.Row(c).FillWidth().Padding(0, cds.Space4+1, 0, cds.Space1).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
 					ui.Text(c, fmt.Sprintf("已安装 · %d", len(installed))).
 						FontSize(cds.TextCaption).
-						FontWeight(500).
+						FontWeight(cds.UIWeight(cds.WeightMedium)).
 						TextColor(pal.TextSecondary).
-						Grow(1)
-					ui.Row(c).Width(176).Shrink(0).Justify(ui.End).Children(func() {
+						Grow(1).
+						MinWidth(0)
+					ui.Row(c).Width(engineCapColWidth).Shrink(0).Justify(ui.Start).Children(func() {
+						ui.Text(c, "能力").FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
+					})
+					ui.Row(c).Width(engineVersionColWidth).Shrink(0).Justify(ui.End).Children(func() {
 						ui.Text(c, "版本").FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
 					})
-					ui.Row(c).Width(44).Shrink(0).Justify(ui.End).Children(func() {
+					ui.Row(c).Width(engineEnableColWidth).Shrink(0).Justify(ui.End).Children(func() {
 						ui.Text(c, "启用").FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
 					})
-					ui.Box(c).Width(28).Shrink(0)
+					ui.Box(c).Width(engineMoreColWidth).Shrink(0)
 				})
 
 				cds.SettingsTableCard(c, pal, func() {
@@ -915,57 +1197,31 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 						isQueueBusy := isRunningThis || isQueuedThis
 						thisEngineBusy := isQueueBusy || engine.Running
 						canShowUpgrade := canManageUpdate && hasUpdate && updateStatus.Status == "update-available"
+						canInstallACP := !engine.Custom && engine.LayerState() == acphost.EngineLayerCLIOnly && (engine.CanInstall || s.acpManaged["install:"+engine.ID])
 						runningAction := ""
 						if isRunningThis && s.acpQueue.Running != nil {
 							runningAction = s.acpQueue.Running.Action
 						}
 
-						pathSub := enginePathDisplay(engine, specPtr, sourceReason)
+						subText := engineTwoLayerSummary(engine, sourceReason)
 						subColor := pal.TextMuted
+						rowTip := enginePathTooltip(engine, specPtr, sourceReason)
 						if qStatus == "failed" && qResult.Message != "" {
-							pathSub = "操作失败：" + qResult.Message
+							subText = "操作失败：" + qResult.Message
 							subColor = pal.Danger
 						}
 
-						installedVersion := strings.TrimSpace(engine.Version)
-						if installedVersion == "" && hasUpdate {
-							installedVersion = strings.TrimSpace(updateStatus.InstalledVersion)
-						}
+						versionLines, versionTip := buildEngineVersionLines(pal, engine, updateStatus, hasUpdate, isRunningThis, isQueuedThis, runningAction, qPos)
 
-						versionText := "可用"
-						versionColor := pal.TextSecondary
-						versionTip := ""
-						switch {
-						case isRunningThis:
-							versionText = engineActionRunningLabel(runningAction)
-							versionColor = pal.Brand
-						case isQueuedThis:
-							versionText = fmt.Sprintf("排队中 (#%d)", qPos)
-							versionColor = pal.Warning
-						case installedVersion != "":
-							versionText = installedVersion
-							if !engine.Enabled {
-								versionColor = pal.TextMuted
-							} else if hasUpdate && updateStatus.Status == "update-available" && updateStatus.LatestVersion != "" {
-								versionText = installedVersion + " → " + updateStatus.LatestVersion
-								versionColor = pal.Brand
+						ui.Row(c).FillWidth().MinHeight(64).Padding(12, 0).Gap(cds.Space3).AlignItems(ui.Center).Label("引擎行 " + engine.Label).Children(func() {
+							infoRow := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space3)
+							if rowTip != "" {
+								infoRow.Tooltip(rowTip)
 							}
-							versionTip = updateStatus.Message
-						case !engine.Enabled:
-							versionText = "已停用"
-							versionColor = pal.TextMuted
-						case engine.Custom:
-							versionText = "自定义"
-						case engine.Kind != "acp":
-							versionText = "未接入"
-							versionColor = pal.TextMuted
-						}
-
-						ui.Row(c).FillWidth().Padding(12, 0).Gap(cds.Space3).AlignItems(ui.Center).Children(func() {
-							ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
+							infoRow.Children(func() {
 								cds.BrandIcon(c, pal, 24, engineBrandHints(engine)...)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
+									ui.Row(c).MinHeight(22).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
 										nameColor := pal.TextPrimary
 										switch {
 										case !engine.Enabled:
@@ -975,7 +1231,7 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 										}
 										ui.Text(c, engine.Label).
 											FontSize(cds.TextFootnote).
-											FontWeight(500).
+											FontWeight(cds.UIWeight(cds.WeightMedium)).
 											TextColor(nameColor).
 											SingleLine()
 										if isDefault {
@@ -990,22 +1246,40 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 											cds.Badge(c, pal, "已自定义命令", cds.ToneNeutral)
 										}
 									})
-									ui.Text(c, pathSub).
+									ui.Text(c, subText).
 										FontSize(cds.TextMicro).
 										TextColor(subColor).
 										SingleLine()
 								})
 							})
 
-							ui.Row(c).Width(176).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-								vt := ui.Text(c, versionText).
-									FontSize(cds.TextCaption).
-									TextColor(versionColor).
-									SingleLine().
-									MinWidth(0)
-								if versionTip != "" {
-									vt.Tooltip(versionTip)
+							ui.Row(c).Width(engineCapColWidth).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).Gap(6).Label("能力 " + engine.Label).Children(func() {
+								if engine.SupportsChatUI() {
+									cds.Badge(c, pal, "对话", cds.ToneNeutral)
 								}
+								if engine.SupportsTerminalCLI() {
+									cds.Badge(c, pal, "终端", cds.ToneNeutral)
+								}
+							})
+
+							ui.Row(c).Width(engineVersionColWidth).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Gap(cds.Space2).Label("版本 " + engine.Label).Children(func() {
+								vCol := ui.Column(c).AlignItems(ui.End).Gap(2).MinWidth(0)
+								if versionTip != "" {
+									vCol.Tooltip(versionTip)
+								}
+								vCol.Children(func() {
+									for i, vl := range versionLines {
+										fontSize := cds.TextCaption
+										if i > 0 {
+											fontSize = cds.TextMicro
+										}
+										ui.Text(c, vl.text).
+											FontSize(fontSize).
+											TextColor(vl.color).
+											SingleLine().
+											MinWidth(0)
+									}
+								})
 								if canShowUpgrade {
 									upTip := "升级 " + engine.Label
 									if updateStatus.LatestVersion != "" {
@@ -1018,17 +1292,21 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 									if upBtn.Clicked() {
 										a.enqueueACPEngineAction(engine.ID, "update", "")
 									}
+								} else if canInstallACP && !isQueueBusy {
+									if settingsButton(c, pal, "安装 ACP", cds.ButtonSecondary, thisEngineBusy) {
+										a.enqueueACPEngineAction(engine.ID, "install", "")
+									}
 								}
 							})
 
-							ui.Row(c).Width(44).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+							ui.Row(c).Width(engineEnableColWidth).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Children(func() {
 								enabled := engine.Enabled
 								if ui.Switch(c, &enabled).Label("启用引擎 " + engine.Label).Disabled(thisEngineBusy).Changed() {
 									a.setSettingsEngineEnabled(c, engine, enabled)
 								}
 							})
 
-							ui.Row(c).Width(28).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Children(func() {
+							ui.Row(c).Width(engineMoreColWidth).Shrink(0).Justify(ui.End).AlignItems(ui.Center).Children(func() {
 								moreBtn := ui.ButtonBase(c).
 									Size(28, 28).
 									Radius(cds.RadiusBtnSM).
@@ -1061,9 +1339,17 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 											a.startEditCustomACPEngine(*specPtr)
 										}
 										if canManageUpdate {
-											updateLabel := "更新"
+											scope := engineUninstallScope(s.acpManaged, engine.ID)
+											updateLabel := "更新引擎程序"
+											if scope == "adapter" {
+												updateLabel = "更新 ACP 适配器"
+											}
 											if hasUpdate && updateStatus.Status == "update-available" && updateStatus.LatestVersion != "" {
-												updateLabel = "更新至 " + updateStatus.LatestVersion
+												if scope == "adapter" {
+													updateLabel = "更新适配器至 " + updateStatus.LatestVersion
+												} else {
+													updateLabel = "更新至 " + updateStatus.LatestVersion
+												}
 											}
 											if m.Item(updateLabel).Disabled(isQueueBusy).Chosen() {
 												a.enqueueACPEngineAction(engine.ID, "update", "")
@@ -1110,9 +1396,17 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 											}
 										}
 										if canManageUpdate {
-											updateLabel := "更新"
+											scope := engineUninstallScope(s.acpManaged, engine.ID)
+											updateLabel := "更新引擎程序"
+											if scope == "adapter" {
+												updateLabel = "更新 ACP 适配器"
+											}
 											if hasUpdate && updateStatus.Status == "update-available" && updateStatus.LatestVersion != "" {
-												updateLabel = "更新至 " + updateStatus.LatestVersion
+												if scope == "adapter" {
+													updateLabel = "更新适配器至 " + updateStatus.LatestVersion
+												} else {
+													updateLabel = "更新至 " + updateStatus.LatestVersion
+												}
 											}
 											if m.Item(updateLabel).Disabled(isQueueBusy).Chosen() {
 												a.enqueueACPEngineAction(engine.ID, "update", "")
@@ -1120,7 +1414,7 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 										}
 										if canUninstall {
 											scope := engineUninstallScope(s.acpManaged, engine.ID)
-											uninstallLabel := "卸载引擎 CLI"
+											uninstallLabel := "卸载引擎程序"
 											if scope == "adapter" {
 												uninstallLabel = "卸载 ACP 适配器"
 											}
@@ -1169,46 +1463,79 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 				cds.SettingsTableCard(c, pal, func() {
 					for _, item := range uninstalled {
 						engine := item.info
+						specPtr := item.customSpec
 						c.Key("acp-uninstalled:" + engine.ID)
-						canInstall := !engine.Custom && (engine.CanInstall || s.acpManaged["install:"+engine.ID])
+						isAdapterOnly := !engine.Custom && (engine.LayerState() == acphost.EngineLayerAdapterOnly || engine.AdapterOrphaned)
+						canInstall := !engine.Custom && (engine.CanInstall || (!isAdapterOnly && s.acpManaged["install:"+engine.ID]))
+						canCleanup := isAdapterOnly && s.acpManaged["uninstall:"+engine.ID]
 						qStatus, qPos, qResult := s.acpQueue.StatusFor(engine.ID)
 						isRunningThis := qStatus == "running"
 						isQueuedThis := qStatus == "queued"
 						thisEngineBusy := isRunningThis || isQueuedThis
+						runningAction := "install"
+						if isRunningThis && s.acpQueue.Running != nil && s.acpQueue.Running.Action != "" {
+							runningAction = s.acpQueue.Running.Action
+						}
 
-						hintText := engineInstallHint(engine, canInstall)
+						var hintText string
 						hintColor := pal.TextMuted
+						rowTip := ""
+						switch {
+						case engine.Custom:
+							hintText = "未检测到可执行文件，请检查启动命令"
+							rowTip = enginePathDisplay(engine, specPtr, "")
+						case isAdapterOnly:
+							if v := formatEngineVersion(engine.ACPVersion); v != "" {
+								hintText = fmt.Sprintf("缺少主程序 · 仅有 ACP 适配器 (ACP %s)", v)
+							} else {
+								hintText = "缺少主程序 · 仅有 ACP 适配器 (ACP 版本未知)"
+							}
+							rowTip = enginePathTooltip(engine, nil, "")
+						case engine.HasOverride:
+							hintText = "自定义启动命令未找到或不可用，请编辑或恢复默认"
+							rowTip = enginePathDisplay(engine, nil, "")
+						default:
+							hintText = engineInstallHint(engine, canInstall)
+						}
 						if qStatus == "failed" && qResult.Message != "" {
-							hintText = "安装失败：" + qResult.Message
+							hintText = engineActionVerb(qResult.Action) + "失败：" + qResult.Message
 							hintColor = pal.Danger
 						}
 
 						statusLabel := "未安装"
 						statusColor := pal.TextMuted
+						if isAdapterOnly || engine.HasOverride || engine.Custom {
+							statusLabel = ""
+						}
 						if isRunningThis {
-							statusLabel = engineActionRunningLabel("install")
+							statusLabel = engineActionRunningLabel(runningAction)
 							statusColor = pal.Brand
 						} else if isQueuedThis {
 							statusLabel = fmt.Sprintf("排队中 (#%d)", qPos)
 							statusColor = pal.Warning
 						}
 
-						ui.Row(c).FillWidth().Padding(12, 0).Gap(cds.Space3).AlignItems(ui.Center).Children(func() {
-							ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
+						ui.Row(c).FillWidth().MinHeight(64).Padding(12, 0).Gap(cds.Space3).AlignItems(ui.Center).Label("引擎行 " + engine.Label).Children(func() {
+							infoRow := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space3)
+							if rowTip != "" {
+								infoRow.Tooltip(rowTip)
+							}
+							infoRow.Children(func() {
 								cds.BrandIcon(c, pal, 24, engineBrandHints(engine)...)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-									ui.Row(c).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-										nameColor := pal.TextPrimary
-										if !engine.Enabled {
-											nameColor = pal.TextMuted
-										}
+									ui.Row(c).MinHeight(22).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
 										ui.Text(c, engine.Label).
 											FontSize(cds.TextFootnote).
 											FontWeight(500).
-											TextColor(nameColor).
+											TextColor(pal.TextPrimary).
 											SingleLine()
-										if !engine.Enabled {
-											cds.Badge(c, pal, "已停用", cds.ToneNeutral)
+										if engine.Custom {
+											cds.Badge(c, pal, "自定义", cds.ToneNeutral)
+											cds.Badge(c, pal, "路径未找到", cds.ToneWarning)
+										} else if isAdapterOnly {
+											cds.Badge(c, pal, "缺少主程序", cds.ToneWarning)
+										} else if engine.HasOverride {
+											cds.Badge(c, pal, "配置失效", cds.ToneWarning)
 										}
 									})
 									ui.Text(c, hintText).
@@ -1218,20 +1545,62 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 								})
 							})
 
-							ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
-								ui.Text(c, statusLabel).
-									FontSize(cds.TextCaption).
-									TextColor(statusColor).
-									SingleLine()
+							ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
+								if statusLabel != "" {
+									ui.Text(c, statusLabel).
+										FontSize(cds.TextCaption).
+										TextColor(statusColor).
+										SingleLine()
+								}
+
+								if engine.Custom && specPtr != nil {
+									if settingsButton(c, pal, "编辑", cds.ButtonSecondary, thisEngineBusy) {
+										a.startEditCustomACPEngine(*specPtr)
+									}
+									if settingsButton(c, pal, "删除", cds.ButtonGhostDanger, thisEngineBusy) {
+										s.confirm = "delete-custom-acp"
+										s.confirmID = engine.ID
+									}
+								} else if isAdapterOnly {
+									if canCleanup {
+										cleanupLabel := "清理适配器"
+										if isRunningThis && runningAction == "uninstall" {
+											cleanupLabel = "正在清理…"
+										}
+										if settingsButton(c, pal, cleanupLabel, cds.ButtonGhostDanger, thisEngineBusy) {
+											s.confirm = "uninstall-acp"
+											s.confirmID = engine.ID
+											s.confirmLabel = engine.Label
+											s.confirmPlan = engineUninstallPlan(s.acpManaged, engine.ID)
+											s.confirmScope = "adapter"
+										}
+									} else if !canInstall && statusLabel == "" {
+										ui.Text(c, "需手动清理").
+											FontSize(cds.TextCaption).
+											TextColor(pal.TextMuted).
+											SingleLine()
+									}
+								} else if engine.HasOverride {
+									if settingsButton(c, pal, "恢复默认", cds.ButtonSecondary, thisEngineBusy) {
+										a.resetBuiltinEngineOverride(c, engine.ID)
+									}
+									if settingsButton(c, pal, "编辑", cds.ButtonGhost, thisEngineBusy) {
+										a.startEditBuiltinACPEngine(engine)
+									}
+								}
 
 								if canInstall {
+									installLabel := "安装"
+									if isAdapterOnly {
+										installLabel = "安装主程序"
+									}
 									btn := ui.ButtonBase(c).
 										Height(cds.ButtonHeightSM).
 										PaddingX(10).
 										Radius(cds.RadiusBtnSM).
 										Gap(4).
 										AlignItems(ui.Center).
-										Label("安装 " + engine.Label).
+										Label(installLabel + " " + engine.Label).
 										Disabled(thisEngineBusy)
 									hovered := btn.Hovered() && !btn.IsDisabled()
 									pressed := btn.Pressed() && !btn.IsDisabled()
@@ -1244,22 +1613,17 @@ func (a *App) settingsEngines(c *ui.Context, pal cds.Palette) {
 									btn.Background(bg).Border(1, border).Shadow(0, 1, 2, 0, pal.ShadowSM)
 									btn.Children(func() {
 										cds.IconView(c, "download", cds.IconSizeXS, fg)
-										btnText := "安装"
-										if isRunningThis {
+										btnText := installLabel
+										if isRunningThis && runningAction == "install" {
 											btnText = "正在安装…"
 										} else if isQueuedThis {
 											btnText = fmt.Sprintf("排队中 (#%d)", qPos)
 										}
-										ui.Text(c, btnText).FontSize(cds.TextCaption).FontWeight(500).TextColor(fg).SingleLine()
+										ui.Text(c, btnText).FontSize(cds.TextCaption).FontWeight(cds.UIWeight(cds.WeightMedium)).TextColor(fg).SingleLine().Top(cds.OpticalTextOffset(cds.TextCaption))
 									})
 									if btn.Clicked() {
 										a.enqueueACPEngineAction(engine.ID, "install", "")
 									}
-								}
-
-								enabled := engine.Enabled
-								if ui.Switch(c, &enabled).Label("启用引擎 " + engine.Label).Disabled(thisEngineBusy).Changed() {
-									a.setSettingsEngineEnabled(c, engine, enabled)
 								}
 							})
 						})
@@ -1295,6 +1659,7 @@ func (a *App) resetBuiltinEngineOverride(c *ui.Context, id string) {
 	a.deps.ACP.InvalidateCapabilities(id)
 	a.code.capabilities.close()
 	s.engines = a.deps.ACP.ListAll()
+	a.applyCodeEngines(s.engines)
 	a.refreshCodeEngines(true)
 	a.settingsRefreshACP(c, false)
 	if s.acpCustomEditing && s.acpEngineIsBuiltin && s.acpCustomID == id {
@@ -1403,15 +1768,15 @@ func resolveACPModeBadge(acpCmd string, acpArgs []string, tuiCmd string) (label 
 		if acpBase != tuiBase {
 			return "独立 ACP 适配器", true
 		}
-		return "CLI 内置 ACP 模式", false
+		return "内置 ACP 模式", false
 	}
 	if slices.Contains(acpArgs, "acp") || slices.Contains(acpArgs, "--acp") {
-		return "CLI 内置 ACP 模式", false
+		return "内置 ACP 模式", false
 	}
 	if len(acpArgs) == 0 {
 		return "独立 ACP 适配器", true
 	}
-	return "CLI 内置 ACP 模式", false
+	return "内置 ACP 模式", false
 }
 
 type engineLaunchCardConfig struct {
@@ -1442,7 +1807,7 @@ func (a *App) renderEngineLaunchModeCards(c *ui.Context, pal cds.Palette, cfg en
 	c.Key("engine-acp-mode-card")
 	cds.SurfaceCard(c, pal, cds.RadiusBtn).FillWidth().Padding(cds.Space2, cds.Space3).Gap(cds.Space1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space2).Children(func() {
-			ui.Text(c, "ACP 对话模式（Chat）").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
+			ui.Text(c, "ACP 对话模式").FontSize(cds.TextCaption).FontWeight(cds.UIWeight(cds.WeightSemibold)).TextColor(pal.TextPrimary).SingleLine()
 			if modeLabel != "" {
 				tone := cds.ToneBrand
 				if isAdapter {
@@ -1464,20 +1829,18 @@ func (a *App) renderEngineLaunchModeCards(c *ui.Context, pal cds.Palette, cfg en
 	c.Key("engine-tui-mode-card")
 	cds.SurfaceCard(c, pal, cds.RadiusBtn).FillWidth().Padding(cds.Space2, cds.Space3).Gap(cds.Space1).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space2).Children(func() {
-			ui.Text(c, "终端 CLI 模式（TUI）").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
+			ui.Text(c, "终端模式").FontSize(cds.TextCaption).FontWeight(cds.UIWeight(cds.WeightSemibold)).TextColor(pal.TextPrimary).SingleLine()
 			if !s.acpEngineIsBuiltin {
 				ui.Text(c, "可选").FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
 			}
 		})
-		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(cds.Space3).Children(func() {
-			settingsRequiredField(c, pal, true, "终端 CLI 命令", "", false, func() {
-				c.Key("engine-tui-cmd")
-				ui.TextInput(c, &s.acpCustomTUICommand).Label(cfg.tuiCmdAccessibilityLabel).Placeholder(cfg.tuiCmdPlaceholder).FillWidth()
-			})
-			settingsRequiredField(c, pal, true, "终端 CLI 参数", "", false, func() {
-				c.Key("engine-tui-args")
-				ui.TextInput(c, &s.acpCustomTUIArgs).Label(cfg.tuiArgsAccessibilityLabel).Placeholder(cfg.tuiArgsPlaceholder).FillWidth()
-			})
+		settingsRequiredField(c, pal, false, "终端启动命令", "", false, func() {
+			c.Key("engine-tui-cmd")
+			ui.TextInput(c, &s.acpCustomTUICommand).Label(cfg.tuiCmdAccessibilityLabel).Placeholder(cfg.tuiCmdPlaceholder).FillWidth()
+		})
+		settingsRequiredField(c, pal, false, "终端启动参数", "", false, func() {
+			c.Key("engine-tui-args")
+			ui.TextInput(c, &s.acpCustomTUIArgs).Label(cfg.tuiArgsAccessibilityLabel).Placeholder(cfg.tuiArgsPlaceholder).FillWidth()
 		})
 	})
 }
@@ -1489,7 +1852,7 @@ func (a *App) renderEngineModalForm(c *ui.Context, pal cds.Palette) {
 		ui.Row(c).FillWidth().Padding(cds.Space2, cds.Space3).Radius(cds.RadiusBtn).Background(pal.Surface2).Border(1, pal.Border).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space2).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(cds.Space2).Grow(1).MinWidth(0).Children(func() {
 				cds.BrandIcon(c, pal, 20, s.acpCustomIcon, s.acpCustomID, s.acpCustomLabel)
-				ui.Text(c, s.acpCustomLabel).FontSize(cds.TextFootnote).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
+				ui.Text(c, s.acpCustomLabel).FontSize(cds.TextFootnote).FontWeight(cds.UIWeight(cds.WeightSemibold)).TextColor(pal.TextPrimary).SingleLine()
 				cds.Badge(c, pal, "内置引擎", cds.ToneNeutral)
 				if s.acpEngineHasOverride {
 					cds.Badge(c, pal, "已自定义命令", cds.ToneBrand)
@@ -1499,9 +1862,9 @@ func (a *App) renderEngineModalForm(c *ui.Context, pal cds.Palette) {
 				}
 			})
 			ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
-				ui.Text(c, "ID: "+s.acpCustomID).Font(cds.FontMono).FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
+				ui.Text(c, "标识："+s.acpCustomID).Font(cds.FontMono).FontSize(cds.TextMicro).TextColor(pal.TextMuted).SingleLine()
 				ui.Row(c).AlignItems(ui.Center).Gap(cds.Space1).Children(func() {
-					ui.Text(c, "启用").FontSize(cds.TextCaption).FontWeight(500).TextColor(pal.TextSecondary).SingleLine()
+					ui.Text(c, "启用").FontSize(cds.TextCaption).FontWeight(cds.UIWeight(cds.WeightMedium)).TextColor(pal.TextSecondary).SingleLine()
 					ui.Switch(c, &s.acpCustomEnabled).Label("启用内置引擎")
 				})
 			})
@@ -1529,8 +1892,8 @@ func (a *App) renderEngineModalForm(c *ui.Context, pal cds.Palette) {
 		a.renderEngineLaunchModeCards(c, pal, engineLaunchCardConfig{
 			cmdAccessibilityLabel:     "内置引擎启动命令",
 			argsAccessibilityLabel:    "内置引擎命令参数",
-			tuiCmdAccessibilityLabel:  "内置引擎终端 CLI 命令",
-			tuiArgsAccessibilityLabel: "内置引擎终端 CLI 参数",
+			tuiCmdAccessibilityLabel:  "内置引擎终端启动命令",
+			tuiArgsAccessibilityLabel: "内置引擎终端启动参数",
 			cmdPlaceholder:            cmdHint,
 			argsPlaceholder:           argsHint,
 			tuiCmdPlaceholder:         tuiHint,
@@ -1567,8 +1930,8 @@ func (a *App) renderEngineModalForm(c *ui.Context, pal cds.Palette) {
 	a.renderEngineLaunchModeCards(c, pal, engineLaunchCardConfig{
 		cmdAccessibilityLabel:     "自定义引擎命令",
 		argsAccessibilityLabel:    "自定义引擎参数",
-		tuiCmdAccessibilityLabel:  "自定义引擎终端 CLI 命令",
-		tuiArgsAccessibilityLabel: "自定义引擎终端 CLI 参数",
+		tuiCmdAccessibilityLabel:  "自定义引擎终端启动命令",
+		tuiArgsAccessibilityLabel: "自定义引擎终端启动参数",
 		cmdPlaceholder:            "例如 codex-acp、npx 或可执行文件路径",
 		tuiCmdPlaceholder:         "例如 my-agent",
 		tuiArgsPlaceholder:        "留空则无附加参数",
@@ -1690,7 +2053,7 @@ func (a *App) renderEngineIconPicker(c *ui.Context, pal cds.Palette) {
 							}
 							btn.Background(bg).Border(1, border).Children(func() {
 								cds.BrandIconWithFallback(c, pal, 16, "engine", pal.TextSecondary, pal.TextPrimary, item.ID)
-								ui.Text(c, item.Label).FontSize(cds.TextMicro).TextColor(pal.TextPrimary).SingleLine().Grow(1).MinWidth(0)
+								ui.Text(c, item.Label).FontSize(cds.TextMicro).TextColor(pal.TextPrimary).SingleLine().Grow(1).MinWidth(0).Top(cds.OpticalTextOffset(cds.TextMicro))
 							})
 							if btn.Clicked() {
 								s.acpCustomIcon = item.ID
@@ -1762,15 +2125,13 @@ func (a *App) renderCustomUpdateConfigSection(c *ui.Context, pal cds.Palette) {
 					ui.TextInput(c, &s.acpCustomPkgName).Label("包名").Placeholder("例如 @org/agent-acp").FillWidth()
 				})
 			case "custom":
-				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(cds.Space2).Children(func() {
-					settingsRequiredField(c, pal, true, "更新命令", "", true, func() {
-						c.Key("custom-upd-cmd")
-						ui.TextInput(c, &s.acpCustomUpdateCmd).Label("更新命令").Placeholder("例如 my-agent").FillWidth()
-					})
-					settingsRequiredField(c, pal, true, "更新参数", "", false, func() {
-						c.Key("custom-upd-args")
-						ui.TextInput(c, &s.acpCustomUpdateArgs).Label("更新参数").Placeholder("例如 update --yes").FillWidth()
-					})
+				settingsRequiredField(c, pal, false, "更新命令", "", true, func() {
+					c.Key("custom-upd-cmd")
+					ui.TextInput(c, &s.acpCustomUpdateCmd).Label("更新命令").Placeholder("例如 my-agent").FillWidth()
+				})
+				settingsRequiredField(c, pal, false, "更新参数", "", false, func() {
+					c.Key("custom-upd-args")
+					ui.TextInput(c, &s.acpCustomUpdateArgs).Label("更新参数").Placeholder("例如 update --yes").FillWidth()
 				})
 			}
 
@@ -1881,7 +2242,7 @@ func (a *App) saveEngineModal(c *ui.Context) {
 		a.deps.ACP.InvalidateCapabilities(ov.ID)
 		a.code.capabilities.close()
 		s.engines = a.deps.ACP.ListAll()
-		a.syncCodeEngineEnabled(ov.ID, !ov.Disabled)
+		a.applyCodeEngines(s.engines)
 		if ov.Disabled {
 			a.reconcileDefaultEngineAfterDisable(ov.ID)
 		}
@@ -1907,12 +2268,7 @@ func (a *App) saveEngineModal(c *ui.Context) {
 	a.code.capabilities.close()
 	s.acpCustom = a.deps.ACP.ListCustomEngines()
 	s.engines = a.deps.ACP.ListAll()
-	for i := range a.code.engines {
-		if a.code.engines[i].ID == spec.ID {
-			a.code.engines[i].Enabled = spec.Enabled
-			a.code.engines[i].Available = spec.Enabled
-		}
-	}
+	a.applyCodeEngines(s.engines)
 	if !spec.Enabled {
 		a.reconcileDefaultEngineAfterDisable(spec.ID)
 	}

@@ -46,7 +46,7 @@ type Service struct {
 	coldHealth         map[string]coldHealthEntry
 	writes             tools.WorkspaceWrites
 	sessions           map[string]*Session
-	baoziEfforts       map[string]string
+	companionEfforts       map[string]string
 	reasoningEffort    string
 	reasoningEffortSet bool
 }
@@ -62,32 +62,32 @@ func (s *Service) ReasoningEffort() string {
 	return s.reasoningEffort
 }
 
-// BaoziReasoningEffort returns the explicit runtime reasoning effort override for a Baozi, if set.
-func (s *Service) BaoziReasoningEffort(slug string) (string, bool) {
+// CompanionReasoningEffort returns the explicit runtime reasoning effort override for a Companion, if set.
+func (s *Service) CompanionReasoningEffort(slug string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.baoziEfforts == nil {
+	if s.companionEfforts == nil {
 		return "", false
 	}
-	eff, ok := s.baoziEfforts[strings.TrimSpace(slug)]
+	eff, ok := s.companionEfforts[strings.TrimSpace(slug)]
 	return eff, ok
 }
 
-// SetBaoziReasoningEffort sets the reasoning effort override for a specific Baozi and updates its idle sessions.
-func (s *Service) SetBaoziReasoningEffort(slug, effort string) {
+// SetCompanionReasoningEffort sets the reasoning effort override for a specific Companion and updates its idle sessions.
+func (s *Service) SetCompanionReasoningEffort(slug, effort string) {
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
 		return
 	}
 	normalized := normalizeReasoningEffort(effort)
 	s.mu.Lock()
-	if s.baoziEfforts == nil {
-		s.baoziEfforts = make(map[string]string)
+	if s.companionEfforts == nil {
+		s.companionEfforts = make(map[string]string)
 	}
-	s.baoziEfforts[slug] = normalized
+	s.companionEfforts[slug] = normalized
 	sessions := make([]*Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
-		if sess != nil && sess.baozi == slug {
+		if sess != nil && sess.companion == slug {
 			sessions = append(sessions, sess)
 		}
 	}
@@ -115,7 +115,7 @@ func (s *Service) SetReasoningEffort(effort string) {
 	sessions := make([]*Session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
 		if sess != nil {
-			if _, hasBaoziOverride := s.baoziEfforts[sess.baozi]; !hasBaoziOverride && !sess.reasoningEffortSet && sess.reasoningEffort == "" {
+			if _, hasCompanionOverride := s.companionEfforts[sess.companion]; !hasCompanionOverride && !sess.reasoningEffortSet && sess.reasoningEffort == "" {
 				sessions = append(sessions, sess)
 			}
 		}
@@ -145,15 +145,15 @@ func (s *Service) ConfigureContext(session *agent.Session, providerID, model str
 	return s.configureContextForSession(session, "", "", false, "", providerID, model, setReasoning, s.Deps)
 }
 
-func (s *Service) configureContextForSession(session *agent.Session, baozi, baoziDefaultEffort string, baoziDefaultSet bool, providerKind, providerID, model string, setReasoning func(string), deps Deps) error {
+func (s *Service) configureContextForSession(session *agent.Session, companion, companionDefaultEffort string, companionDefaultSet bool, providerKind, providerID, model string, setReasoning func(string), deps Deps) error {
 	session.AutoCompactThreshold = 80
 	session.ContextWindow = agent.DefaultContextWindow
 	s.mu.Lock()
 	overrideEffort := s.reasoningEffort
 	hasOverride := s.reasoningEffortSet
-	baoziOverride, hasBaoziOverride := "", false
-	if baozi != "" && s.baoziEfforts != nil {
-		baoziOverride, hasBaoziOverride = s.baoziEfforts[baozi]
+	companionOverride, hasCompanionOverride := "", false
+	if companion != "" && s.companionEfforts != nil {
+		companionOverride, hasCompanionOverride = s.companionEfforts[companion]
 	}
 	s.mu.Unlock()
 
@@ -163,10 +163,10 @@ func (s *Service) configureContextForSession(session *agent.Session, baozi, baoz
 
 	if setReasoning != nil {
 		switch {
-		case hasBaoziOverride:
-			setReasoning(resolveEffort(baoziOverride))
-		case baoziDefaultSet || baoziDefaultEffort != "":
-			setReasoning(resolveEffort(baoziDefaultEffort))
+		case hasCompanionOverride:
+			setReasoning(resolveEffort(companionOverride))
+		case companionDefaultSet || companionDefaultEffort != "":
+			setReasoning(resolveEffort(companionDefaultEffort))
 		case hasOverride:
 			setReasoning(resolveEffort(overrideEffort))
 		default:
@@ -187,10 +187,10 @@ func (s *Service) configureContextForSession(session *agent.Session, baozi, baoz
 	}
 	var effort string
 	switch {
-	case hasBaoziOverride:
-		effort = baoziOverride
-	case baoziDefaultSet || baoziDefaultEffort != "":
-		effort = baoziDefaultEffort
+	case hasCompanionOverride:
+		effort = companionOverride
+	case companionDefaultSet || companionDefaultEffort != "":
+		effort = companionDefaultEffort
 	case hasOverride:
 		effort = overrideEffort
 	default:

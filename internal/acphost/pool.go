@@ -51,14 +51,20 @@ type acpPool struct {
 	lastUsed     time.Time
 }
 
-const acpUpdateQueueLimit = 256
-const maxACPReadBytes = 4 << 20
+const (
+	acpUpdateQueueLimit     = 256
+	maxACPUpdateMergedBytes = 256 * 1024
+	maxACPReadBytes         = 4 << 20
+)
 
 // pool.mu protects the queue. A blocked callback can retain only its own
-// consumer; closing the queue discards work that has not entered the callback.
+// consumer; closing the queue discards work that has not entered the callback
+// and immediately unblocks any producer waiting for queue space.
 type acpUpdateQueue struct {
 	items    []acp.Notification
 	wake     chan struct{}
+	space    chan struct{}
+	closeCh  chan struct{}
 	closed   bool
 	inFlight bool
 }
@@ -79,16 +85,109 @@ func acpStateNotification(n acp.Notification) bool {
 	return false
 }
 
-func droppableACPUpdate(n acp.Notification) bool {
-	var p struct {
-		Update struct {
-			Kind string `json:"sessionUpdate"`
-		} `json:"update"`
+func isACPTextChunkKind(kind string) bool {
+	return kind == "agent_message_chunk" || kind == "agent_thought_chunk" || kind == "user_message_chunk"
+}
+
+func extractACPChunkText(update map[string]json.RawMessage) (string, bool, map[string]json.RawMessage, bool) {
+	if rawContent, exists := update["content"]; exists {
+		var content map[string]json.RawMessage
+		if json.Unmarshal(rawContent, &content) != nil {
+			return "", false, nil, false
+		}
+		var typ, text string
+		if json.Unmarshal(content["type"], &typ) != nil || typ != "text" {
+			return "", false, nil, false
+		}
+		if json.Unmarshal(content["text"], &text) != nil {
+			return "", false, nil, false
+		}
+		return text, true, content, true
 	}
-	if json.Unmarshal(n.Params, &p) != nil {
+	if rawText, exists := update["text"]; exists {
+		var text string
+		if json.Unmarshal(rawText, &text) != nil {
+			return "", false, nil, false
+		}
+		return text, false, nil, true
+	}
+	return "", false, nil, false
+}
+
+func mergeACPTextUpdate(previous *acp.Notification, next acp.Notification, maxBytes int) bool {
+	if previous.Method != "session/update" || next.Method != "session/update" {
 		return false
 	}
-	return p.Update.Kind == "agent_message_chunk" || p.Update.Kind == "agent_thought_chunk" || p.Update.Kind == "user_message_chunk"
+	var prevParams, nextParams map[string]json.RawMessage
+	var prevUpdate, nextUpdate map[string]json.RawMessage
+	if json.Unmarshal(previous.Params, &prevParams) != nil ||
+		json.Unmarshal(next.Params, &nextParams) != nil ||
+		json.Unmarshal(prevParams["update"], &prevUpdate) != nil ||
+		json.Unmarshal(nextParams["update"], &nextUpdate) != nil {
+		return false
+	}
+	var prevSession, nextSession, prevKind, nextKind, prevMsgID, nextMsgID string
+	_ = json.Unmarshal(prevParams["sessionId"], &prevSession)
+	_ = json.Unmarshal(nextParams["sessionId"], &nextSession)
+	_ = json.Unmarshal(prevUpdate["sessionUpdate"], &prevKind)
+	_ = json.Unmarshal(nextUpdate["sessionUpdate"], &nextKind)
+	if prevSession != nextSession || prevKind != nextKind || !isACPTextChunkKind(nextKind) {
+		return false
+	}
+	_ = json.Unmarshal(prevUpdate["messageId"], &prevMsgID)
+	_ = json.Unmarshal(nextUpdate["messageId"], &nextMsgID)
+	if prevMsgID != nextMsgID {
+		return false
+	}
+	prevText, prevHasContent, prevContent, ok1 := extractACPChunkText(prevUpdate)
+	nextText, _, _, ok2 := extractACPChunkText(nextUpdate)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if maxBytes > 0 && len(prevText)+len(nextText) > maxBytes {
+		return false
+	}
+	combined := prevText + nextText
+	if prevHasContent {
+		prevContent["text"], _ = json.Marshal(combined)
+		prevUpdate["content"], _ = json.Marshal(prevContent)
+	} else {
+		prevUpdate["text"], _ = json.Marshal(combined)
+	}
+	prevParams["update"], _ = json.Marshal(prevUpdate)
+	merged, err := json.Marshal(prevParams)
+	if err != nil {
+		return false
+	}
+	previous.Params = merged
+	return true
+}
+
+func compactACPUpdateQueueLocked(q *acpUpdateQueue) bool {
+	if len(q.items) < 2 {
+		return false
+	}
+	write := 0
+	mergedAny := false
+	for read := 1; read < len(q.items); read++ {
+		if mergeACPTextUpdate(&q.items[write], q.items[read], maxACPUpdateMergedBytes) {
+			mergedAny = true
+			continue
+		}
+		write++
+		if write != read {
+			q.items[write] = q.items[read]
+		}
+	}
+	if !mergedAny {
+		return false
+	}
+	newLen := write + 1
+	for i := newLen; i < len(q.items); i++ {
+		q.items[i] = acp.Notification{}
+	}
+	q.items = q.items[:newLen]
+	return true
 }
 
 func (s *Service) enqueueACPUpdateLocked(pool *acpPool, session *acpSession, n acp.Notification) {
@@ -97,35 +196,53 @@ func (s *Service) enqueueACPUpdateLocked(pool *acpPool, session *acpSession, n a
 	}
 	q := pool.updates[session]
 	if q == nil {
-		q = &acpUpdateQueue{wake: make(chan struct{}, 1)}
+		q = &acpUpdateQueue{
+			wake:    make(chan struct{}, 1),
+			space:   make(chan struct{}, 1),
+			closeCh: make(chan struct{}),
+		}
 		pool.updates[session] = q
 		go s.consumeACPUpdates(pool, session, q)
 	}
-	if q.closed {
-		return
-	}
-	if len(q.items) == acpUpdateQueueLimit {
-		drop := -1
-		for i, item := range q.items {
-			if droppableACPUpdate(item) {
-				drop = i
-				break
-			}
-		}
-		if drop < 0 && droppableACPUpdate(n) {
+	for {
+		if q.closed {
 			return
 		}
-		if drop < 0 {
-			drop = 0
+		if len(q.items) == acpUpdateQueueLimit {
+			if mergeACPTextUpdate(&q.items[len(q.items)-1], n, maxACPUpdateMergedBytes) {
+				select {
+				case q.wake <- struct{}{}:
+				default:
+				}
+				return
+			}
+			if !compactACPUpdateQueueLocked(q) {
+				space := q.space
+				closeCh := q.closeCh
+				var failed <-chan struct{}
+				if pool.client != nil {
+					failed = pool.client.Failed()
+				}
+				pool.mu.Unlock()
+				select {
+				case <-space:
+				case <-closeCh:
+					pool.mu.Lock()
+					return
+				case <-failed:
+					pool.mu.Lock()
+					return
+				}
+				pool.mu.Lock()
+				continue
+			}
 		}
-		copy(q.items[drop:], q.items[drop+1:])
-		q.items[len(q.items)-1] = acp.Notification{}
-		q.items = q.items[:len(q.items)-1]
-	}
-	q.items = append(q.items, n)
-	select {
-	case q.wake <- struct{}{}:
-	default:
+		q.items = append(q.items, n)
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
+		return
 	}
 }
 
@@ -145,7 +262,14 @@ func (s *Service) consumeACPUpdates(pool *acpPool, session *acpSession, q *acpUp
 		q.items[0] = acp.Notification{}
 		q.items = q.items[1:]
 		q.inFlight = true
+		space := q.space
 		pool.mu.Unlock()
+		if space != nil {
+			select {
+			case space <- struct{}{}:
+			default:
+			}
+		}
 		session.updateMu.Lock()
 		pool.mu.Lock()
 		closed := q.closed
@@ -167,7 +291,12 @@ func (s *Service) consumeACPUpdates(pool *acpPool, session *acpSession, q *acpUp
 
 func closeACPUpdatesLocked(pool *acpPool, session *acpSession) {
 	if q := pool.updates[session]; q != nil {
-		q.closed = true
+		if !q.closed {
+			q.closed = true
+			if q.closeCh != nil {
+				close(q.closeCh)
+			}
+		}
 		q.items = nil
 		delete(pool.updates, session)
 		select {
@@ -318,18 +447,24 @@ func (s *Service) handleACPPermissionRequest(pool *acpPool, ctx context.Context,
 		}
 	}
 	var tool struct {
-		ID string `json:"toolCallId"`
+		ID    string `json:"toolCallId"`
 		Title string `json:"title"`
-		Name string `json:"name"`
+		Name  string `json:"name"`
 	}
 	_ = json.Unmarshal(request.ToolCall, &tool)
-	if tool.Name == "" { tool.Name = tool.Title }
-	if tool.Name == "" { tool.Name = "tool" }
+	if tool.Name == "" {
+		tool.Name = tool.Title
+	}
+	if tool.Name == "" {
+		tool.Name = "tool"
+	}
 	choices := make([]events.ApprovalOption, 0, len(request.Options))
 	permOpts := make([]approval.PermissionOption, 0, len(request.Options))
 	for _, option := range request.Options {
 		label := option.Name
-		if label == "" { label = option.OptionID }
+		if label == "" {
+			label = option.OptionID
+		}
 		choices = append(choices, events.ApprovalOption{ID: option.OptionID, Label: label, Kind: events.ApprovalDecision(option.Kind)})
 		permOpts = append(permOpts, approval.PermissionOption{ID: option.OptionID, Kind: option.Kind, Label: label})
 	}
@@ -532,9 +667,13 @@ func (s *Service) approveFS(ctx context.Context, session *acpSession, op, displa
 		"allow_always": "always_allow",
 		"reject_once":  "deny",
 	}
-	type fsInput struct { Path string `json:"path"` }
+	type fsInput struct {
+		Path string `json:"path"`
+	}
 	arguments, err := json.Marshal(fsInput{Path: rawPath})
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	choices := events.LocalApprovalOptions()
 	permOpts := make([]approval.PermissionOption, 0, len(choices))
 	for _, c := range choices {

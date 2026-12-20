@@ -76,6 +76,10 @@ type Project struct {
 	VerifyCommandsJSON string   `json:"verifyCommandsJson,omitempty"`
 	LastOpenedAt       int64    `json:"lastOpenedAt"`
 	CreatedAt          int64    `json:"createdAt"`
+	// BadgeText is the user-chosen one-rune monogram; empty derives it from Name.
+	BadgeText string `json:"badgeText,omitempty"`
+	// BadgeColor is the user-chosen "#RRGGBB" badge color; empty derives a palette color.
+	BadgeColor string `json:"badgeColor,omitempty"`
 }
 
 // Workspace represents a row in the workspaces table.

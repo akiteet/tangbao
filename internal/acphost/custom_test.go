@@ -290,3 +290,51 @@ func TestDeleteCustomEngineStopsRunningPoolAndPreventsResurrection(t *testing.T)
 		}
 	}
 }
+
+func TestCustomEngineVersionArgsAllowlist(t *testing.T) {
+	svc := NewService(Deps{DataDir: t.TempDir()})
+	defer svc.Close()
+
+	for _, allowed := range [][]string{{"--version"}, {"-v"}, {"-V"}, {"-version"}, {"version"}, nil} {
+		spec, err := ValidateCustomEngineSpec(CustomEngineSpec{
+			ID:          "safe-ver",
+			Label:       "Safe Ver",
+			Command:     "my-bin",
+			VersionArgs: allowed,
+		})
+		if err != nil {
+			t.Fatalf("ValidateCustomEngineSpec(%v) failed: %v", allowed, err)
+		}
+		if len(allowed) > 0 && (len(spec.VersionArgs) != 1 || spec.VersionArgs[0] != allowed[0]) {
+			t.Fatalf("unexpected VersionArgs = %v", spec.VersionArgs)
+		}
+	}
+
+	for _, unsafe := range [][]string{
+		{"-e", "process.exit(1)"},
+		{"-c", "echo pwned"},
+		{"--eval", "console.log(1)"},
+		{"--version", "-e"},
+		{"--exec=calc"},
+		{"-h"},
+	} {
+		if _, err := ValidateCustomEngineSpec(CustomEngineSpec{
+			ID:          "unsafe-ver",
+			Label:       "Unsafe Ver",
+			Command:     "my-bin",
+			VersionArgs: unsafe,
+		}); err == nil {
+			t.Fatalf("ValidateCustomEngineSpec unexpectedly allowed VersionArgs %v", unsafe)
+		}
+	}
+
+	// Defense in depth: detectCustomEngineVersion must refuse unsafe VersionArgs even if bypassed in struct.
+	script := filepath.Join(t.TempDir(), "probe.cmd")
+	_ = os.WriteFile(script, []byte("@echo 1.2.3\r\n"), 0755)
+	if v := detectCustomEngineVersion(CustomEngineSpec{
+		ID:          "unsafe-direct",
+		VersionArgs: []string{"-e", "echo 9.9.9"},
+	}, script); v != "" {
+		t.Fatalf("detectCustomEngineVersion ran unsafe VersionArgs and returned %q", v)
+	}
+}

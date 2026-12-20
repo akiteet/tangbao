@@ -100,9 +100,9 @@ func (s *Service) CreateTask(ctx context.Context, req CreateTaskReq) (TaskDetail
 
 func (s *Service) resolveWorkspaceForTask(ctx context.Context, proj codedb.Project, req CreateTaskReq) (codedb.Workspace, error) {
 	if req.WorkspaceMode == codedb.WorkspaceKindPlainDir {
-		cwd := strings.TrimSpace(req.WorktreePath)
-		if cwd == "" {
-			cwd = proj.RootPath
+		cwd, err := resolveAllowedPlainDir(proj.RootPath, req.WorktreePath)
+		if err != nil {
+			return codedb.Workspace{}, err
 		}
 		return s.ensureWorkspace(ctx, proj.ID, cwd, codedb.WorkspaceKindPlainDir, codedb.WorkspaceOwnershipUser, "", "")
 	}
@@ -126,9 +126,9 @@ func (s *Service) resolveWorkspaceForTask(ctx context.Context, proj codedb.Proje
 		case codedb.WorkspaceKindManagedWorktree, codedb.WorkspaceKindAdoptedWorktree:
 			return codedb.Workspace{}, fmt.Errorf("codehost: project %q is not a git repository; cannot use %s", proj.RootPath, mode)
 		default:
-			cwd := strings.TrimSpace(req.WorktreePath)
-			if cwd == "" {
-				cwd = proj.RootPath
+			cwd, err := resolveAllowedPlainDir(proj.RootPath, req.WorktreePath)
+			if err != nil {
+				return codedb.Workspace{}, err
 			}
 			return s.ensureWorkspace(ctx, proj.ID, cwd, codedb.WorkspaceKindPlainDir, codedb.WorkspaceOwnershipUser, "", "")
 		}
@@ -147,20 +147,30 @@ func (s *Service) resolveWorkspaceForTask(ctx context.Context, proj codedb.Proje
 		return s.ensureWorkspace(ctx, proj.ID, proj.RootPath, codedb.WorkspaceKindMainDir, codedb.WorkspaceOwnershipUser, branch, head)
 
 	case codedb.WorkspaceKindManagedWorktree:
+		baseDir, err := s.effectiveWorktreeBaseDir()
+		if err != nil {
+			return codedb.Workspace{}, err
+		}
 		targetDir := strings.TrimSpace(req.WorktreePath)
 		if targetDir == "" {
 			shortID := codedb.GenerateID()
 			if len(shortID) > 8 {
 				shortID = shortID[:8]
 			}
-			baseDir := s.worktreeBaseDir
-			if baseDir == "" {
-				baseDir = filepath.Join(os.TempDir(), "tangbao-worktrees")
-			}
-			if err := os.MkdirAll(filepath.Join(baseDir, proj.ID), 0o755); err != nil {
+			if err := os.MkdirAll(baseDir, 0o700); err != nil {
 				return codedb.Workspace{}, fmt.Errorf("codehost: create worktree base dir: %w", err)
 			}
-			targetDir = filepath.Join(baseDir, proj.ID, "wt-"+shortID)
+			projWorktreeDir := filepath.Join(baseDir, proj.ID)
+			if err := os.MkdirAll(projWorktreeDir, 0o700); err != nil {
+				return codedb.Workspace{}, fmt.Errorf("codehost: create project worktree dir: %w", err)
+			}
+			targetDir = filepath.Join(projWorktreeDir, "wt-"+shortID)
+		} else {
+			validated, err := validateWorktreeContainment(targetDir, proj.RootPath, false, baseDir, proj.RootPath)
+			if err != nil {
+				return codedb.Workspace{}, err
+			}
+			targetDir = validated
 		}
 		wt, err := git.CreateWorktree(ctx, proj.RootPath, targetDir, req.BranchName, req.BaseCommit)
 		if err != nil {
@@ -460,6 +470,116 @@ func (s *Service) MarkSessionRead(ctx context.Context, sessionID string) error {
 		Unread:    &unread,
 	})
 	return err
+}
+
+func (s *Service) effectiveWorktreeBaseDir() (string, error) {
+	if base := strings.TrimSpace(s.worktreeBaseDir); base != "" {
+		return filepath.Abs(filepath.Clean(base))
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Abs(filepath.Join(cacheDir, "tangbao", "worktrees"))
+	}
+	if homeDir, err := os.UserHomeDir(); err == nil && strings.TrimSpace(homeDir) != "" {
+		return filepath.Abs(filepath.Join(homeDir, ".tangbao", "worktrees"))
+	}
+	return "", errors.New("codehost: unable to resolve private worktree base directory")
+}
+
+func resolveAllowedPlainDir(projectRoot, requested string) (string, error) {
+	trimmed := strings.TrimSpace(requested)
+	if trimmed == "" {
+		return projectRoot, nil
+	}
+	return validateWorktreeContainment(trimmed, projectRoot, true, projectRoot)
+}
+
+func validateWorktreeContainment(rawPath, relativeBase string, allowEqual bool, allowedRoots ...string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("codehost: invalid worktree path %q", rawPath)
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		if strings.TrimSpace(relativeBase) == "" {
+			return "", fmt.Errorf("codehost: worktree path %q must be absolute", rawPath)
+		}
+		candidate = filepath.Join(relativeBase, candidate)
+	}
+	absTarget, err := filepath.Abs(filepath.Clean(candidate))
+	if err != nil {
+		return "", fmt.Errorf("codehost: resolve worktree path %q: %w", rawPath, err)
+	}
+	realTarget, err := resolvePathWithMissingTail(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("codehost: resolve worktree path %q: %w", rawPath, err)
+	}
+
+	for _, root := range allowedRoots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(filepath.Clean(root))
+		if err != nil {
+			continue
+		}
+		realRoot, err := resolvePathWithMissingTail(absRoot)
+		if err != nil {
+			continue
+		}
+		if isPathWithinRoot(realRoot, realTarget, allowEqual) {
+			return absTarget, nil
+		}
+	}
+	return "", fmt.Errorf("codehost: worktree path %q is outside allowed workspace roots", rawPath)
+}
+
+func resolvePathWithMissingTail(absPath string) (string, error) {
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cur, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathWithinRoot(root, target string, allowEqual bool) bool {
+	r := filepath.Clean(root)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(r, t) {
+			return allowEqual
+		}
+		rel, err := filepath.Rel(strings.ToLower(r), strings.ToLower(t))
+		if err != nil || filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+		return true
+	}
+	if r == t {
+		return allowEqual
+	}
+	rel, err := filepath.Rel(r, t)
+	if err != nil || filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
 }
 
 func sameCleanPath(a, b string) bool {

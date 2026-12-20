@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -49,46 +48,11 @@ var (
 	reBingSnippet = regexp.MustCompile(`(?is)<div[^>]*class="[^"]*b_caption[^"]*"[^>]*>.*?<p[^>]*>(.*?)</p>`)
 )
 
-func validatePublicWebURL(raw string, allowLoopback bool) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return nil, errors.New("invalid URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, errors.New("only http and https URLs are supported")
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host == "" {
-		return nil, errors.New("URL host is required")
-	}
-	if !allowLoopback {
-		if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "0.0.0.0" {
-			return nil, errors.New("local network URLs are not allowed")
-		}
-		if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified()) {
-			return nil, errors.New("private or loopback IP URLs are not allowed")
-		}
-	}
-	return u, nil
-}
-
 func webHTTPClient(rt http.RoundTripper, allowLoopback bool) (*http.Client, error) {
 	if rt == nil {
 		return nil, errors.New("web transport required")
 	}
-	return &http.Client{
-		Transport: rt,
-		Timeout:   25 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if _, err := validatePublicWebURL(req.URL.String(), allowLoopback); err != nil {
-				return err
-			}
-			return nil
-		},
-	}, nil
+	return newPublicHTTPClient(rt, 25*time.Second, allowLoopback)
 }
 
 func doWebGET(ctx context.Context, client *http.Client, targetURL, accept string) ([]byte, string, string, error) {
@@ -127,7 +91,7 @@ func FetchWebPage(ctx context.Context, rt http.RoundTripper, rawURL string, maxC
 }
 
 func fetchWebPage(ctx context.Context, rt http.RoundTripper, rawURL string, maxChars int, allowLoopback bool) (WebPageResult, error) {
-	u, err := validatePublicWebURL(rawURL, allowLoopback)
+	u, err := ValidatePublicWebURL(rawURL, allowLoopback)
 	if err != nil {
 		return WebPageResult{}, err
 	}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	myterminal "github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
@@ -20,6 +21,7 @@ import (
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
+	"tangbao/internal/terminal"
 )
 
 func TestBrandDetectionExpandedModelsAndQoder(t *testing.T) {
@@ -114,7 +116,9 @@ func TestCodeADEQoderCNModelPopoverThoughtLevelAndCancelReset(t *testing.T) {
 	}, 980, 640)
 	has(t, view, "qfmodel · XHigh")
 	click(t, view, "选择模型")
-	has(t, view, "模型")
+	if _, ok := view.Find("模型"); !ok {
+		t.Fatal("expected model popover a11y label \"模型\"")
+	}
 	if view.HasText("思考强度") {
 		t.Fatal("reasoning selector appeared without selectable models")
 	}
@@ -304,7 +308,9 @@ func TestUXUnifiedCodeThinkingPills(t *testing.T) {
 		app.codeComposerControls(c, pal)
 	}, 980, 640)
 	click(t, view, "选择模型")
-	has(t, view, "模型")
+	if _, ok := view.Find("模型"); !ok {
+		t.Fatal("expected model popover a11y label \"模型\"")
+	}
 	has(t, view, "Claude Sonnet 4")
 	has(t, view, "Claude Opus 4")
 	// Secondary flyout is closed until a thinking-capable model row is hovered/clicked.
@@ -312,7 +318,16 @@ func TestUXUnifiedCodeThinkingPills(t *testing.T) {
 		t.Fatalf("expected secondary flyout closed before hovering/clicking a model row")
 	}
 	click(t, view, "Claude Sonnet 4")
-	has(t, view, "思考强度")
+	// Exactly one "思考强度" entry may exist (the popover's a11y Label); a second would mean a visible header row returned.
+	titleCount := 0
+	for _, txt := range view.Texts() {
+		if txt == "思考强度" {
+			titleCount++
+		}
+	}
+	if titleCount != 1 {
+		t.Fatalf("expected only flyout a11y label \"思考强度\" (count=1, no visible header), got %d in texts=%v", titleCount, view.Texts())
+	}
 	has(t, view, "Low")
 	has(t, view, "Medium")
 	has(t, view, "High")
@@ -355,7 +370,16 @@ func TestUXUnifiedCodeThinkingPills(t *testing.T) {
 	has(t, wideView, "Gemini 4 Neon")
 	has(t, wideView, "GPT-OSS 120B")
 	click(t, wideView, "Gemini 4 Neon")
-	has(t, wideView, "思考强度")
+	// Exactly one "思考强度" entry may exist (the popover's a11y Label); a second would mean a visible header row returned.
+	wideTitleCount := 0
+	for _, txt := range wideView.Texts() {
+		if txt == "思考强度" {
+			wideTitleCount++
+		}
+	}
+	if wideTitleCount != 1 {
+		t.Fatalf("expected only variant flyout a11y label \"思考强度\" (count=1, no visible header), got %d in texts=%v", wideTitleCount, wideView.Texts())
+	}
 	has(t, wideView, "Low")
 	has(t, wideView, "High")
 	neonRect := findRect(t, wideView, "Gemini 4 Neon")
@@ -480,7 +504,7 @@ func TestCodeADETabStatesAndHideEngineBarOnTerminalOrPiTab(t *testing.T) {
 		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
 		app.codeComposerControls(c, pal)
 	}, 980, 640)
-	if termView.HasText("选择引擎") || termView.HasText("选择模型") || termView.HasText("启动 ACP 会话并加载模型") {
+	if termView.HasText("选择引擎") || termView.HasText("选择模型") || termView.HasText("启动引擎会话并加载模型") {
 		t.Fatalf("engine controls must be hidden on Pi/Terminal tab, got texts: %v", termView.Texts())
 	}
 
@@ -734,7 +758,7 @@ func TestADESidebarOrcaTreeDeepRevealAndUnread(t *testing.T) {
 		},
 		{
 			ID:    "term-b1",
-			Title: "本地 Shell",
+			Title: "本地终端",
 			Dir:   projB,
 			Kind:  codedb.ShellTab,
 			state: codeTermReady,
@@ -750,7 +774,7 @@ func TestADESidebarOrcaTreeDeepRevealAndUnread(t *testing.T) {
 	}, 300, 720)
 	view.Frame()
 
-	// Split sidebar: top Projects, bottom ALL sessions (Chat + CLI + Shell) grouped under muted Workspace headers.
+	// Split sidebar: top Projects, bottom AI Agent sessions (Chat + CLI) ONLY grouped under Workspace headers (no Shell terminals).
 	findRect(t, view, "项目列表区")
 	findRect(t, view, "会话列表区")
 	mainHdr := findRect(t, view, "工作区 主目录")
@@ -758,7 +782,9 @@ func TestADESidebarOrcaTreeDeepRevealAndUnread(t *testing.T) {
 	mainSess := findRect(t, view, "主开发")
 	has(t, view, "后台检查")
 	has(t, view, "Codex CLI")
-	has(t, view, "本地 Shell")
+	if view.HasText("本地终端") {
+		t.Fatalf("local Shell tab must NOT appear in left sidebar; texts=%v", view.Texts())
+	}
 	wtSess := findRect(t, view, "鉴权重构")
 	if !(mainHdr.Y < mainSess.Y && mainSess.Y < wtHdr.Y && wtHdr.Y < wtSess.Y) {
 		t.Fatalf("expected sessions grouped under workspace headers: mainHdr=%.1f mainSess=%.1f wtHdr=%.1f wtSess=%.1f",
@@ -819,7 +845,7 @@ func TestADESidebarOrcaTreeDeepRevealAndUnread(t *testing.T) {
 func TestADESlashMenuDuringRunningSessionEnterSelectAndBackspace(t *testing.T) {
 	app, _ := newTestApp(t)
 	app.ensureCodeInit()
-	app.code.engines = []acphost.EngineInfo{{ID: "codebuddy", Label: "CodeBuddy", Kind: "acp", Available: true}}
+	app.code.engines = []acphost.EngineInfo{{ID: "codebuddy", Label: "WorkBuddy", Kind: "acp", Available: true}}
 	app.code.tasks = []codeTask{{
 		ID:       "ws-slash-run",
 		TabID:    "tab-slash-run",
@@ -955,7 +981,7 @@ func TestUnifiedTabLauncherModalWithoutWorktreeAndShortcuts(t *testing.T) {
 	has(t, tt, "启动终端")
 	has(t, tt, "编程引擎设置")
 
-	for _, forbidden := range []string{"独立 Worktree", "已有 Worktree", "起始提交", "分支名", "主目录（非 Git 项目）"} {
+	for _, forbidden := range []string{"独立分支工作区", "已有分支工作区", "起始提交", "分支名", "主目录（非 Git 项目）"} {
 		if tt.HasText(forbidden) {
 			t.Fatalf("regular tab launcher must not show worktree control %q; texts=%v", forbidden, tt.Texts())
 		}
@@ -974,14 +1000,26 @@ func TestUnifiedTabLauncherModalWithoutWorktreeAndShortcuts(t *testing.T) {
 		t.Fatal("tab launcher modal remained visible after Esc")
 	}
 
-	// 3. Reopen via empty split pane, verify OS shell quick-launch works in 1 click.
+	// 3. Reopen via explicit "+" button (clicking empty split pane must NOT open launcher), verify OS shell quick-launch works in 1 click.
 	app.splitPane(ws, ws.activePaneID, splitHorizontal, false, "")
 	tt.Frame()
-	click(t, tt, "打开启动器")
+	if _, found := tt.Find("打开启动器"); found {
+		t.Fatal("empty split pane must not render click-anywhere launcher button")
+	}
+	emptyRect := findRect(t, tt, "空工作区")
+	cx, cy := emptyRect.X+emptyRect.W/2, emptyRect.Y+emptyRect.H/2
+	tt.Move(cx, cy)
+	tt.Press(cx, cy)
+	tt.Release(cx, cy)
+	tt.Frame()
+	if app.code.launcherTask != "" {
+		t.Fatalf("clicking empty split pane must NOT open launcher, got task=%q", app.code.launcherTask)
+	}
+	click(t, tt, "新建标签")
 	findRect(t, tt, "新建会话启动器")
 
-	shellLabel := "本地 Shell (Ctrl+Shift+T)"
-	if shells := detectLocalShells(); len(shells) > 0 {
+	shellLabel := "本地终端 (Ctrl+Shift+T)"
+	if shells := terminal.DetectLocalShells(); len(shells) > 0 {
 		shellLabel = shells[0].Label
 	}
 	click(t, tt, shellLabel)
@@ -1047,5 +1085,131 @@ func TestUnifiedTabLauncherModalWithoutWorktreeAndShortcuts(t *testing.T) {
 				t.Fatalf("dead anchored-launcher code %q still present in %s", dead, fname)
 			}
 		}
+	}
+}
+
+func TestADETurnStatusRowPhasesAndBorderlessReply(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.ensureCodeInit()
+	app.code.engines = []acphost.EngineInfo{{ID: "pi", Label: "Pi", Kind: "acp", Available: true}}
+	app.code.tasks = []codeTask{{
+		ID:       "ws-status",
+		TabID:    "tab-status",
+		EngineID: "pi",
+		Sessions: []codedb.TaskSession{{ID: "tab-status", TaskID: "ws-status", EngineID: "pi"}},
+	}}
+	app.code.activeTaskID = "ws-status"
+	sess := app.ensureCodeSession("tab-status")
+	sess.items = []*codeChatItem{
+		{id: app.nextCodeID(), kind: codeItemUser, text: "检查主入口", done: true},
+	}
+
+	renderADE := func() *ui.Tester {
+		v := ui.NewTester(func(c *ui.Context) {
+			pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+			app.codeConversationPaneForSession(c, pal, &app.code.tasks[0], sess, true)
+		}, 920, 640)
+		v.SetPreferences(ui.Preferences{ReduceMotion: true})
+		v.Frame()
+		return v
+	}
+
+	// 1. Starting phase (prompt submitted before RunStarted)
+	sess.starting = true
+	sess.running = false
+	sess.turnStartedAt = time.Now().Add(-3500 * time.Millisecond)
+	view := renderADE()
+	has(t, view, "正在启动…")
+	has(t, view, "3s")
+
+	// 2. Waiting phase (RunStarted arrived, no deltas or tools yet)
+	app.onCodeEvent(events.Event{SessionID: "tab-status", Type: events.EventRunStarted, Payload: events.RunStarted{}})
+	if sess.turnStartedAt.IsZero() {
+		t.Fatal("expected turnStartedAt preserved on RunStarted")
+	}
+	view = renderADE()
+	has(t, view, "正在等待响应…")
+
+	// 3. Thinking phase (ReasoningDelta with snippet)
+	app.onCodeEvent(events.Event{
+		SessionID: "tab-status",
+		Type:      events.EventReasoningDelta,
+		Payload:   events.ReasoningDelta{Text: "先查看 main.go 入口结构"},
+	})
+	view = renderADE()
+	has(t, view, "正在思考…")
+	has(t, view, "先查看 main.go 入口结构")
+
+	// 4. Tool phase (ToolStarted with target detail & step count)
+	app.onCodeEvent(events.Event{
+		SessionID: "tab-status",
+		Type:      events.EventToolStarted,
+		Payload: events.ToolStarted{
+			ToolCallID: "call-1",
+			ToolName:   "read",
+			Title:      "main.go",
+			Status:     events.ToolStatusRunning,
+		},
+	})
+	view = renderADE()
+	has(t, view, "main.go")
+	has(t, view, "1 步")
+
+	// 5. Pending approval hides TurnStatusRow while awaiting decision.
+	sess.items = append(sess.items, &codeChatItem{
+		id:   app.nextCodeID(),
+		kind: codeItemApproval,
+		approval: &codeApproval{
+			ID:       "ap-1",
+			ToolName: "bash",
+			Title:    "执行命令",
+			State:    cds.ApprovalPending,
+		},
+	})
+	view = renderADE()
+	if view.HasText("1 步") {
+		t.Fatal("expected TurnStatusRow hidden while approval is pending")
+	}
+	sess.items[len(sess.items)-1].approval.State = cds.ApprovalApproved
+
+	// 6. Responding phase (tool finished + streaming text) + borderless ADE reply check.
+	app.onCodeEvent(events.Event{
+		SessionID: "tab-status",
+		Type:      events.EventToolFinished,
+		Payload:   events.ToolFinished{ToolCallID: "call-1", ToolName: "read", Status: events.ToolStatusSuccess},
+	})
+	app.onCodeEvent(events.Event{
+		SessionID: "tab-status",
+		Type:      events.EventTextDelta,
+		Payload:   events.TextDelta{Text: "已检查完成。"},
+	})
+	view = renderADE()
+	view.Advance(500 * time.Millisecond)
+	view.Frame()
+	has(t, view, "正在生成回复…")
+	has(t, view, "已检查完成。")
+	has(t, view, "1 步")
+	if view.HasText("正在生成响应…") {
+		t.Fatal("legacy hardcoded ADE placeholder must not appear")
+	}
+	replyRect := findRect(t, view, "已检查完成。")
+	img := view.Image()
+	if img == nil {
+		t.Fatal("nil ADE rendered image")
+	}
+	pal := cds.LightPaletteWithAccent(app.accentColorValue())
+	px := img.RGBAAt(int(replyRect.X-6), int(replyRect.Y+replyRect.H/2))
+	if px.R != pal.SheetBg.R || px.G != pal.SheetBg.G || px.B != pal.SheetBg.B {
+		t.Fatalf("expected borderless ADE reply on SheetBg (%+v), got %+v", pal.SheetBg, px)
+	}
+
+	// 7. RunFinished clears turnStartedAt and hides TurnStatusRow.
+	app.onCodeEvent(events.Event{SessionID: "tab-status", Type: events.EventRunFinished, Payload: events.RunFinished{Status: events.RunStatusCompleted}})
+	if !sess.turnStartedAt.IsZero() {
+		t.Fatal("expected turnStartedAt cleared on RunFinished")
+	}
+	view = renderADE()
+	if view.HasText("正在生成回复…") || view.HasText("正在等待响应…") {
+		t.Fatal("expected TurnStatusRow removed after RunFinished")
 	}
 }

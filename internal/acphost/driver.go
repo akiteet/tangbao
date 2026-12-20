@@ -37,6 +37,301 @@ func redactEngineText(text, secret string) string {
 	return strings.ReplaceAll(text, secret, "[redacted]")
 }
 
+func redactJSONValue(v any, secret string) any {
+	switch val := v.(type) {
+	case string:
+		return redactEngineText(val, secret)
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactJSONValue(item, secret)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[redactEngineText(k, secret)] = redactJSONValue(item, secret)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactJSONRaw(raw json.RawMessage, secret string) json.RawMessage {
+	if secret == "" || len(raw) == 0 {
+		return raw
+	}
+	var parsed any
+	if json.Unmarshal(raw, &parsed) == nil {
+		redacted := redactJSONValue(parsed, secret)
+		if encoded, err := json.Marshal(redacted); err == nil {
+			return json.RawMessage(encoded)
+		}
+	}
+	return json.RawMessage(redactEngineText(string(raw), secret))
+}
+
+func redactContentBlock(content json.RawMessage, redactedText, secret string) json.RawMessage {
+	if secret == "" || len(content) == 0 {
+		return content
+	}
+	var block map[string]any
+	if json.Unmarshal(content, &block) == nil {
+		if typ, _ := block["type"].(string); typ == "text" {
+			if redactedText == "" {
+				return nil
+			}
+			out := redactJSONValue(block, secret).(map[string]any)
+			out["text"] = redactedText
+			if encoded, err := json.Marshal(out); err == nil {
+				return json.RawMessage(encoded)
+			}
+			return nil
+		}
+	}
+	return redactJSONRaw(content, secret)
+}
+
+func redactToolDetails(d events.ToolDetails, secret string) events.ToolDetails {
+	if secret == "" {
+		return d
+	}
+	d.Title = redactEngineText(d.Title, secret)
+	d.Path = redactEngineText(d.Path, secret)
+	d.Unified = redactEngineText(d.Unified, secret)
+	d.Arguments = redactJSONRaw(d.Arguments, secret)
+	if len(d.Fields) > 0 {
+		fields := make(map[string]json.RawMessage, len(d.Fields))
+		for k, v := range d.Fields {
+			fields[redactEngineText(k, secret)] = redactJSONRaw(v, secret)
+		}
+		d.Fields = fields
+	}
+	return d
+}
+
+// streamSecretRedactor buffers up to len(secret)-1 trailing bytes that match
+// a proper prefix of secret so secrets split across streaming chunks cannot leak.
+type streamSecretRedactor struct {
+	secret  string
+	pending string
+}
+
+func (r *streamSecretRedactor) Write(chunk string) string {
+	if r.secret == "" || chunk == "" {
+		return chunk
+	}
+	buf := r.pending + chunk
+	var out strings.Builder
+	pos := 0
+	for {
+		idx := strings.Index(buf[pos:], r.secret)
+		if idx < 0 {
+			break
+		}
+		out.WriteString(buf[pos : pos+idx])
+		out.WriteString("[redacted]")
+		pos += idx + len(r.secret)
+	}
+	rem := buf[pos:]
+	hold := 0
+	maxPrefix := len(r.secret) - 1
+	if len(rem) < maxPrefix {
+		maxPrefix = len(rem)
+	}
+	for k := maxPrefix; k >= 1; k-- {
+		if strings.HasSuffix(rem, r.secret[:k]) {
+			hold = k
+			break
+		}
+	}
+	out.WriteString(rem[:len(rem)-hold])
+	r.pending = rem[len(rem)-hold:]
+	return out.String()
+}
+
+func (r *streamSecretRedactor) Flush() string {
+	if r.pending == "" {
+		return ""
+	}
+	out := redactEngineText(r.pending, r.secret)
+	r.pending = ""
+	return out
+}
+
+type sessionStreamRedactors struct {
+	mu          sync.Mutex
+	secret      string
+	text        streamSecretRedactor
+	textMsgID   string
+	reasoning   streamSecretRedactor
+	reasonMsgID string
+	user        streamSecretRedactor
+	userMsgID   string
+}
+
+var (
+	sessionRedactorsMu sync.Mutex
+	sessionRedactors   = make(map[*acpSession]*sessionStreamRedactors)
+)
+
+func getSessionRedactors(session *acpSession) *sessionStreamRedactors {
+	sessionRedactorsMu.Lock()
+	defer sessionRedactorsMu.Unlock()
+	sr := sessionRedactors[session]
+	if sr == nil || sr.secret != session.secret {
+		sr = &sessionStreamRedactors{
+			secret:    session.secret,
+			text:      streamSecretRedactor{secret: session.secret},
+			reasoning: streamSecretRedactor{secret: session.secret},
+			user:      streamSecretRedactor{secret: session.secret},
+		}
+		sessionRedactors[session] = sr
+	}
+	return sr
+}
+
+func (sr *sessionStreamRedactors) flushTextLocked(session *acpSession) (events.Event, bool) {
+	if flushed := sr.text.Flush(); flushed != "" {
+		ev := events.Runtime(events.TextDelta{Text: flushed, MessageID: sr.textMsgID})
+		ev.SessionID = session.session
+		return ev, true
+	}
+	return events.Event{}, false
+}
+
+func (sr *sessionStreamRedactors) flushReasoningLocked(session *acpSession) (events.Event, bool) {
+	if flushed := sr.reasoning.Flush(); flushed != "" {
+		ev := events.Runtime(events.ReasoningDelta{Text: flushed, MessageID: sr.reasonMsgID})
+		ev.SessionID = session.session
+		return ev, true
+	}
+	return events.Event{}, false
+}
+
+func (sr *sessionStreamRedactors) flushUserLocked(session *acpSession) (events.Event, bool) {
+	if flushed := sr.user.Flush(); flushed != "" {
+		ev := events.Runtime(events.UserMessageChunk{Text: flushed, MessageID: sr.userMsgID})
+		ev.SessionID = session.session
+		return ev, true
+	}
+	return events.Event{}, false
+}
+
+func applyStreamingRedaction(session *acpSession, frame events.Event) ([]events.Event, events.Event, bool) {
+	if session == nil || session.secret == "" {
+		return nil, frame, true
+	}
+	sr := getSessionRedactors(session)
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+
+	var flushed []events.Event
+	appendFlushed := func(ev events.Event, ok bool) {
+		if ok {
+			if frame.CompanionID != "" {
+				ev.CompanionID = frame.CompanionID
+			}
+			if frame.SessionID != "" {
+				ev.SessionID = frame.SessionID
+			}
+			flushed = append(flushed, ev)
+		}
+	}
+
+	switch p := frame.Payload.(type) {
+	case events.TextDelta:
+		appendFlushed(sr.flushReasoningLocked(session))
+		appendFlushed(sr.flushUserLocked(session))
+		if p.MessageID != "" && sr.textMsgID != "" && p.MessageID != sr.textMsgID {
+			appendFlushed(sr.flushTextLocked(session))
+		}
+		if p.MessageID != "" {
+			sr.textMsgID = p.MessageID
+		}
+		p.Text = sr.text.Write(p.Text)
+		if len(p.Content) > 0 {
+			p.Content = redactContentBlock(p.Content, p.Text, session.secret)
+		}
+		if p.Text == "" && len(p.Content) == 0 {
+			return flushed, events.Event{}, false
+		}
+		frame.Payload = p
+		return flushed, frame, true
+
+	case events.ReasoningDelta:
+		appendFlushed(sr.flushTextLocked(session))
+		appendFlushed(sr.flushUserLocked(session))
+		if p.MessageID != "" && sr.reasonMsgID != "" && p.MessageID != sr.reasonMsgID {
+			appendFlushed(sr.flushReasoningLocked(session))
+		}
+		if p.MessageID != "" {
+			sr.reasonMsgID = p.MessageID
+		}
+		p.Text = sr.reasoning.Write(p.Text)
+		if len(p.Content) > 0 {
+			p.Content = redactContentBlock(p.Content, p.Text, session.secret)
+		}
+		if p.Text == "" && len(p.Content) == 0 {
+			return flushed, events.Event{}, false
+		}
+		frame.Payload = p
+		return flushed, frame, true
+
+	case events.UserMessageChunk:
+		appendFlushed(sr.flushTextLocked(session))
+		appendFlushed(sr.flushReasoningLocked(session))
+		if p.MessageID != "" && sr.userMsgID != "" && p.MessageID != sr.userMsgID {
+			appendFlushed(sr.flushUserLocked(session))
+		}
+		if p.MessageID != "" {
+			sr.userMsgID = p.MessageID
+		}
+		p.Text = sr.user.Write(p.Text)
+		if len(p.Content) > 0 {
+			p.Content = redactContentBlock(p.Content, p.Text, session.secret)
+		}
+		if p.Text == "" && len(p.Content) == 0 {
+			return flushed, events.Event{}, false
+		}
+		frame.Payload = p
+		return flushed, frame, true
+
+	default:
+		appendFlushed(sr.flushTextLocked(session))
+		appendFlushed(sr.flushReasoningLocked(session))
+		appendFlushed(sr.flushUserLocked(session))
+		return flushed, redactEngineFrame(frame, session.secret), true
+	}
+}
+
+func takeFlushedSessionRedactors(session *acpSession) []events.Event {
+	if session == nil || session.secret == "" {
+		return nil
+	}
+	sessionRedactorsMu.Lock()
+	sr := sessionRedactors[session]
+	delete(sessionRedactors, session)
+	sessionRedactorsMu.Unlock()
+	if sr == nil {
+		return nil
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	var out []events.Event
+	if ev, ok := sr.flushTextLocked(session); ok {
+		out = append(out, ev)
+	}
+	if ev, ok := sr.flushReasoningLocked(session); ok {
+		out = append(out, ev)
+	}
+	if ev, ok := sr.flushUserLocked(session); ok {
+		out = append(out, ev)
+	}
+	return out
+}
+
 func redactEngineFrame(frame events.Event, secret string) events.Event {
 	if secret == "" {
 		return frame
@@ -44,31 +339,70 @@ func redactEngineFrame(frame events.Event, secret string) events.Event {
 	switch p := frame.Payload.(type) {
 	case events.TextDelta:
 		p.Text = redactEngineText(p.Text, secret)
+		p.Content = redactContentBlock(p.Content, p.Text, secret)
 		frame.Payload = p
 	case events.ReasoningDelta:
 		p.Text = redactEngineText(p.Text, secret)
+		p.Content = redactContentBlock(p.Content, p.Text, secret)
 		frame.Payload = p
 	case events.UserMessageChunk:
 		p.Text = redactEngineText(p.Text, secret)
+		p.Content = redactContentBlock(p.Content, p.Text, secret)
 		frame.Payload = p
 	case events.Notice:
 		p.Text = redactEngineText(p.Text, secret)
 		frame.Payload = p
 	case events.PlanUpdated:
-		p.Entries = json.RawMessage(redactEngineText(string(p.Entries), secret))
+		p.Entries = redactJSONRaw(p.Entries, secret)
 		frame.Payload = p
 	case events.EngineOutput:
 		p.Text = redactEngineText(p.Text, secret)
 		frame.Payload = p
 	case events.ToolStarted:
+		p.Title = redactEngineText(p.Title, secret)
+		p.Arguments = redactJSONRaw(p.Arguments, secret)
 		p.Output = redactEngineText(p.Output, secret)
+		p.Details = redactToolDetails(p.Details, secret)
+		frame.Payload = p
+	case events.ToolOutput:
+		p.ToolName = redactEngineText(p.ToolName, secret)
+		p.Chunk = redactEngineText(p.Chunk, secret)
 		frame.Payload = p
 	case events.ToolFinished:
 		p.Output = redactEngineText(p.Output, secret)
 		p.Error = redactEngineText(p.Error, secret)
+		if p.Diff != nil {
+			diff := *p.Diff
+			diff.Path = redactEngineText(diff.Path, secret)
+			diff.Unified = redactEngineText(diff.Unified, secret)
+			diff.Before = redactEngineText(diff.Before, secret)
+			diff.After = redactEngineText(diff.After, secret)
+			p.Diff = &diff
+		}
+		p.Details = redactToolDetails(p.Details, secret)
+		frame.Payload = p
+	case events.ApprovalRequested:
+		p.ToolName = redactEngineText(p.ToolName, secret)
+		p.Title = redactEngineText(p.Title, secret)
+		p.Payload = redactEngineText(p.Payload, secret)
+		p.Path = redactEngineText(p.Path, secret)
+		p.Arguments = redactJSONRaw(p.Arguments, secret)
+		p.ToolInput = redactJSONRaw(p.ToolInput, secret)
+		if len(p.Options) > 0 {
+			opts := make([]events.ApprovalOption, len(p.Options))
+			for i, opt := range p.Options {
+				opt.Label = redactEngineText(opt.Label, secret)
+				opts[i] = opt
+			}
+			p.Options = opts
+		}
+		frame.Payload = p
+	case events.ApprovalResolved:
+		p.Reason = redactEngineText(p.Reason, secret)
 		frame.Payload = p
 	case events.RunFinished:
 		p.Error = redactEngineText(p.Error, secret)
+		p.Termination = redactEngineText(p.Termination, secret)
 		frame.Payload = p
 	}
 	return frame
@@ -94,10 +428,33 @@ func (s *Service) emitSessionFrame(session *acpSession, frame events.Event) {
 	e.mu.Lock()
 	sink := e.sink
 	e.mu.Unlock()
-	frame = redactEngineFrame(frame, session.secret)
+	flushed, redactedFrame, emit := applyStreamingRedaction(session, frame)
+	for _, pending := range flushed {
+		s.dispatchSessionFrame(session, pending, sink)
+	}
+	if emit {
+		s.dispatchSessionFrame(session, redactedFrame, sink)
+	}
+}
+
+func (s *Service) flushSessionStreamRedactors(session *acpSession) {
+	flushed := takeFlushedSessionRedactors(session)
+	if len(flushed) == 0 {
+		return
+	}
+	e := &session.emitter
+	e.mu.Lock()
+	sink := e.sink
+	e.mu.Unlock()
+	for _, pending := range flushed {
+		s.dispatchSessionFrame(session, pending, sink)
+	}
+}
+
+func (s *Service) dispatchSessionFrame(session *acpSession, frame events.Event, sink func(events.Event) error) {
 	s.mu.Lock()
-	if frame.BaoziID == "" {
-		frame.BaoziID = session.engineID
+	if frame.CompanionID == "" {
+		frame.CompanionID = session.engineID
 	}
 	tabID := s.sessionTabIDLocked(session)
 	var stage *startupStage
@@ -449,9 +806,13 @@ func (s *Service) sendACP(session *acpSession, tabID, key, text string, images [
 	defer session.emitter.ClearSink(generation)
 	session.inPrompt.Store(true)
 	defer session.inPrompt.Store(false)
+	defer s.flushSessionStreamRedactors(session)
 	defer s.waitACPUpdatesDrained(session, 2*time.Second)
 	s.CommitSnapshotForStart(tabID, key, func(snapshot *events.TaskSnapshot) { snapshot.ResetRun() })
-	finish := func(result events.RunFinished) { s.EmitTaskEvent(tabID, events.Runtime(result), frames) }
+	finish := func(result events.RunFinished) {
+		s.flushSessionStreamRedactors(session)
+		s.EmitTaskEvent(tabID, events.Runtime(result), frames)
+	}
 	cancelled := func(result events.RunFinished) events.RunFinished {
 		result.Status, result.StopReason, result.Termination = events.RunStatusCancelled, events.StopReasonAborted, "cancelled"
 		result.ErrorCode = events.ErrorCodeCancelled

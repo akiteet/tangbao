@@ -153,10 +153,10 @@ func TestUpdaterSettingsAboutInstallAndRelaunch(t *testing.T) {
 }
 
 func TestLegacyPersonaWithDisabledMCPFrontmatterLoadsCleanly(t *testing.T) {
-	legacy := "---\nname: \"旧版包子\"\npermission_mode: ask\ndisabled_mcp_servers:\n  - \"github\"\ndisabled_skills:\n  - \"code-review\"\n---\nhello\n"
-	spec, err := tangma.LoadBaoziSpec("legacy-baozi", legacy)
+	legacy := "---\nname: \"旧版伙伴\"\npermission_mode: ask\ndisabled_mcp_servers:\n  - \"github\"\ndisabled_skills:\n  - \"code-review\"\n---\nhello\n"
+	spec, err := tangma.LoadCompanionSpec("legacy-companion", legacy)
 	if err != nil {
-		t.Fatalf("LoadBaoziSpec failed on legacy frontmatter: %v", err)
+		t.Fatalf("LoadCompanionSpec failed on legacy frontmatter: %v", err)
 	}
 	if len(spec.DisabledSkills) != 1 || spec.DisabledSkills[0] != "code-review" {
 		t.Fatalf("unexpected DisabledSkills: %v", spec.DisabledSkills)

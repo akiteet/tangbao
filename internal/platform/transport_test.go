@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestIsAllowedUpdateURL(t *testing.T) {
@@ -63,5 +64,45 @@ func TestOpenUpdateStream(t *testing.T) {
 	}
 	if _, err := OpenUpdateStream(context.Background(), "http://updates.example.com/update.json"); err == nil {
 		t.Fatal("expected non-loopback HTTP URL to be rejected")
+	}
+}
+
+func TestOpenUpdateStreamTimeoutsAndRedirects(t *testing.T) {
+	if u, _ := url.Parse("https:///missing-host"); IsAllowedUpdateURL(u) {
+		t.Fatal("expected https URL with empty host to be rejected")
+	}
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect-http" {
+			http.Redirect(w, r, "http://updates.example.com/update.bin", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/redirect-loop" {
+			http.Redirect(w, r, "/redirect-loop", http.StatusFound)
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+			_, _ = io.WriteString(w, "late")
+		}
+	}))
+	defer slowSrv.Close()
+
+	if _, err := OpenUpdateStream(context.Background(), slowSrv.URL+"/redirect-http"); err == nil {
+		t.Fatal("expected non-HTTPS redirect to be rejected")
+	}
+	if _, err := OpenUpdateStream(context.Background(), slowSrv.URL+"/redirect-loop"); err == nil {
+		t.Fatal("expected excessive redirects to be rejected")
+	}
+
+	if _, err := openUpdateStream(context.Background(), slowSrv.Client().Transport, slowSrv.URL+"/slow", 40*time.Millisecond, 5*time.Second); err == nil {
+		t.Fatal("expected ResponseHeaderTimeout error on stalled headers")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := OpenUpdateStream(ctx, slowSrv.URL+"/slow"); err == nil {
+		t.Fatal("expected caller context timeout error")
 	}
 }

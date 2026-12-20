@@ -24,6 +24,7 @@ import (
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
 	"tangbao/internal/git"
+	"tangbao/internal/terminal"
 )
 
 func runGitTestCmd(t *testing.T, dir string, args ...string) string {
@@ -332,7 +333,7 @@ func TestCodeADEDualWorkspaceDirtyRepoUnifiedCwd(t *testing.T) {
 
 	app.code.showDiff = false
 	tt.Frame()
-	has(t, tt, "独立 Worktree")
+	has(t, tt, "独立分支工作区")
 	assertNoForbiddenCodeTerms(t, tt, "worktree-active")
 }
 
@@ -420,7 +421,8 @@ func TestCodeADEPaseoHierarchyMultiTabAndZeroJunkChrome(t *testing.T) {
 	tt.Frame()
 	has(t, tt, "Claude")
 	has(t, tt, "Codex")
-	has(t, tt, "本地 Shell")
+	has(t, tt, termTab.displayTitle())
+	findRect(t, tt, "标签："+termTab.displayTitle())
 	findRect(t, tt, "工作区终端标签")
 	assertNoForbiddenCodeTerms(t, tt, "workspace-multi-tab-terminal")
 
@@ -669,7 +671,7 @@ func TestCodeADENewWorkspaceNoUnclosableTabAndDeleteNoResurrection(t *testing.T)
 	if got := len(app.workspaceAgentTabs(ws1)); got != 0 {
 		t.Fatalf("SkipInitialSession workspace must NOT force a default tab; got %d tabs", got)
 	}
-	findRect(t, tt, "空工作区标签启动器")
+	findRect(t, tt, "空工作区")
 
 	// 2. Open a single Agent tab, then close THAT LAST TAB -> must succeed and persist to code.db!
 	sess, err := app.addWorkspaceAgentTab(ws1, "claude-code")
@@ -720,7 +722,7 @@ func TestCodeADETabRenameOverflowNoTangmaAndBrandSVGs(t *testing.T) {
 	// 1. refreshCodeEngines must NEVER expose "糖码" (native) in ADE engine list.
 	app.refreshCodeEngines(false)
 	for _, eng := range app.code.engines {
-		if eng.ID == codeTangmaEngineID || eng.Kind == "native" || eng.Label == "糖码" {
+		if eng.ID == "tangma" || eng.Kind == "native" || eng.Label == "糖码" {
 			t.Fatalf("ADE engine list must NOT include native 糖码 engine: %+v", eng)
 		}
 	}
@@ -729,7 +731,7 @@ func TestCodeADETabRenameOverflowNoTangmaAndBrandSVGs(t *testing.T) {
 		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true},
 		{ID: "codex", Label: "Codex", Kind: "acp", Available: true},
 		{ID: "antigravity", Label: "Antigravity", Kind: "acp", Available: true},
-		{ID: "gemini-cli", Label: "Gemini CLI", Kind: "interactive", Command: "gemini", Available: true},
+		{ID: "qoder", Label: "Qoder CLI", Kind: "interactive", Command: "qodercli", Available: true},
 	}
 	app.code.newTerm = func(dir string) (*myterminal.Terminal, error) {
 		return nil, errors.New("headless terminal")
@@ -762,13 +764,13 @@ func TestCodeADETabRenameOverflowNoTangmaAndBrandSVGs(t *testing.T) {
 	}
 
 	// 3. Agent terminal tab vs Plain shell tab + terminal tab rename!
-	geminiTerm := app.addWorkspaceAgentTerminalTab(ws, app.code.engines[3])
+	agentTerm := app.addWorkspaceAgentTerminalTab(ws, app.code.engines[3])
 	plainTerm := app.addWorkspaceTerminalTab(ws)
-	if !cds.HasBrandIcon(app.termTabBrandHints(geminiTerm)...) {
-		t.Fatalf("expected Gemini agent terminal tab to resolve brand SVG, hints=%v", app.termTabBrandHints(geminiTerm))
+	if !cds.HasBrandIcon(app.termTabBrandHints(agentTerm)...) {
+		t.Fatalf("expected agent terminal tab to resolve brand SVG, hints=%v", app.termTabBrandHints(agentTerm))
 	}
-	if cds.HasBrandIcon(app.termTabBrandHints(plainTerm)...) {
-		t.Fatalf("plain shell tab should NOT match a brand SVG, hints=%v", app.termTabBrandHints(plainTerm))
+	if !cds.HasBrandIcon(app.termTabBrandHints(plainTerm)...) {
+		t.Fatalf("plain shell tab must resolve a real color shell brand SVG, hints=%v", app.termTabBrandHints(plainTerm))
 	}
 	app.commitRenameWorkspaceTab(ws, plainTerm.ID, true, "构建日志")
 	if plainTerm.Title != "构建日志" {
@@ -790,7 +792,7 @@ func TestCodeADETabRenameOverflowNoTangmaAndBrandSVGs(t *testing.T) {
 	// 6. Verify brand SVG slugs parse cleanly for all key coding agents.
 	for _, slug := range []string{
 		"claude", "claude-code", "codex", "antigravity",
-		"gemini", "gemini-cli", "opencode", "kimi", "kimi-cli",
+		"gemini", "opencode", "kimi", "kimi-cli",
 		"copilot", "qoder", "qodercli", "qwen", "qwen-code",
 	} {
 		if !cds.HasBrandIcon(slug) {
@@ -895,9 +897,9 @@ func TestCodeADETabBarPlusPlacementTabHeightAndEdgeToEdgeTerminal(t *testing.T) 
 	if plusRect.X < tabRect.X+tabRect.W-1 {
 		t.Fatalf("launcher '+' must sit after tabs (Orca layout), plus=%+v tab=%+v", plusRect, tabRect)
 	}
-	// Task 3: Tab height fills the tab strip proportionally and crisply.
-	if tabRect.H < 30 || (barRect.H-tabRect.H) > 6 {
-		t.Fatalf("tab height %v too thin relative to tab bar height %v", tabRect.H, barRect.H)
+	// Task 3: Rounded inset tab pill (26px outer / 24px inner button) sits cleanly inside the slim tab bar.
+	if tabRect.H < 24 || tabRect.H > barRect.H || (barRect.H-tabRect.H) > 12 {
+		t.Fatalf("unexpected inset tab height %v relative to tab bar height %v", tabRect.H, barRect.H)
 	}
 
 	// Task 4: Terminal Tab has NO nested rounded card ("终端卡片") and NO redundant inner header ("关闭终端" / "本地 Shell · ...").
@@ -912,7 +914,7 @@ func TestCodeADETabBarPlusPlacementTabHeightAndEdgeToEdgeTerminal(t *testing.T) 
 		t.Fatal("terminal tab must NOT render redundant inner header 关闭终端 button")
 	}
 	for _, txt := range tt.Texts() {
-		if strings.Contains(txt, "本地 Shell ·") {
+		if strings.Contains(txt, "本地终端 ·") || strings.Contains(txt, "本地 Shell ·") {
 			t.Fatalf("terminal tab must NOT render redundant inner header title %q", txt)
 		}
 	}
@@ -976,23 +978,36 @@ func TestCodeADEUniformTabsAlwaysCloseAndRightSwitcher(t *testing.T) {
 	tt.SetSize(1200, 720)
 	tt.Frame()
 
-	// 1. All tabs share identical uniform width regardless of active state or label length.
+	// 1. Inset tabs use adaptive chip width [96, 168] regardless of active state while preventing excessive truncation.
 	codexBtn := findRect(t, tt, "标签：Codex")
 	claudeBtn := findRect(t, tt, "标签：Claude Code")
 	longBtn := findRect(t, tt, "标签：Very Long Custom ACP Name")
-	if diff := codexBtn.W - claudeBtn.W; diff < -1 || diff > 1 {
-		t.Fatalf("expected uniform tab width between Codex (%v) and Claude Code (%v)", codexBtn.W, claudeBtn.W)
-	}
-	if diff := codexBtn.W - longBtn.W; diff < -1 || diff > 1 {
-		t.Fatalf("expected uniform tab width between Codex (%v) and long custom tab (%v)", codexBtn.W, longBtn.W)
-	}
-
-	// 2. Every tab (including inactive tabs) renders its close ("×") button slot.
 	codexClose := findRect(t, tt, "关闭 Codex")
 	claudeClose := findRect(t, tt, "关闭 Claude Code")
-	findRect(t, tt, "关闭 Very Long Custom ACP Name")
-	if diff := (codexClose.X - codexBtn.X) - (claudeClose.X - claudeBtn.X); diff < -1 || diff > 1 {
-		t.Fatalf("close slot offset shifted between tabs: codex=%v claude=%v", codexClose.X-codexBtn.X, claudeClose.X-claudeBtn.X)
+	longClose := findRect(t, tt, "关闭 Very Long Custom ACP Name")
+	for name, pair := range map[string][2]ui.Rect{
+		"Codex":       {codexBtn, codexClose},
+		"Claude Code": {claudeBtn, claudeClose},
+		"Very Long":   {longBtn, longClose},
+	} {
+		btnR, closeR := pair[0], pair[1]
+		chipW := (closeR.X + closeR.W - btnR.X) + 18 // 1px border + 8px padding on each side
+		if chipW < 95 || chipW > 169 {
+			t.Fatalf("%s tab chip width %.1f outside adaptive range [96, 168] (btn=%+v close=%+v)", name, chipW, btnR, closeR)
+		}
+		if btnR.H < 24 || btnR.H > 26 {
+			t.Fatalf("%s tab height %.1f want [24, 26]", name, btnR.H)
+		}
+	}
+	if longBtn.W <= codexBtn.W+10 {
+		t.Fatalf("expected long tab (%.1f) wider than short tab (%.1f)", longBtn.W, codexBtn.W)
+	}
+
+	// 2. Every tab (including inactive tabs) renders its close ("×") button right-aligned inside the chip.
+	codexRightGap := codexClose.X - (codexBtn.X + codexBtn.W)
+	claudeRightGap := claudeClose.X - (claudeBtn.X + claudeBtn.W)
+	if diff := codexRightGap - claudeRightGap; diff < -1 || diff > 1 {
+		t.Fatalf("close slot gap shifted between tabs: codex=%v claude=%v", codexRightGap, claudeRightGap)
 	}
 
 	// 3. Tab quick-selector / switcher button sits on the right side of the tab strip.
@@ -1024,7 +1039,7 @@ func TestCodeADEEngineSelectorInstalledACPOnlyAndBrandLogos(t *testing.T) {
 	app.code.engines = []acphost.EngineInfo{
 		{ID: "omp", Label: "Oh My Pi", Kind: "acp", Available: true},
 		{ID: "pi", Label: "Pi", Kind: "acp", Available: true},
-		{ID: "codebuddy", Label: "CodeBuddy", Kind: "acp", Available: true},
+		{ID: "codebuddy", Label: "WorkBuddy", Kind: "acp", Available: true},
 		{ID: "qodercn", Label: "QoderCN", Kind: "acp", Available: true},
 		{ID: "kimi-cli", Label: "Kimi Code", Kind: "acp", Available: true},
 		{ID: "my-custom", Label: "My Custom ACP", Kind: "acp", Custom: true, Available: true},
@@ -1077,6 +1092,8 @@ func TestBrandLogosForNewEnginesAndOAuthProviders(t *testing.T) {
 		{"pi-agent", "pi"},
 		{"codebuddy", "codebuddy"},
 		{"CodeBuddy", "codebuddy"},
+		{"workbuddy", "codebuddy"},
+		{"WorkBuddy", "codebuddy"},
 		{"qodercn", "qoder"},
 		{"QoderCN", "qoder"},
 		{"qoder", "qoder"},
@@ -1345,13 +1362,16 @@ func TestCodeADESplitPaneModelPickerIndependencePiModesAndEffortLabels(t *testin
 		t.Fatalf("split pane drafts interfered: left=%q right=%q", sess1.draft, sess2.draft)
 	}
 
-	// 5. Empty split pane shows only the clean '+' launcher button without boilerplate copy.
+	// 5. Empty split pane shows a calm non-clickable empty state (never a click-anywhere launcher).
 	app.splitPane(ws, ws.activePaneID, splitHorizontal, false, "")
 	tt.Frame()
-	if tt.HasText("空白窗格") || tt.HasText("打开引擎 Chat") {
-		t.Fatalf("empty pane must not show verbose boilerplate text, texts=%v", tt.Texts())
+	if tt.HasText("空白窗格") || tt.HasText("打开引擎 Chat") || tt.HasText("点击此处打开或拖入标签") || tt.HasText("点击任意处打开启动器") {
+		t.Fatalf("empty pane must not show verbose boilerplate or click-anywhere copy, texts=%v", tt.Texts())
 	}
-	findRect(t, tt, "打开启动器")
+	if _, found := tt.Find("打开启动器"); found {
+		t.Fatal("empty pane must NOT render a click-anywhere launcher button")
+	}
+	findRect(t, tt, "空工作区")
 }
 
 func TestCodeHistoryActionsPreserveBoundariesAndSource(t *testing.T) {
@@ -1663,8 +1683,8 @@ func TestADESidebarSessionFirstModalAndWorktreeFlow(t *testing.T) {
 	}
 	mainCLIID := cliTabs[0].ID
 
-	// Add a plain local Shell tab to mainTask: under the split left sidebar, ALL sessions
-	// (Agent Chat + CLI + Shell terminals) appear in the bottom half for the active project.
+	// Add a plain local Shell tab to mainTask: local Shell terminals live in workspace pane tabs
+	// and MUST NOT appear in the left sidebar (which lists AI Agent sessions only).
 	shellTab := app.addWorkspaceTerminalTab(mainTask)
 	if shellTab == nil || shellTab.Kind != codedb.ShellTab {
 		t.Fatalf("expected plain shell tab, got %+v", shellTab)
@@ -1705,7 +1725,12 @@ func TestADESidebarSessionFirstModalAndWorktreeFlow(t *testing.T) {
 	wtGrpRect := findRect(t, sideView, "工作区 feat/session-first")
 	mainChatRect := findRect(t, sideView, "主对话")
 	has(t, sideView, "Claude CLI")
-	has(t, sideView, shellTab.displayTitle())
+	if sideView.HasText(shellTab.displayTitle()) {
+		t.Fatalf("local Shell tab %q must NOT appear in left sidebar; texts=%v", shellTab.displayTitle(), sideView.Texts())
+	}
+	if _, found := sideView.Find("新建终端"); found {
+		t.Fatalf("standalone 新建终端 button must NOT exist in left sidebar; texts=%v", sideView.Texts())
+	}
 	wtChatRect := findRect(t, sideView, "特性开发")
 	if !(mainGrpRect.Y < mainChatRect.Y && wtGrpRect.Y < wtChatRect.Y) {
 		t.Fatalf("expected each workspace header above its sessions: mainGrp=%.1f mainChat=%.1f wtGrp=%.1f wtChat=%.1f",
@@ -1800,7 +1825,7 @@ func TestADESplitLeftSidebarProjectsSwitchAndTerminals(t *testing.T) {
 	if shellA == nil {
 		t.Fatal("expected Shell tab in ProjAlpha")
 	}
-	shellA.Title = "本地 Shell"
+	shellA.Title = "本地终端"
 
 	wsBCreated, err := app.createCodeTaskWithRequest(projB, codehost.CreateTaskReq{
 		Title:         "BetaMain",
@@ -1837,30 +1862,37 @@ func TestADESplitLeftSidebarProjectsSwitchAndTerminals(t *testing.T) {
 	}
 	findRect(t, view, "调整分栏大小")
 
-	// 2. Bottom pane shows ProjAlpha's Agent Chat + CLI + Shell sessions, NOT ProjBeta's sessions.
+	// 2. Bottom pane shows ProjAlpha's AI Agent sessions (Chat + CLI) ONLY, never local Shell terminals or ProjBeta's sessions.
 	has(t, view, "Alpha对话")
 	has(t, view, "Codex CLI")
-	has(t, view, "本地 Shell")
+	if view.HasText("本地终端") {
+		t.Fatalf("local Shell tab must NOT appear in left sidebar; texts=%v", view.Texts())
+	}
+	if _, found := view.Find("新建终端"); found {
+		t.Fatalf("standalone 新建终端 button must NOT appear in left sidebar; texts=%v", view.Texts())
+	}
 	if view.HasText("Beta对话") || view.HasText("Beta终端") {
 		t.Fatalf("inactive project sessions must not appear in bottom pane; texts=%v", view.Texts())
 	}
 
-	// 3. Clicking a Shell terminal row activates that exact terminal tab!
-	click(t, view, "本地 Shell")
+	// 3. Clicking an Engine CLI session row activates that exact CLI tab!
+	click(t, view, "Codex CLI")
 	wsA = app.findTaskByID(wsACreated.ID)
-	if app.code.activeTaskID != wsACreated.ID || wsA.ActiveTermTabID != shellA.ID {
-		t.Fatalf("clicking Shell terminal row failed: activeTask=%q activeTerm=%q wantTerm=%q",
-			app.code.activeTaskID, wsA.ActiveTermTabID, shellA.ID)
+	if app.code.activeTaskID != wsACreated.ID || wsA.ActiveTermTabID != cliA.ID {
+		t.Fatalf("clicking CLI session row failed: activeTask=%q activeTerm=%q wantTerm=%q",
+			app.code.activeTaskID, wsA.ActiveTermTabID, cliA.ID)
 	}
 
-	// 4. Clicking ProjBeta in top pane immediately switches bottom pane to ProjBeta's sessions.
+	// 4. Clicking ProjBeta in top pane immediately switches bottom pane to ProjBeta's AI sessions (hiding Shell tabs).
 	click(t, view, "ProjBeta")
 	view.Frame()
 	if !sameCodePath(app.code.activeProject, projB) {
 		t.Fatalf("expected activeProject=%q after click, got %q", projB, app.code.activeProject)
 	}
 	has(t, view, "Beta对话")
-	has(t, view, "Beta终端")
+	if view.HasText("Beta终端") {
+		t.Fatalf("local Shell tab Beta终端 must NOT appear in left sidebar; texts=%v", view.Texts())
+	}
 	if view.HasText("Alpha对话") || view.HasText("Codex CLI") {
 		t.Fatalf("previous project sessions should disappear after switching project; texts=%v", view.Texts())
 	}
@@ -2010,9 +2042,18 @@ func TestADEReasoningEffortModelAwareFilteringAndDisabledEngineFiltering(t *test
 	if view.HasText("XHigh") {
 		t.Fatalf("non-reasoning selected gpt-4o must not show stale XHigh label, texts=%v", view.Texts())
 	}
-	// Clicking claude-sonnet-4 opens filtered flyout with ONLY Low/Medium/High (no Minimal/XHigh/Max).
+	// Clicking claude-sonnet-4 opens filtered flyout with ONLY Low/Medium/High (no Minimal/XHigh/Max or redundant header).
 	click(t, view, "Claude Sonnet 4")
-	has(t, view, "思考强度")
+	// Exactly one "思考强度" entry may exist (the popover's a11y Label); a second would mean a visible header row returned.
+	titleCount := 0
+	for _, txt := range view.Texts() {
+		if txt == "思考强度" {
+			titleCount++
+		}
+	}
+	if titleCount != 1 {
+		t.Fatalf("expected only flyout a11y label \"思考强度\" (count=1, no visible header), got %d in texts=%v", titleCount, view.Texts())
+	}
 	has(t, view, "Low")
 	has(t, view, "Medium")
 	has(t, view, "High")
@@ -2187,5 +2228,702 @@ func TestUnifiedWorkspaceLauncherModelEffortPromptAndSidebarSelection(t *testing
 		if strings.Contains(rest, "FontWeight(600)") || strings.Contains(rest, "weight = 600") || strings.Contains(rest, "boolWeight(") {
 			t.Fatalf("%s must never change font weight on selection", sig)
 		}
+	}
+}
+
+func TestMultiProviderModelDisplayAndSearch(t *testing.T) {
+	// 1. splitModelProvider parses provider/model cleanly and preserves single-provider names.
+	cases := []struct {
+		id, name         string
+		wantProv, wantNm string
+	}{
+		{"claude-sonnet-4", "Claude Sonnet 4", "", "Claude Sonnet 4"},
+		{"gpt-5", "", "", "gpt-5"},
+		{"openai/gpt-5", "openai/gpt-5", "openai", "gpt-5"},
+		{"anthropic/claude-sonnet-4-5", "Claude Sonnet 4.5", "anthropic", "Claude Sonnet 4.5"},
+		{"anthropic/claude-sonnet-4-5", "Anthropic/Claude Sonnet 4.5", "anthropic", "Claude Sonnet 4.5"},
+		{"workbuddy2api/deepseek-v4.1-flash", "workbuddy2api / deepseek-v4.1-flash", "workbuddy2api", "deepseek-v4.1-flash"},
+		{"opencode/big-pickle", "OpenCode / Big Pickle", "opencode", "Big Pickle"},
+		{"openai/gpt-5", "openai-2 / gpt-5", "openai", "openai-2 / gpt-5"},
+		{"openrouter/openai/gpt-5", "openrouter/openai/gpt-5", "openrouter", "openai/gpt-5"},
+		{"/leading", "/leading", "", "/leading"},
+		{"trailing/", "trailing/", "", "trailing/"},
+		{"has space/model", "has space/model", "", "has space/model"},
+	}
+	for _, tc := range cases {
+		gotP, gotN := splitModelProvider(tc.id, tc.name)
+		if gotP != tc.wantProv || gotN != tc.wantNm {
+			t.Fatalf("splitModelProvider(%q, %q) = (%q, %q), want (%q, %q)", tc.id, tc.name, gotP, gotN, tc.wantProv, tc.wantNm)
+		}
+	}
+
+	// 1b. formatModelDisplayLabel defense-in-depth never double-prefixes names already containing provider + "/" or "·".
+	labelCases := []struct {
+		prov, name, want string
+	}{
+		{"workbuddy2api", "deepseek-v4.1-flash", "workbuddy2api · deepseek-v4.1-flash"},
+		{"workbuddy2api", "workbuddy2api / deepseek-v4.1-flash", "workbuddy2api / deepseek-v4.1-flash"},
+		{"workbuddy2api", "workbuddy2api · deepseek-v4.1-flash", "workbuddy2api · deepseek-v4.1-flash"},
+		{"opencode", "OpenCode / Big Pickle", "OpenCode / Big Pickle"},
+		{"opencode", "Big Pickle", "opencode · Big Pickle"},
+		{"", "Big Pickle", "Big Pickle"},
+		{"opencode", "", "opencode"},
+	}
+	for _, tc := range labelCases {
+		if got := formatModelDisplayLabel(tc.prov, tc.name); got != tc.want {
+			t.Fatalf("formatModelDisplayLabel(%q, %q) = %q, want %q", tc.prov, tc.name, got, tc.want)
+		}
+	}
+
+	// 2. groupACPModels keeps colliding model IDs across providers separate (including effort variants).
+	models := []events.ACPModel{
+		{ModelID: "openai/gpt-5", Name: "openai/gpt-5"},
+		{ModelID: "openrouter/gpt-5", Name: "openrouter/gpt-5"},
+		{ModelID: "openai/o3[low]", Name: "openai/o3 (Low)"},
+		{ModelID: "openai/o3[high]", Name: "openai/o3 (High)"},
+		{ModelID: "openrouter/o3[low]", Name: "openrouter/o3 (Low)"},
+	}
+	groups := groupACPModels(models)
+	if len(groups) != 4 {
+		t.Fatalf("expected 4 distinct provider-scoped groups, got %d: %+v", len(groups), groups)
+	}
+	if groups[0].Provider != "openai" || groups[0].BaseName != "gpt-5" || groups[0].BaseKey != "openai/gpt-5" {
+		t.Fatalf("unexpected group[0]: %+v", groups[0])
+	}
+	if groups[1].Provider != "openrouter" || groups[1].BaseName != "gpt-5" || groups[1].BaseKey != "openrouter/gpt-5" {
+		t.Fatalf("unexpected group[1]: %+v", groups[1])
+	}
+	if len(groups[2].Variants) != 2 || groups[2].Provider != "openai" || groups[2].BaseName != "o3" {
+		t.Fatalf("unexpected group[2] (openai/o3 variants): %+v", groups[2])
+	}
+	if len(groups[3].Variants) != 1 || groups[3].Provider != "openrouter" || groups[3].BaseName != "o3" {
+		t.Fatalf("unexpected group[3] (openrouter/o3 must not merge with openai/o3): %+v", groups[3])
+	}
+
+	// 3. Brand icon hints prefer model family over routing provider, and active label shows "provider · model".
+	app, _ := newTestApp(t)
+	app.code.engines = []acphost.EngineInfo{{ID: "opencode", Label: "OpenCode", Kind: "acp", Available: true}}
+	task := &codeTask{ID: "t-mp", EngineID: "opencode", TabID: "s-mp"}
+	sess := &codeSession{
+		tabID:    "s-mp",
+		engineID: "opencode",
+		acpModels: &events.ACPModels{
+			CurrentModelID: "openrouter/claude-sonnet-4",
+			AvailableModels: []events.ACPModel{
+				{ModelID: "openrouter/claude-sonnet-4", Name: "openrouter/claude-sonnet-4"},
+			},
+		},
+	}
+	if got := app.codeActiveModelLabel(task, sess); got != "openrouter · claude-sonnet-4" {
+		t.Fatalf("codeActiveModelLabel = %q, want %q", got, "openrouter · claude-sonnet-4")
+	}
+	if got := cds.DetectBrand(codeActiveModelBrandHints(sess)...); got != "claude" {
+		t.Fatalf("codeActiveModelBrandHints resolved brand %q, want claude", got)
+	}
+
+	// 4. Launcher search matches both provider and model name, rendering clean name + provider pill,
+	//    and stores the untouched raw ModelID on selection.
+	app.code.capabilities.entries = map[string]*codeCapabilityEntry{
+		"opencode\x00acp": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{Models: models[:2]},
+			},
+		},
+	}
+	form := tabLaunchForm{engine: "opencode", modelQuery: "openrouter"}
+	st := app.resolveUnifiedLauncherState(&form, task, t.TempDir())
+	if len(st.modelGroups) != 1 || st.modelGroups[0].BaseKey != "openrouter/gpt-5" {
+		t.Fatalf("launcher search by provider 'openrouter' failed: %+v", st.modelGroups)
+	}
+	form.modelQuery = "gpt-5"
+	stAll := app.resolveUnifiedLauncherState(&form, task, t.TempDir())
+	if len(stAll.modelGroups) != 2 {
+		t.Fatalf("launcher search by model 'gpt-5' expected 2 groups, got %d", len(stAll.modelGroups))
+	}
+	view := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		ui.Column(c).Size(400, 360).Children(func() {
+			app.renderLauncherConfigColumn(c, pal, &form, &stAll, launcherConfigColumnOpts{})
+		})
+	}, 420, 380)
+	view.Frame()
+	if view.HasText("openai/gpt-5") || view.HasText("openrouter/gpt-5") {
+		t.Fatalf("launcher must not render raw provider/model slash strings; texts=%v", view.Texts())
+	}
+	has(t, view, "gpt-5")
+	has(t, view, "openai")
+	has(t, view, "openrouter")
+	click(t, view, "gpt-5 · openrouter")
+	if form.model != "openrouter/gpt-5" {
+		t.Fatalf("selected model ID = %q, want raw canonical %q", form.model, "openrouter/gpt-5")
+	}
+
+	// 5. OpenCode spaced "provider / model" names never stack provider prefixes in groups, chip labels, or picker rows.
+	spacedModels := []events.ACPModel{
+		{ModelID: "workbuddy2api/deepseek-v4.1-flash", Name: "workbuddy2api / deepseek-v4.1-flash"},
+		{ModelID: "opencode/big-pickle", Name: "OpenCode / Big Pickle"},
+		{ModelID: "workbuddy2api/glm-5.4[low]", Name: "workbuddy2api / glm-5.4 (Low)"},
+		{ModelID: "workbuddy2api/glm-5.4[high]", Name: "workbuddy2api / glm-5.4 (High)"},
+	}
+	spacedGroups := groupACPModels(spacedModels)
+	if len(spacedGroups) != 3 {
+		t.Fatalf("expected 3 spaced-provider groups, got %d: %+v", len(spacedGroups), spacedGroups)
+	}
+	if spacedGroups[0].Provider != "workbuddy2api" || spacedGroups[0].BaseName != "deepseek-v4.1-flash" {
+		t.Fatalf("unexpected spaced group[0]: %+v", spacedGroups[0])
+	}
+	if spacedGroups[1].Provider != "opencode" || spacedGroups[1].BaseName != "Big Pickle" {
+		t.Fatalf("unexpected spaced group[1]: %+v", spacedGroups[1])
+	}
+	if spacedGroups[2].Provider != "workbuddy2api" || spacedGroups[2].BaseName != "glm-5.4" || len(spacedGroups[2].Variants) != 2 {
+		t.Fatalf("unexpected spaced group[2]: %+v", spacedGroups[2])
+	}
+	spacedSess := &codeSession{
+		tabID:    "s-spaced",
+		engineID: "opencode",
+		acpModels: &events.ACPModels{
+			CurrentModelID:  "workbuddy2api/deepseek-v4.1-flash",
+			AvailableModels: spacedModels[:2],
+		},
+		configOptions: []events.ACPConfigOption{{
+			ID:           "thought_level",
+			Category:     "thought_level",
+			Type:         "select",
+			CurrentValue: "high",
+			Options:      json.RawMessage(`[{"value":"low","name":"Low"},{"value":"high","name":"High"}]`),
+		}},
+	}
+	if got := app.codeActiveModelLabel(task, spacedSess); got != "workbuddy2api · deepseek-v4.1-flash · High" {
+		t.Fatalf("spaced codeActiveModelLabel = %q, want %q", got, "workbuddy2api · deepseek-v4.1-flash · High")
+	}
+	spacedSess.acpModels.CurrentModelID = "opencode/big-pickle"
+	if got := app.codeActiveModelLabel(task, spacedSess); got != "opencode · Big Pickle · High" {
+		t.Fatalf("spaced opencode codeActiveModelLabel = %q, want %q", got, "opencode · Big Pickle · High")
+	}
+	spacedSess.acpModels.AvailableModels = spacedModels
+	spacedSess.acpModels.CurrentModelID = "workbuddy2api/glm-5.4[high]"
+	if got := app.codeActiveModelLabel(task, spacedSess); got != "workbuddy2api · glm-5.4 · High" {
+		t.Fatalf("spaced variant codeActiveModelLabel = %q, want %q", got, "workbuddy2api · glm-5.4 · High")
+	}
+	pickerView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		ui.Row(c).FillWidth().Justify(ui.Start).Children(func() {
+			anchor := ui.Button(c, "选择模型")
+			if anchor.Clicked() {
+				spacedSess.modelMenuOpen = !spacedSess.modelMenuOpen
+			}
+			if spacedSess.modelMenuOpen {
+				app.renderCodeModelSelectorPopover(c, pal, anchor, task, spacedSess, "opencode", true, false)
+			}
+		})
+	}, 960, 640)
+	click(t, pickerView, "选择模型")
+	for _, dup := range []string{"workbuddy2api / deepseek-v4.1-flash", "OpenCode / Big Pickle", "workbuddy2api / glm-5.4"} {
+		if pickerView.HasText(dup) {
+			t.Fatalf("picker must not render unstripped provider/model text %q; texts=%v", dup, pickerView.Texts())
+		}
+	}
+	has(t, pickerView, "deepseek-v4.1-flash")
+	has(t, pickerView, "Big Pickle")
+	has(t, pickerView, "glm-5.4")
+	has(t, pickerView, "workbuddy2api")
+	has(t, pickerView, "opencode")
+}
+
+func TestADEHerdrHierarchyNoSidebarTerminalsAndEmptyWorktreeReachable(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	app.code.engines = []acphost.EngineInfo{
+		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+		{ID: "codex", Label: "Codex", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+	}
+	app.code.newTerm = func(dir string) (*myterminal.Terminal, error) {
+		return nil, errors.New("headless terminal")
+	}
+
+	repoDir := initTestGitRepo(t)
+	mainTask, err := app.createCodeTaskWithRequest(repoDir, codehost.CreateTaskReq{
+		Title:         filepath.Base(repoDir),
+		WorkspaceMode: codedb.WorkspaceKindMainDir,
+		EngineID:      "claude-code",
+	})
+	if err != nil {
+		t.Fatalf("create main workspace: %v", err)
+	}
+	mainPtr := app.findTaskByID(mainTask.ID)
+	mainPtr.Sessions[0].Title = "主对话"
+	cliTab := app.addWorkspaceAgentTerminalTab(mainPtr, app.code.engines[1])
+	if cliTab == nil {
+		t.Fatal("expected CLI tab in main workspace")
+	}
+	cliTab.Title = "Codex CLI"
+	cliTab.liveTitle = "Codex CLI"
+	cliTab.shellFallback = false
+	mainShell := app.addWorkspaceTerminalTab(mainPtr)
+	if mainShell == nil || mainShell.Kind != codedb.ShellTab {
+		t.Fatalf("expected local Shell tab in main workspace, got %+v", mainShell)
+	}
+	mainShell.Title = "主目录Shell"
+
+	// Create a worktree with ZERO AI sessions — only a local Shell terminal tab.
+	wtTask, err := app.createCodeTaskWithRequest(repoDir, codehost.CreateTaskReq{
+		Title:              "feat/shell-only",
+		WorkspaceMode:      codedb.WorkspaceKindManagedWorktree,
+		BranchName:         "feat/shell-only",
+		BaseCommit:         "HEAD",
+		SkipInitialSession: true,
+	})
+	if err != nil {
+		t.Fatalf("create shell-only worktree: %v", err)
+	}
+	wtPtr := app.findTaskByID(wtTask.ID)
+	wtShell := app.addWorkspaceTerminalTab(wtPtr)
+	if wtShell == nil || wtShell.Kind != codedb.ShellTab {
+		t.Fatalf("expected local Shell tab in worktree, got %+v", wtShell)
+	}
+	wtShell.Title = "WorktreeShell"
+
+	// Local shell tabs inside pane tab bar MUST resolve a real color shell brand icon.
+	if !cds.HasBrandIcon(app.termTabBrandHints(wtShell)...) {
+		t.Fatalf("local shell tab must resolve real color shell brand icon, hints=%v", app.termTabBrandHints(wtShell))
+	}
+
+	// Switch back to main workspace, then test expanded sidebar.
+	app.selectCodeTask(mainTask.ID)
+	sideView := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Size(280, 720).Children(func() {
+			app.codeSidebar(c)
+		})
+	}, 300, 720)
+	sideView.Frame()
+
+	has(t, sideView, "主对话")
+	has(t, sideView, "Codex CLI")
+	if sideView.HasText("主目录Shell") || sideView.HasText("WorktreeShell") {
+		t.Fatalf("left sidebar must NOT render local Shell tabs; texts=%v", sideView.Texts())
+	}
+	if _, found := sideView.Find("新建终端"); found {
+		t.Fatalf("left sidebar must NOT render standalone 新建终端 button; texts=%v", sideView.Texts())
+	}
+	// Empty-of-AI-sessions worktree MUST remain visible & clickable in expanded sidebar!
+	findRect(t, sideView, "工作区 feat/shell-only")
+	click(t, sideView, "工作区 feat/shell-only")
+	if app.code.activeTaskID != wtTask.ID {
+		t.Fatalf("clicking shell-only worktree header did not switch workspace: activeTaskID=%q want=%q", app.code.activeTaskID, wtTask.ID)
+	}
+
+	// Test collapsed rail: NO Shell tabs, NO 新建终端 button, and shell-only worktree remains reachable!
+	app.selectCodeTask(mainTask.ID)
+	railView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		ui.Box(c).Size(56, 720).Children(func() {
+			app.codeSidebarCollapsedRail(c, pal)
+		})
+	}, 64, 720)
+	railView.Frame()
+
+	findRect(t, railView, "主对话")
+	findRect(t, railView, "Codex CLI")
+	if _, found := railView.Find("主目录Shell"); found {
+		t.Fatalf("collapsed rail must NOT render local Shell tab 主目录Shell")
+	}
+	if _, found := railView.Find("WorktreeShell"); found {
+		t.Fatalf("collapsed rail must NOT render local Shell tab WorktreeShell")
+	}
+	if _, found := railView.Find("新建终端"); found {
+		t.Fatalf("collapsed rail must NOT render standalone 新建终端 button")
+	}
+	click(t, railView, "工作区 feat/shell-only")
+	if app.code.activeTaskID != wtTask.ID {
+		t.Fatalf("clicking shell-only worktree icon in collapsed rail failed: activeTaskID=%q want=%q", app.code.activeTaskID, wtTask.ID)
+	}
+}
+
+func TestADESidebarDeleteSingleSessionLeavesOthersIntact(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	app.code.engines = []acphost.EngineInfo{
+		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+		{ID: "codex", Label: "Codex", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+	}
+	app.code.newTerm = func(dir string) (*myterminal.Terminal, error) {
+		return nil, errors.New("headless terminal")
+	}
+
+	projDir := t.TempDir()
+	wsCreated, err := app.createCodeTaskWithRequest(projDir, codehost.CreateTaskReq{
+		Title:         filepath.Base(projDir),
+		WorkspaceMode: codedb.WorkspaceKindPlainDir,
+		EngineID:      "claude-code",
+	})
+	if err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	ws := app.findTaskByID(wsCreated.ID)
+	sess1ID := ws.Sessions[0].ID
+	sess2, err := app.addWorkspaceAgentTab(ws, "codex")
+	if err != nil {
+		t.Fatalf("add second chat session: %v", err)
+	}
+	cliTab := app.addWorkspaceAgentTerminalTab(ws, app.code.engines[1])
+	shellTab := app.addWorkspaceTerminalTab(ws)
+	if cliTab == nil || shellTab == nil {
+		t.Fatalf("expected CLI and Shell tabs, got cli=%v shell=%v", cliTab, shellTab)
+	}
+
+	// Structural regression guard: renderSidebarSessionRow MUST NOT expose workspace confirmDeleteID or setCodeTaskArchived.
+	sidebarBytes, err := os.ReadFile("code_sidebar.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidebarSrc := string(sidebarBytes)
+	sig := "func (a *App) renderSidebarSessionRow("
+	idx := strings.Index(sidebarSrc, sig)
+	if idx < 0 {
+		t.Fatalf("missing %s", sig)
+	}
+	fnBody := sidebarSrc[idx:]
+	if next := strings.Index(fnBody[len(sig):], "\nfunc "); next > 0 {
+		fnBody = fnBody[:len(sig)+next]
+	}
+	if strings.Contains(fnBody, "confirmDeleteID") || strings.Contains(fnBody, "setCodeTaskArchived") {
+		t.Fatalf("renderSidebarSessionRow must NEVER trigger workspace delete/archive; found forbidden call in:\n%s", fnBody)
+	}
+
+	// Deleting 1 Chat session leaves the second Chat session, CLI session, and local Shell tab completely intact!
+	app.closeWorkspaceAgentTab(ws, sess1ID)
+	ws = app.findTaskByID(wsCreated.ID)
+	if ws == nil {
+		t.Fatal("deleting single session must NOT delete parent workspace")
+	}
+	if len(ws.Sessions) != 1 || ws.Sessions[0].ID != sess2.ID {
+		t.Fatalf("expected remaining Chat session %q intact, got %+v", sess2.ID, ws.Sessions)
+	}
+	if len(app.code.termTabsByTask[ws.ID]) != 2 {
+		t.Fatalf("expected CLI + Shell tabs intact after deleting Chat session, got %d", len(app.code.termTabsByTask[ws.ID]))
+	}
+
+	// Deleting the CLI session leaves the remaining Chat session and local Shell tab intact (even across reload)!
+	app.closeWorkspaceTermTab(ws, cliTab.ID)
+	app.reloadFromCodeHost()
+	reloaded := app.findTaskByID(wsCreated.ID)
+	if reloaded == nil {
+		t.Fatal("workspace disappeared after single-session deletion")
+	}
+	if len(reloaded.Sessions) != 1 || reloaded.Sessions[0].ID != sess2.ID {
+		t.Fatalf("remaining Chat session lost after reload: %+v", reloaded.Sessions)
+	}
+	if tabs := app.code.termTabsByTask[reloaded.ID]; len(tabs) != 1 || tabs[0].ID != shellTab.ID {
+		t.Fatalf("remaining local Shell tab lost after reload: %+v", tabs)
+	}
+}
+
+func TestADEUnifiedLauncherShellStripNewWorktreeAndShortcuts(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	app.workspace = cds.WorkspaceCode
+	app.code.engines = []acphost.EngineInfo{
+		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+	}
+	app.code.newTerm = func(dir string) (*myterminal.Terminal, error) {
+		return nil, errors.New("headless terminal")
+	}
+
+	repoDir := initTestGitRepo(t)
+	proj, err := app.deps.CodeHost.OpenProject(context.Background(), repoDir)
+	if err != nil {
+		t.Fatalf("OpenProject: %v", err)
+	}
+	app.rememberCodeProject(proj)
+	app.code.activeProject = proj.RootPath
+
+	// 1. Ctrl+Shift+T on a fresh project auto-creates canonical main workspace named projName (NEVER "终端")
+	//    and opens a local shell tab in its pane tab bar.
+	app.shortcutNewTerminalTab()
+	mainWS := app.activeCodeTask()
+	if mainWS == nil {
+		t.Fatal("Ctrl+Shift+T failed to create canonical main workspace")
+	}
+	if mainWS.Title == "终端" || strings.Contains(mainWS.Title, "代码任务") {
+		t.Fatalf("canonical main workspace got forbidden title %q", mainWS.Title)
+	}
+	if mainWS.Title != app.projectDisplayName(repoDir) {
+		t.Fatalf("main workspace Title = %q, want project name %q", mainWS.Title, app.projectDisplayName(repoDir))
+	}
+	if tabs := app.code.termTabsByTask[mainWS.ID]; len(tabs) != 1 || tabs[0].Kind != codedb.ShellTab {
+		t.Fatalf("expected 1 local Shell tab after Ctrl+Shift+T, got %+v", tabs)
+	}
+
+	// 2. Command Palette cmdCodeNewTask opens the unified launcher modal instead of duplicating main-dir tasks!
+	if !app.onCodeCommand(cmdCodeNewTask) {
+		t.Fatal("onCodeCommand(cmdCodeNewTask) returned false")
+	}
+	if !app.code.taskModal.open {
+		t.Fatal("cmdCodeNewTask must open the unified launcher modal")
+	}
+	if len(app.code.tasks) != 1 {
+		t.Fatalf("cmdCodeNewTask must NOT bypass modal to duplicate tasks, got %d tasks", len(app.code.tasks))
+	}
+
+	// 3. New workspace/worktree modal exposes the local shell quick-launch strip and can create a ShellTab
+	//    directly on a brand-new Git Worktree!
+	app.openNewWorktreeTaskModal(repoDir)
+	app.code.taskModal.branchName = "feat/wt-shell"
+	modalView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.renderCodeTaskModal(c, pal)
+	}, 960, 720)
+	modalView.Frame()
+
+	shells := terminal.DetectLocalShells()
+	if len(shells) > 0 {
+		findRect(t, modalView, shells[0].Label)
+		click(t, modalView, shells[0].Label)
+	} else {
+		findRect(t, modalView, "本地终端 (Ctrl+Shift+T)")
+		click(t, modalView, "本地终端 (Ctrl+Shift+T)")
+	}
+	if app.code.taskModal.open {
+		t.Fatal("expected unified launcher modal to close after launching shell on new worktree")
+	}
+	wtWS := app.activeCodeTask()
+	if wtWS == nil || wtWS.WorkspaceKind != codedb.WorkspaceKindManagedWorktree || wtWS.GitBranch != "feat/wt-shell" {
+		t.Fatalf("expected active managed worktree feat/wt-shell, got %+v", wtWS)
+	}
+	if len(wtWS.Sessions) != 0 {
+		t.Fatalf("launching shell on new worktree must use SkipInitialSession: true (0 Chat tabs), got %d", len(wtWS.Sessions))
+	}
+	if tabs := app.code.termTabsByTask[wtWS.ID]; len(tabs) != 1 || tabs[0].Kind != codedb.ShellTab {
+		t.Fatalf("expected 1 local Shell tab inside new worktree, got %+v", tabs)
+	}
+}
+
+func TestLauncherModelEffortTruthfulnessAndPropagation(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	app.workspace = cds.WorkspaceCode
+	app.code.newTerm = func(dir string) (*myterminal.Terminal, error) {
+		return nil, errors.New("headless terminal")
+	}
+
+	projDir := t.TempDir()
+	wsCreated, err := app.createCodeTaskWithRequest(projDir, codehost.CreateTaskReq{
+		Title:              "ModelEffortTruth",
+		WorkspaceMode:      codedb.WorkspaceKindPlainDir,
+		SkipInitialSession: true,
+	})
+	if err != nil {
+		t.Fatalf("createCodeTaskWithRequest: %v", err)
+	}
+	ws := app.findTaskByID(wsCreated.ID)
+
+	app.code.engines = []acphost.EngineInfo{
+		{
+			ID:          "antigravity",
+			Label:       "Antigravity",
+			Kind:        "acp",
+			Available:   true,
+			Enabled:     true,
+			SupportsACP: true,
+			SupportsTUI: true,
+			TUICommand:  "agy",
+		},
+		{
+			ID:          "claude-code",
+			Label:       "Claude Code",
+			Kind:        "acp",
+			Available:   true,
+			Enabled:     true,
+			SupportsACP: true,
+			SupportsTUI: true,
+			TUICommand:  "claude",
+		},
+		{
+			ID:            "codex",
+			Label:         "Codex",
+			Kind:          "acp",
+			Available:     true,
+			Enabled:       true,
+			SupportsACP:   true,
+			SupportsTUI:   true,
+			TUICommand:    "codex",
+			TUIArgs:       []string{"--model", "pinned-codex", "-c", "model_reasoning_effort=xhigh"},
+			TUILaunchArgs: []string{"--model", "pinned-codex", "-c", "model_reasoning_effort=xhigh"},
+		},
+	}
+
+	app.code.capabilities.cwd = ws.effectiveCwd()
+	app.code.capabilities.entries = map[string]*codeCapabilityEntry{
+		// Antigravity reports unsorted inline variants with "high" listed first as default.
+		"antigravity\x00acp": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: []events.ACPModel{
+						{ModelID: "gemini-helium-high", Name: "Gemini Helium (High)"},
+						{ModelID: "gemini-helium-xhigh", Name: "Gemini Helium (XHigh)"},
+						{ModelID: "gemini-helium-medium", Name: "Gemini Helium (Medium)"},
+						{ModelID: "gemini-helium-low", Name: "Gemini Helium (Low)"},
+						{ModelID: "gemini-pro-orchestrator", Name: "Gemini Pro Orchestrator"},
+					},
+				},
+			},
+		},
+		// Claude Code has BOTH native claude-control AND generic acp entries:
+		// native claude-control must stay authoritative for Models + Reasoning, while acp supplies Options.
+		"claude-code\x00claude-control": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: []events.ACPModel{
+						{ModelID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
+						{ModelID: "claude-opus-4-6", Name: "Claude Opus 4.6"},
+					},
+					Reasoning: map[string][]string{
+						"claude-sonnet-4-6": {"low", "medium", "high"},
+						"claude-opus-4-6":   {"low", "medium", "high", "max"},
+					},
+				},
+			},
+		},
+		"claude-code\x00acp": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: []events.ACPModel{
+						{ModelID: "stale-acp-model", Name: "Stale ACP Model"},
+					},
+					Options: []events.ACPConfigOption{{
+						ID:       "thought_level",
+						Category: "thought_level",
+						Type:     "select",
+						Options:  json.RawMessage(`[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]`),
+					}},
+				},
+			},
+		},
+		"codex\x00app-server": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: []events.ACPModel{
+						{ModelID: "gpt-5.4", Name: "GPT-5.4"},
+					},
+					Reasoning: map[string][]string{
+						"gpt-5.4": {"low", "medium", "high", "xhigh"},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Visual selection == launched model/effort for Antigravity inline variants:
+	//    efforts sort low < medium < high < xhigh while preserving engine default (high).
+	form := tabLaunchForm{engine: "antigravity"}
+	st := app.resolveUnifiedLauncherState(&form, ws, ws.effectiveCwd())
+	if len(st.modelGroups) != 2 || len(st.effortOpts) != 4 {
+		t.Fatalf("unexpected antigravity groups/efforts: groups=%+v efforts=%+v", st.modelGroups, st.effortOpts)
+	}
+	gotOrder := []string{st.effortOpts[0].Value, st.effortOpts[1].Value, st.effortOpts[2].Value, st.effortOpts[3].Value}
+	wantOrder := []string{"low", "medium", "high", "xhigh"}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("antigravity effort pill order = %v, want %v", gotOrder, wantOrder)
+		}
+	}
+	if st.resolvedModel != "gemini-helium-high" || st.resolvedEffort != "high" {
+		t.Fatalf("default resolved model/effort = (%q, %q), want (gemini-helium-high, high)", st.resolvedModel, st.resolvedEffort)
+	}
+	// Launching without re-clicking Model #0 still sends the visually checked model!
+	specDefault := launcherSpecForTab(&form, &st, codedb.CLITab, "")
+	if specDefault.ModelID != "gemini-helium-high" || specDefault.Effort != "high" {
+		t.Fatalf("default CLI spec = %+v, want gemini-helium-high/high", specDefault)
+	}
+
+	// Clicking effort pill "Low" in UI syncs BOTH form.effort and form.model to gemini-helium-low.
+	view := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		curSt := app.resolveUnifiedLauncherState(&form, ws, ws.effectiveCwd())
+		ui.Column(c).Size(420, 420).Children(func() {
+			app.renderLauncherConfigColumn(c, pal, &form, &curSt, launcherConfigColumnOpts{})
+		})
+	}, 440, 440)
+	view.Frame()
+	click(t, view, "强度 Low")
+	if form.effort != "low" || form.model != "gemini-helium-low" {
+		t.Fatalf("clicking Low effort pill produced form=(model=%q, effort=%q), want (gemini-helium-low, low)", form.model, form.effort)
+	}
+
+	// 2. Switching engine via search filter must clear stale model/effort from previous engine,
+	//    and Claude Code must prefer native claude-control Models over generic acp Models.
+	form.query = "claude"
+	form.engine = "nonexistent-triggers-filter-fallback"
+	stClaude := app.resolveUnifiedLauncherState(&form, ws, ws.effectiveCwd())
+	if stClaude.selected.ID != "claude-code" {
+		t.Fatalf("expected engine fallback to claude-code, got %q", stClaude.selected.ID)
+	}
+	if form.model != "" || form.effort != "" {
+		t.Fatalf("stale antigravity model/effort bled into claude-code: model=%q effort=%q", form.model, form.effort)
+	}
+	if stClaude.resolvedModel != "claude-sonnet-4-6" || stClaude.effortID != "thought_level" {
+		t.Fatalf("claude-code native catalog precedence failed: resolvedModel=%q effortID=%q groups=%+v", stClaude.resolvedModel, stClaude.effortID, stClaude.modelGroups)
+	}
+
+	// 3. Settings explicit --model / -c model_reasoning_effort in TUILaunchArgs are honored
+	//    when the user did not explicitly click a different model/effort in the launcher.
+	codexForm := tabLaunchForm{engine: "codex"}
+	stCodex := app.resolveUnifiedLauncherState(&codexForm, ws, ws.effectiveCwd())
+	specSettings := launcherSpecForTab(&codexForm, &stCodex, codedb.CLITab, "")
+	if specSettings.ModelID != "" || specSettings.Effort != "" {
+		t.Fatalf("explicit Settings TUILaunchArgs model/effort must not be shadowed when user did not click in launcher: %+v", specSettings)
+	}
+	codexForm.model = "gpt-5.4"
+	codexForm.effort = "low"
+	stCodex2 := app.resolveUnifiedLauncherState(&codexForm, ws, ws.effectiveCwd())
+	specClicked := launcherSpecForTab(&codexForm, &stCodex2, codedb.CLITab, "")
+	if specClicked.ModelID != "gpt-5.4" || specClicked.Effort != "low" {
+		t.Fatalf("explicit launcher click should override: %+v", specClicked)
+	}
+
+	// 4. Chat tab launch when EffortID == "" (e.g. before ACP options finish loading) queues
+	//    kind="thought_level" instead of silently dropping effort, and resolveLiveModelValue /
+	//    resolveLiveEffortValue handle inline variants and canonical alias mapping ("off" -> "none").
+	if err := app.launchSessionInTask(ws, "", codeSessionLaunchSpec{
+		Kind:     codedb.ChatTab,
+		EngineID: "claude-code",
+		ModelID:  "claude-opus-4-6",
+		EffortID: "",
+		Effort:   "high",
+	}); err != nil {
+		t.Fatalf("launchSessionInTask(ChatTab with empty EffortID): %v", err)
+	}
+	ws = app.findTaskByID(ws.ID)
+	chatSess := app.code.sessions[ws.Sessions[len(ws.Sessions)-1].ID]
+	if chatSess == nil || len(chatSess.pendingChoices) != 2 ||
+		chatSess.pendingChoices[0].kind != "model" || chatSess.pendingChoices[0].value != "claude-opus-4-6" ||
+		chatSess.pendingChoices[1].kind != "thought_level" || chatSess.pendingChoices[1].value != "high" {
+		t.Fatalf("expected queued model + thought_level pendingChoices when EffortID empty, got %+v", chatSess.pendingChoices)
+	}
+
+	// Verify live effort alias & inline-variant resolution helpers directly.
+	effVal, ok := resolveLiveEffortValue(acphost.ACPConfigOption{
+		ID:       "reasoning_effort",
+		Category: "thought_level",
+		Type:     "select",
+		Options:  json.RawMessage(`[{"value":"none","name":"None"},{"value":"high","name":"High"}]`),
+	}, "off")
+	if !ok || effVal != "none" {
+		t.Fatalf("resolveLiveEffortValue(off -> none) = (%q, %v)", effVal, ok)
+	}
+	inlineModel, consumed := resolveLiveModelValue(acphost.ACPMetadata{
+		Models: &acphost.ACPModels{
+			AvailableModels: []acphost.ACPModel{
+				{ModelID: "gpt-6.2-sol[low]", Name: "GPT-6.2 Sol (Low)"},
+				{ModelID: "gpt-6.2-sol[high]", Name: "GPT-6.2 Sol (High)"},
+			},
+		},
+	}, nil, "gpt-6.2-sol", "high")
+	if !consumed || inlineModel != "gpt-6.2-sol[high]" {
+		t.Fatalf("resolveLiveModelValue inline combination = (%q, %v), want (gpt-6.2-sol[high], true)", inlineModel, consumed)
 	}
 }

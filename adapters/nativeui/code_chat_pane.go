@@ -7,8 +7,110 @@ import (
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/acphost"
 	"tangbao/internal/events"
+	"time"
 	"unicode/utf8"
 )
+
+func hasPendingCodeApprovals(items []*codeChatItem) bool {
+	for _, it := range items {
+		if it != nil && it.kind == codeItemApproval && it.approval != nil && it.approval.State == cds.ApprovalPending {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveCodeTurnStatus derives the live streaming status strip rendered by
+// cds.TurnStatusRow for ADE turns.
+func (a *App) resolveCodeTurnStatus(sess *codeSession, items []*codeChatItem, toolCount int) cds.TurnStatus {
+	if sess == nil {
+		return cds.TurnStatus{Phase: cds.TurnPhaseWaiting}
+	}
+	if (sess.running || sess.starting) && sess.turnStartedAt.IsZero() {
+		sess.turnStartedAt = time.Now()
+	}
+	var elapsed time.Duration
+	if !sess.turnStartedAt.IsZero() {
+		elapsed = time.Since(sess.turnStartedAt)
+	}
+	steps := toolCount
+	toolItems := 0
+	for _, it := range items {
+		if it != nil && it.kind == codeItemTool {
+			toolItems++
+		}
+	}
+	if toolItems > steps {
+		steps = toolItems
+	}
+
+	if sess.starting && !sess.running {
+		return cds.TurnStatus{
+			Phase:     cds.TurnPhaseStarting,
+			Label:     "正在启动…",
+			StepCount: steps,
+			Elapsed:   elapsed,
+		}
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it == nil || it.kind != codeItemTool {
+			continue
+		}
+		if it.toolStatus == string(events.ToolStatusRunning) || it.toolStatus == string(events.ToolStatusPending) {
+			action, _ := cds.ToolActionMeta(it.toolName)
+			label := "正在执行工具…"
+			if action != "" && action != "工具调用" {
+				label = "正在" + action + "…"
+			}
+			return cds.TurnStatus{
+				Phase:     cds.TurnPhaseTool,
+				Label:     label,
+				Detail:    summarizeToolArgs(it.toolTitle, it.toolArgs, it.toolError),
+				StepCount: steps,
+				Elapsed:   elapsed,
+			}
+		}
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it == nil || it.kind != codeItemAssistant {
+			continue
+		}
+		if it.thinkingStreaming || (cds.TrimMarkdown(it.thinking) != "" && cds.TrimMarkdown(it.text) == "") {
+			return cds.TurnStatus{
+				Phase:     cds.TurnPhaseThinking,
+				Label:     "正在思考…",
+				Detail:    lastNonEmptyLinePreview(it.thinking, 56),
+				StepCount: steps,
+				Elapsed:   elapsed,
+			}
+		}
+		if cds.TrimMarkdown(it.text) != "" && !it.done {
+			return cds.TurnStatus{
+				Phase:     cds.TurnPhaseResponding,
+				Label:     "正在生成回复…",
+				StepCount: steps,
+				Elapsed:   elapsed,
+			}
+		}
+		break
+	}
+	if steps > 0 {
+		return cds.TurnStatus{
+			Phase:     cds.TurnPhaseWaiting,
+			Label:     "正在组织回复…",
+			StepCount: steps,
+			Elapsed:   elapsed,
+		}
+	}
+	return cds.TurnStatus{
+		Phase:     cds.TurnPhaseWaiting,
+		Label:     "正在等待响应…",
+		StepCount: steps,
+		Elapsed:   elapsed,
+	}
+}
 
 func (a *App) codeConversationPane(c *ui.Context, pal cds.Palette) {
 	task := a.activeCodeTask()
@@ -40,8 +142,16 @@ func (a *App) codeConversationPaneForSession(c *ui.Context, pal cds.Palette, tas
 						ui.Text(c, "最近项目").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextMuted)
 						for _, p := range a.code.projectRecords {
 							c.Key("recent-proj-" + p.ID)
-							label := p.Name + " · " + p.RootPath
-							if cds.ButtonSized(c, pal, label, cds.ButtonSecondary, cds.ButtonXS).FillWidth().Clicked() {
+							name := strings.TrimSpace(p.Name)
+							if name == "" {
+								name = a.projectDisplayName(p.RootPath)
+							}
+							short := shortDisplayPath(p.RootPath)
+							label := name
+							if short != "" && !strings.EqualFold(short, name) {
+								label = name + " · " + short
+							}
+							if cds.ButtonSized(c, pal, label, cds.ButtonSecondary, cds.ButtonXS).FillWidth().Tooltip(p.RootPath).Clicked() {
 								a.openCodeProjectPath(p.RootPath)
 							}
 						}
@@ -53,7 +163,7 @@ func (a *App) codeConversationPaneForSession(c *ui.Context, pal cds.Palette, tas
 
 		if task == nil {
 			ui.Column(c).FillWidth().Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(cds.PagePadding).Gap(cds.Space3).Children(func() {
-				if cds.IconAction(c, pal, "plus", "新建工作区", cds.ButtonPrimary, cds.ButtonLG).Clicked() {
+				if cds.IconAction(c, pal, "plus", "新建会话", cds.ButtonPrimary, cds.ButtonLG).Clicked() {
 					a.openNewCodeTaskModal(a.code.activeProject)
 				}
 			})
@@ -75,14 +185,14 @@ func (a *App) codeConversationPaneForSession(c *ui.Context, pal cds.Palette, tas
 
 		if eng, ok := a.codeSessionEngine(task, sess); ok {
 			if reason := eng.ChatUIBlockedReason(); reason != "" {
-				ui.Column(c).FillWidth().Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(cds.PagePadding).Gap(cds.Space3).Label("不支持 Chat UI 说明").Children(func() {
+				ui.Column(c).FillWidth().Grow(1).Justify(ui.Center).AlignItems(ui.Center).Padding(cds.PagePadding).Gap(cds.Space3).Label("不支持对话界面说明").Children(func() {
 					cds.IconView(c, "warning", 28, pal.Warning)
 					a.chatColumn(c, func() {
-						cds.EmptyState(c, pal, eng.Label+" 仅支持终端 CLI", reason)
+						cds.EmptyState(c, pal, eng.Label+" 仅支持终端模式", reason)
 					})
 					if eng.SupportsTerminalCLI() {
-						if cds.IconAction(c, pal, "terminal", "改用终端 CLI 启动", cds.ButtonPrimary, cds.ButtonMD).Clicked() {
-							a.createCLITerminalTabInPane(task, task.activePaneID, eng.ID, eng.Label+" CLI", acphost.CLILaunchOptions{})
+						if cds.IconAction(c, pal, "terminal", "改用终端模式启动", cds.ButtonPrimary, cds.ButtonMD).Clicked() {
+							a.createCLITerminalTabInPane(task, task.activePaneID, eng.ID, eng.Label+" 终端", acphost.CLILaunchOptions{})
 						}
 					}
 				})
@@ -123,7 +233,7 @@ func (a *App) codeConversationPaneForSession(c *ui.Context, pal cds.Palette, tas
 
 func (a *App) hasAnyAvailableEngine() bool {
 	for _, e := range a.code.engines {
-		if !isRemovedNativeEngine(e.ID, e.Kind) && e.Available && a.isCodeEngineEnabled(e) {
+		if e.Available && a.isCodeEngineEnabled(e) {
 			return true
 		}
 	}
@@ -148,14 +258,32 @@ func (a *App) renderCodeChatList(c *ui.Context, pal cds.Palette, sess *codeSessi
 		start = end
 	}
 
+	showTrailingStatus := (sess.running || sess.starting) &&
+		(len(rows) == 0 || rows[len(rows)-1].items[0].kind == codeItemUser || rows[len(rows)-1].items[0].kind == codeItemNotice)
+	rowCount := len(rows)
+	if showTrailingStatus {
+		rowCount++
+	}
+
 	sess.list.Key = func(row int) any {
 		if row >= 0 && row < len(rows) {
 			return rows[row].items[0].id
 		}
+		if showTrailingStatus && row == len(rows) {
+			return "code-live-status"
+		}
 		return row
 	}
 	padX := a.chatPadX(cds.Space4)
-	ui.List(c, &sess.list, len(rows), func(i int) {
+	ui.List(c, &sess.list, rowCount, func(i int) {
+		if showTrailingStatus && i == len(rows) {
+			ui.Box(c).FillWidth().Padding(cds.Space2, padX).Children(func() {
+				a.chatColumn(c, func() {
+					cds.TurnStatusRow(c, pal, a.resolveCodeTurnStatus(sess, nil, 0))
+				})
+			})
+			return
+		}
 		row := rows[i]
 		it := row.items[0]
 		isLastRow := i == len(rows)-1
@@ -216,7 +344,7 @@ func (a *App) renderCodeTurn(c *ui.Context, pal cds.Palette, sess *codeSession, 
 		key = assistant.id
 	}
 
-	live := sess.running && isLastRow
+	live := (sess.running || sess.starting) && isLastRow
 	open := resolveProcessOpen(sess.processOpen, key, live)
 
 	ui.Column(c).FillWidth().Gap(cds.Space1).Children(func() {
@@ -248,6 +376,9 @@ func (a *App) renderCodeTurn(c *ui.Context, pal cds.Palette, sess *codeSession, 
 				if part.kind == codeItemAssistant {
 					a.renderCodeAssistantBody(c, pal, part)
 				}
+			}
+			if live && !hasPendingCodeApprovals(items) {
+				cds.TurnStatusRow(c, pal, a.resolveCodeTurnStatus(sess, items, toolCount))
 			}
 		}).ContextMenu(func(m *ui.Menu) {
 			if assistant != nil && assistant.text != "" {
@@ -303,11 +434,6 @@ func nearestPrecedingCodeUserPrompt(items []*codeChatItem, beforeIdx int) string
 func (a *App) renderCodeAssistantBody(c *ui.Context, pal cds.Palette, it *codeChatItem) {
 	if text := cds.TrimMarkdown(it.text); text != "" {
 		a.chatMarkdown(c, pal, text, !it.done)
-	} else if !it.done && cds.TrimMarkdown(it.thinking) == "" {
-		ui.Row(c).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-			cds.ThinkingWave(c, pal, pal.Brand)
-			ui.Text(c, "正在生成响应…").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
-		})
 	}
 }
 
@@ -659,7 +785,7 @@ func (a *App) renderCodeComposerForPane(c *ui.Context, pal cds.Palette, task *co
 					sess.quotes.render(c, pal)
 					cds.ComposerAttachmentBar(c, pal, &sess.attachments)
 					services := c.Services()
-					input = cds.ComposerInput(c, pal, draftPtr, "输入代码任务指令…")
+					input = cds.ComposerInput(c, pal, draftPtr, "输入指令或问题…")
 					cds.ApplyComposerSlashHighlight(input, pal, *draftPtr)
 					if isActivePane {
 						input = a.bindCodeComposer(input)
@@ -745,7 +871,7 @@ func (a *App) renderCodeComposerForPane(c *ui.Context, pal cds.Palette, task *co
 								}
 								fg, bg, border, curLabel := permissionModeStyle(curMode, curName, pal)
 								busyMode := sess != nil && (sess.applyingChoices || sess.running)
-								modeTip := "模式：" + curLabel
+								modeTip := curLabel
 								if curDesc != "" {
 									modeTip += "\n" + curDesc
 								}
@@ -795,9 +921,6 @@ func (a *App) renderCodeComposerForPane(c *ui.Context, pal cds.Palette, task *co
 											Transition(cds.EnterPop(c)).
 											Clip().
 											Label("模式")
-										ui.Row(c).FillWidth().Shrink(0).Padding(8, 12, 4, 12).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, "模式").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextMuted).SingleLine()
-										})
 										ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Padding(cds.Space1).Gap(2).Children(func() {
 											for _, mode := range modes.AvailableModes {
 												m := mode
@@ -932,7 +1055,7 @@ func filterEngineModes(engineID string, modes *events.ACPModes) *events.ACPModes
 		return nil
 	}
 	id := strings.ToLower(strings.TrimSpace(engineID))
-	if id != "codebuddy" && id != "cbc" {
+	if id != "codebuddy" && id != "cbc" && id != "workbuddy" {
 		return modes
 	}
 	// CodeBuddy CLI's interactive permission cycle exposes exactly 4 modes

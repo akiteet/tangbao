@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"tangbao/agent"
 	"tangbao/internal/events"
 	"tangbao/internal/provider"
@@ -17,6 +18,12 @@ import (
 	"tangbao/internal/tools"
 	"time"
 )
+
+var turnRunIDSeq atomic.Uint64
+
+func nextTurnRunID(now time.Time) string {
+	return fmt.Sprintf("%d-%d", now.UTC().UnixNano(), turnRunIDSeq.Add(1))
+}
 
 func (s *Service) send(parent context.Context, session *Session, tabID string, input agent.Message, deps Deps, persistRun bool) (err error) {
 	session.mu.Lock()
@@ -53,10 +60,10 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 	var terminalReason, terminalRaw, terminalTermination string
 	var terminal events.RunFinished
 	now := time.Now().UTC()
-	runID := fmt.Sprintf("%d", now.UnixNano())
-	baozi := session.baozi
-	if baozi == "" {
-		baozi = "tangma"
+	runID := nextTurnRunID(now)
+	companion := session.companion
+	if companion == "" {
+		companion = "tangma"
 	}
 	kind := events.SessionKindMain
 	if strings.HasPrefix(session.chat, "side-") {
@@ -64,7 +71,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 	}
 	emitEvent := func(payload events.Payload) {
 		event := events.Runtime(payload)
-		event.SessionID, event.RunID, event.BaoziID = tabID, runID, baozi
+		event.SessionID, event.RunID, event.CompanionID = tabID, runID, companion
 		event.SessionKind, event.Lane = kind, events.LaneDeep
 		event.ReplyToMsgID, event.Mentions = input.ReplyTo, append([]string(nil), input.Mentions...)
 		if _, ok := payload.(events.RunSteered); ok {
@@ -105,10 +112,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 	session.asideClosing = false
 	session.steerEpoch = 0
 	session.consumedEpoch = 0
-	session.seenMsgIDs = make(map[string]struct{})
-	if id := strings.TrimSpace(input.MsgID); id != "" {
-		session.seenMsgIDs[id] = struct{}{}
-	}
+	session.resetSeenMsgIDsLocked(input.MsgID)
 	session.pending = nil
 	session.next = nil
 	session.asidePending = nil
@@ -136,7 +140,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 	replyTo := ""
 	session.agent.Append = func(m agent.Message) error {
 		if m.Name != agent.LedgerMarker {
-			m.RunID, m.BaoziID = runID, baozi
+			m.RunID, m.CompanionID = runID, companion
 			if m.Lane == "" {
 				m.Lane = string(events.LaneDeep)
 			}
@@ -165,7 +169,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 			// A classified steer must reach this safe point before Deep exits.
 			session.asideClosing = true
 			session.mu.Unlock()
-			session.waitForTriage()
+			_ = session.waitForTriage(ctx)
 			session.mu.Lock()
 		}
 		pending := session.pending
@@ -196,8 +200,15 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 		return combined
 	}
 	session.agent.PendingMessages = drainPending
-	session.agent.BeforeToolStart = session.authorizeToolStart
+	session.agent.BeforeToolStart = func(call agent.ToolCall, executionID string) (bool, string) {
+		// Clear turn-scoped L4 DynamicContext once the turn enters the tool loop
+		// so subsequent tool_result rounds are not followed by unrelated <ade_status>
+		// or auto-recall blocks at the tail attention position.
+		session.agent.DynamicContext = ""
+		return session.authorizeToolStart(call, executionID)
+	}
 	session.agent.AfterToolRun = func(call agent.ToolCall, _ string) {
+		session.agent.DynamicContext = ""
 		session.finishToolRun(call.ID)
 	}
 	session.agent.ObserveRound = func(messages []agent.Message) {
@@ -213,7 +224,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 		session.stepCancel = nil
 		session.toolState = nil
 		session.mu.Unlock()
-		session.waitForTriage()
+		_ = session.waitForTriage(ctx)
 		session.mu.Lock()
 		session.pending = nil
 		session.next = nil
@@ -282,8 +293,13 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 		session.agent.Append = appendMessage
 		session.clearPendingWidgets()
 		if session.agent != nil {
+			session.agent.DynamicContext = ""
 			bd := computeSessionBreakdown(session.agent, session.systemPrompt)
 			session.healthMu.Lock()
+			if bd.DynamicTokens == 0 && session.lastDynamicTokens > 0 {
+				bd.DynamicTokens = session.lastDynamicTokens
+				bd.TotalTokens += session.lastDynamicTokens
+			}
 			session.lastBreakdown = bd
 			session.hasLastBreakdown = true
 			session.healthMu.Unlock()
@@ -292,7 +308,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 		session.live = LiveWorkingContext{Phase: "idle"}
 		session.asideContext, session.asideProvider, session.runCtx = nil, nil, nil
 		session.triagePrev, session.triageIdleCh, session.inflightTriage = nil, nil, 0
-		session.seenMsgIDs = nil
+		session.clearSeenMsgIDsLocked()
 		session.asideClosing = false
 		session.running = false
 		session.cancel = nil
@@ -320,7 +336,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 		if mode != "" {
 			return mode, "", nil
 		}
-		grant, err := s.loadGrant(session.baozi, session.defaultPermission)
+		grant, err := s.loadGrant(session.companion, session.defaultPermission)
 		if err != nil {
 			return "", "", err
 		}
@@ -437,7 +453,7 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 				session.mu.Lock()
 				session.live.ToolName = frame.ToolName
 				session.mu.Unlock()
-				status = events.ToolStatusPending
+				status = events.ToolStatusRunning
 			} else {
 				delete(pending, frame.ToolCallID)
 				session.mu.Lock()
@@ -558,6 +574,13 @@ func (s *Service) send(parent context.Context, session *Session, tabID string, i
 			opening = true
 			s.applyAutoRecall(step, session, stepInput.Content)
 			s.applyADEStatus(step, session, tabID, deps)
+			dynTokens := 0
+			if session.agent != nil && session.agent.DynamicContext != "" {
+				dynTokens = agent.EstimateContext([]agent.Message{{Role: "user", Content: session.agent.DynamicContext}}, session.agent.ContextWindow).Tokens
+			}
+			session.healthMu.Lock()
+			session.lastDynamicTokens = dynTokens
+			session.healthMu.Unlock()
 			err = session.agent.RunMessage(step, stepInput, emit)
 		}
 

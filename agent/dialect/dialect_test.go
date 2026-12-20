@@ -696,8 +696,44 @@ func TestMessagesEmptyTextBlockNotMarkedForCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "cache_control") {
-		t.Fatalf("empty assistant text block must not receive cache_control: %s", raw)
+	if strings.Contains(string(raw), `"text":""`) {
+		t.Fatalf("empty assistant text block must never be emitted: %s", raw)
+	}
+	var payload struct {
+		Messages []struct {
+			Role    string           `json:"role"`
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Messages) != 1 || payload.Messages[0].Role != "user" {
+		t.Fatalf("empty assistant message must be omitted, got %+v", payload.Messages)
+	}
+
+	// Thinking-only assistant blocks must never receive cache_control.
+	rawThinkingOnly, err := (&Messages{}).Body(Request{
+		Model: "claude-sonnet-4-5",
+		Messages: []Message{
+			{Role: "user", Content: "hi"},
+			{Role: "assistant", ThinkingBlocks: []ThinkingBlock{{Type: "thinking", Thinking: "hmm", Signature: "sig_1"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tp struct {
+		Messages []struct {
+			Role    string           `json:"role"`
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(rawThinkingOnly, &tp); err != nil {
+		t.Fatal(err)
+	}
+	if len(tp.Messages) != 2 || tp.Messages[1].Content[0]["cache_control"] != nil {
+		t.Fatalf("thinking block must not receive cache_control: %s", rawThinkingOnly)
 	}
 }
 
@@ -877,35 +913,174 @@ func TestChatCompletionsMultiProviderCacheUsage(t *testing.T) {
 }
 
 func TestMessagesEphemeralDynamicContextDoesNotShiftCacheControl(t *testing.T) {
-	req := Request{
-		Model:  "claude-sonnet-4-5",
-		System: "system rules",
-		Tools:  []Tool{{Name: "read", Description: "read file", Parameters: json.RawMessage(`{"type":"object"}`)}},
-		Messages: []Message{
-			{Role: "user", Content: "step 1"},
-			{Role: "assistant", Content: "calling read", ToolCalls: []ToolCall{{ID: "c1", Name: "read", Arguments: json.RawMessage(`{}`)}}},
-			{Role: "tool", ToolCallID: "c1", Content: "file a"},
-			{Role: "user", Content: "dynamic state round 1", Ephemeral: true},
-		},
+	t.Run("tool_result-plus-ephemeral-merges-with-block-level-cache-control", func(t *testing.T) {
+		req := Request{
+			Model:  "claude-sonnet-4-5",
+			System: "system rules",
+			Tools:  []Tool{{Name: "read", Description: "read file", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			Messages: []Message{
+				{Role: "user", Content: "step 1"},
+				{Role: "assistant", Content: "calling read", ToolCalls: []ToolCall{{ID: "c1", Name: "read", Arguments: json.RawMessage(`{}`)}}},
+				{Role: "tool", ToolCallID: "c1", Content: "file a"},
+				{Role: "user", Content: "dynamic state round 1", Ephemeral: true},
+			},
+		}
+		raw, err := (&Messages{}).Body(req)
+		if err != nil {
+			t.Fatalf("Body: %v", err)
+		}
+		var payload struct {
+			Messages []struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(payload.Messages) != 3 {
+			t.Fatalf("messages len = %d, want 3 (strict user/assistant alternation): %s", len(payload.Messages), raw)
+		}
+		last := payload.Messages[2]
+		if last.Role != "user" || len(last.Content) != 2 {
+			t.Fatalf("merged tail user message = %+v, want [tool_result, dynamic_text]", last)
+		}
+		if last.Content[0]["type"] != "tool_result" || last.Content[0]["cache_control"] == nil {
+			t.Fatalf("expected cache_control on persistent tool_result block 0: %+v", last.Content[0])
+		}
+		if last.Content[1]["type"] != "text" || last.Content[1]["text"] != "dynamic state round 1" || last.Content[1]["cache_control"] != nil {
+			t.Fatalf("ephemeral block 1 must not receive cache_control: %+v", last.Content[1])
+		}
+		// Persistent user message index 0 also receives the second message cache breakpoint.
+		if payload.Messages[0].Content[0]["cache_control"] == nil {
+			t.Fatalf("expected cache_control on persistent message 0: %+v", payload.Messages[0])
+		}
+	})
+
+	t.Run("user-plus-ephemeral-merges-without-shifting-cache-control", func(t *testing.T) {
+		req := Request{
+			Model: "claude-sonnet-4-5",
+			Messages: []Message{
+				{Role: "user", Content: "what is the status?"},
+				{Role: "user", Content: "<ade_status>running</ade_status>", Ephemeral: true},
+			},
+		}
+		raw, err := (&Messages{}).Body(req)
+		if err != nil {
+			t.Fatalf("Body: %v", err)
+		}
+		var payload struct {
+			Messages []struct {
+				Role    string           `json:"role"`
+				Content []map[string]any `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(payload.Messages) != 1 || payload.Messages[0].Role != "user" || len(payload.Messages[0].Content) != 2 {
+			t.Fatalf("expected single merged user message with 2 blocks, got: %s", raw)
+		}
+		blocks := payload.Messages[0].Content
+		if blocks[0]["text"] != "what is the status?" || blocks[0]["cache_control"] == nil {
+			t.Fatalf("persistent block 0 must hold cache_control: %+v", blocks[0])
+		}
+		if blocks[1]["text"] != "<ade_status>running</ade_status>" || blocks[1]["cache_control"] != nil {
+			t.Fatalf("ephemeral block 1 must not hold cache_control: %+v", blocks[1])
+		}
+	})
+}
+
+func TestMessagesThinkingBlockParseAndReplay(t *testing.T) {
+	sse := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 1. \"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 2.\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part_1\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"_part_2\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque_blob_xyz\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Checking.\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"web_search\"}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"q\\\":\\\"go\\\"}\"}}\n\n" +
+		"data: {\"type\":\"content_block_stop\",\"index\":3}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	d := &Messages{}
+	events := collect(t, d, sse)
+	if d.Skipped != 0 {
+		t.Fatalf("Skipped = %d, want 0 (signature_delta and redacted_thinking must be parsed)", d.Skipped)
 	}
-	raw, err := (&Messages{}).Body(req)
+	var gotBlocks []ThinkingBlock
+	var reasoning strings.Builder
+	for _, ev := range events {
+		if ev.Kind == KindReasoning {
+			reasoning.WriteString(ev.Text)
+		}
+		if ev.Kind == KindThinkingBlock && ev.ThinkingBlock != nil {
+			gotBlocks = append(gotBlocks, *ev.ThinkingBlock)
+		}
+	}
+	if reasoning.String() != "step 1. step 2." {
+		t.Fatalf("reasoning = %q, want %q", reasoning.String(), "step 1. step 2.")
+	}
+	if len(gotBlocks) != 2 {
+		t.Fatalf("thinking blocks = %+v, want 2", gotBlocks)
+	}
+	if gotBlocks[0].Type != "thinking" || gotBlocks[0].Thinking != "step 1. step 2." || gotBlocks[0].Signature != "sig_part_1_part_2" {
+		t.Fatalf("block[0] = %+v", gotBlocks[0])
+	}
+	if gotBlocks[1].Type != "redacted_thinking" || gotBlocks[1].Data != "opaque_blob_xyz" {
+		t.Fatalf("block[1] = %+v", gotBlocks[1])
+	}
+
+	// Replay unmodified thinking blocks ahead of text and tool_use in Messages.Body.
+	raw, err := d.Body(Request{
+		Model: "claude-haiku-5-5",
+		Messages: []Message{
+			{Role: "user", Content: "search go"},
+			{
+				Role:           "assistant",
+				Content:        "Checking.",
+				ThinkingBlocks: gotBlocks,
+				ToolCalls:      []ToolCall{{ID: "toolu_1", Name: "web_search", Arguments: json.RawMessage(`{"q":"go"}`)}},
+			},
+			{Role: "tool", ToolCallID: "toolu_1", Content: "results"},
+		},
+	})
 	if err != nil {
 		t.Fatalf("Body: %v", err)
 	}
-	var payload map[string]any
+	var payload struct {
+		Messages []struct {
+			Role    string           `json:"role"`
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+		t.Fatal(err)
 	}
-	msgs := payload["messages"].([]any)
-	if len(msgs) != 4 {
-		t.Fatalf("messages len = %d, want 4", len(msgs))
+	if len(payload.Messages) != 3 {
+		t.Fatalf("messages len = %d, want 3", len(payload.Messages))
 	}
-	// Cache breakpoints must anchor on persistent messages (index 0 and index 2), NOT the trailing ephemeral message (index 3).
-	if msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)["cache_control"] == nil {
-		t.Fatalf("expected cache_control on last persistent message index 2: %v", msgs[2])
+	asst := payload.Messages[1].Content
+	if len(asst) != 4 {
+		t.Fatalf("assistant content blocks = %+v, want 4", asst)
 	}
-	if _, ok := msgs[3].(map[string]any)["cache_control"]; ok {
-		t.Fatalf("did not expect cache_control on ephemeral message index 3: %v", msgs[3])
+	if asst[0]["type"] != "thinking" || asst[0]["thinking"] != "step 1. step 2." || asst[0]["signature"] != "sig_part_1_part_2" {
+		t.Fatalf("block[0] = %+v", asst[0])
+	}
+	if asst[1]["type"] != "redacted_thinking" || asst[1]["data"] != "opaque_blob_xyz" {
+		t.Fatalf("block[1] = %+v", asst[1])
+	}
+	if asst[2]["type"] != "text" || asst[2]["text"] != "Checking." {
+		t.Fatalf("block[2] = %+v", asst[2])
+	}
+	if asst[3]["type"] != "tool_use" || asst[3]["id"] != "toolu_1" {
+		t.Fatalf("block[3] = %+v", asst[3])
 	}
 }
 

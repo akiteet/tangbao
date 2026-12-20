@@ -34,22 +34,30 @@ func (s *Service) CancelTurn(tabID string) error {
 	cancelPrompt := session.promptCancel
 	session.promptMu.Unlock()
 
-	var cancelErr error
-	if client != nil && remoteSessionID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := client.Cancel(ctx, remoteSessionID); err != nil {
-			select {
-			case <-client.Failed():
-			default:
-				cancelErr = err
-			}
-		}
-	}
+	// Cancel the local prompt immediately so streaming and UI stop without
+	// waiting on a potentially stalled adapter stdin pipe.
 	if cancelPrompt != nil {
 		cancelPrompt()
 	}
-	return cancelErr
+
+	if client != nil && remoteSessionID != "" {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = client.Cancel(ctx, remoteSessionID)
+		}()
+		// Allow a healthy adapter a brief window to accept session/cancel
+		// before returning, while keeping Stop responsive if stdin is wedged.
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+	return nil
 }
 
 func (s *Service) Stop(sessionID string) error {

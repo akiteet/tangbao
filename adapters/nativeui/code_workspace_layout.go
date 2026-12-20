@@ -83,18 +83,20 @@ func (a *App) codeMain(c *ui.Context) {
 				Children(func() {
 					if a.code.dockTerminal || a.code.dockFiles {
 						a.code.splitPercent = a.clampCodeSplitPercent(c, a.code.splitPercent)
-						splitChanged := cds.FloatingSplit(c, pal, &a.code.splitPercent, false,
+						cds.FloatingSplitWithCommit(c, pal, &a.code.splitPercent, false,
 							func() {
 								a.codeMainPane(c, pal)
 							},
 							func() {
 								a.codeDockPane(c, pal)
 							},
+							func(pct float32) {
+								clamped := a.clampCodeSplitPercent(c, pct)
+								a.code.splitPercent = clamped
+								a.saveSettingDebounced("native.ui.codeRightPercent", float64(100-clamped))
+							},
 						)
 						a.code.splitPercent = a.clampCodeSplitPercent(c, a.code.splitPercent)
-						if splitChanged && a.deps.SaveSetting != nil {
-							_ = a.deps.SaveSetting("native.ui.codeRightPercent", float64(100-a.code.splitPercent))
-						}
 					} else {
 						a.codeMainPane(c, pal)
 					}
@@ -269,7 +271,7 @@ func (a *App) codeTurnStatusText(sess *codeSession) string {
 }
 
 func (a *App) codeEngineSelectorLabel(engineID string) string {
-	if engineID == "" || isRemovedNativeEngine(engineID, "") {
+	if engineID == "" {
 		return "选择引擎"
 	}
 	if eng, ok := a.codeEngineByID(engineID); ok && strings.TrimSpace(eng.Label) != "" {
@@ -293,16 +295,15 @@ func codeActiveModelBrandHints(sess *codeSession) []string {
 	if currentID == "" {
 		return nil
 	}
-	hints := []string{currentID}
+	rawName := ""
 	for _, m := range models {
 		if m.ModelID == currentID {
-			if name := strings.TrimSpace(m.Name); name != "" && !strings.EqualFold(name, currentID) {
-				hints = append(hints, name)
-			}
+			rawName = strings.TrimSpace(m.Name)
 			break
 		}
 	}
-	return hints
+	provider, displayName := splitModelProvider(currentID, rawName)
+	return modelBrandHints(currentID, displayName, provider)
 }
 
 func (a *App) codeModelSelectorLabel(task *codeTask, sess *codeSession) string {
@@ -334,11 +335,11 @@ func (a *App) renderACPPowerButton(c *ui.Context, pal cds.Palette, task *codeTas
 	}
 	hasSession := a.deps.ACP != nil && tabID != "" && a.deps.ACP.HasSession(tabID)
 	starting := sess != nil && sess.starting
-	tip := "启动 ACP 会话并加载模型"
+	tip := "启动引擎会话并加载模型"
 	if hasSession {
-		tip = "停止 ACP 会话"
+		tip = "停止引擎会话"
 	} else if starting {
-		tip = "正在启动 ACP 会话…"
+		tip = "正在启动引擎会话…"
 	}
 	btn := cds.IconButton(c, pal, "power", tip, hasSession).Disabled(a.deps.ACP == nil || starting)
 	if !btn.Clicked() {

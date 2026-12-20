@@ -1,0 +1,158 @@
+[
+  {
+    "id": "claude-code", "label": "Claude Code", "catalogProtocol": "claude-control",
+    "aliases": ["claude"],
+    "acp": [
+      {"name": "claude-agent-acp"},
+      {"name": "claude-code-acp"},
+      {"name": "npx", "args": ["--offline", "--no-install", "@agentclientprotocol/claude-agent-acp"]}
+    ],
+    "tui": ["claude"],
+    "cliPackage": {"name": "@anthropic-ai/claude-code", "bin": "claude"},
+    "adapterPackage": {"name": "@agentclientprotocol/claude-agent-acp", "bin": "claude-agent-acp"},
+    "packages": [
+      {"name": "@agentclientprotocol/claude-agent-acp", "bin": "claude-agent-acp"},
+      {"name": "@zed-industries/claude-code-acp", "bin": "claude-code-acp"},
+      {"name": "@anthropic-ai/claude-code", "bin": "claude"}
+    ],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "effortFlag": "--effort"
+  },
+  {
+    "id": "codex", "label": "Codex", "catalogProtocol": "app-server",
+    "acp": [
+      {"name": "codex-acp"},
+      {"name": "npx", "args": ["--offline", "--no-install", "@agentclientprotocol/codex-acp"]}
+    ],
+    "tui": ["codex"],
+    "cliPackage": {"name": "@openai/codex", "bin": "codex"},
+    "adapterPackage": {"name": "@agentclientprotocol/codex-acp", "bin": "codex-acp"},
+    "packages": [
+      {"name": "@agentclientprotocol/codex-acp", "bin": "codex-acp"},
+      {"name": "@zed-industries/codex-acp", "bin": "codex-acp"},
+      {"name": "@openai/codex", "bin": "codex"}
+    ],
+    "efforts": ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+    "resume": {"last": ["resume", "--last"], "session": ["resume"], "sessionAsTail": true}
+  },
+  {
+    "id": "antigravity", "label": "Antigravity", "installHint": "安装 Antigravity CLI (agy)",
+    "aliases": ["agy"],
+    "acp": [{"name": "agy", "args": ["acp"]}],
+    "tui": ["agy"],
+    "efforts": ["off", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "promptFlag": "-i"
+  },
+  {
+    "id": "omp", "label": "Oh My Pi",
+    "aliases": ["oh-my-pi"],
+    "acp": [{"name": "omp", "args": ["acp"]}],
+    "tui": ["omp"],
+    "cliPackage": {"name": "@oh-my-pi/pi-coding-agent", "bin": "omp", "acpArgs": ["acp"]},
+    "packages": [{"name": "@oh-my-pi/pi-coding-agent", "bin": "omp", "acpArgs": ["acp"]}],
+    "efforts": ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume={id}"]}
+  },
+  {
+    "id": "pi", "label": "Pi",
+    "acp": [
+      {"name": "pi-acp"},
+      {"name": "npx", "args": ["--offline", "--no-install", "pi-acp"]}
+    ],
+    "tui": ["pi"],
+    "cliPackage": {"name": "@earendil-works/pi-coding-agent", "bin": "pi"},
+    "adapterPackage": {"name": "pi-acp", "bin": "pi-acp"},
+    "packages": [
+      {"name": "pi-acp", "bin": "pi-acp"},
+      {"name": "@earendil-works/pi-coding-agent", "bin": "pi"}
+    ],
+    "efforts": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--session", "{id}"]}
+  },
+  {
+    "id": "codebuddy", "label": "WorkBuddy",
+    "aliases": ["cbc"],
+    "acp": [
+      {"name": "codebuddy", "args": ["--acp"]},
+      {"name": "cbc", "args": ["--acp"]}
+    ],
+    "tui": ["codebuddy", "cbc"],
+    "cliPackage": {"name": "@tencent-ai/codebuddy-code", "bin": "codebuddy", "acpArgs": ["--acp"]},
+    "packages": [{"name": "@tencent-ai/codebuddy-code", "bin": "codebuddy", "acpArgs": ["--acp"]}],
+    "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "effortFlag": "--effort"
+  },
+  {
+    "id": "opencode", "label": "OpenCode",
+    "acp": [
+      {"name": "opencode2", "args": ["acp"]},
+      {"name": "opencode", "args": ["acp"]}
+    ],
+    "tui": ["opencode2", "opencode"],
+    "cliPackage": {"name": "@opencode/cli", "bin": "opencode2", "acpArgs": ["acp"]},
+    "packages": [
+      {"name": "@opencode/cli", "bin": "opencode2", "acpArgs": ["acp"]},
+      {"name": "opencode-ai", "bin": "opencode", "acpArgs": ["acp"]}
+    ],
+    "resume": {"last": ["--continue"], "session": ["--session", "{id}"]},
+    "promptFlag": "--prompt"
+  },
+  {
+    "id": "kimi-cli", "label": "Kimi Code",
+    "aliases": ["kimi"],
+    "acp": [
+      {"name": "kimi", "args": ["acp"]},
+      {"name": "kimi-cli", "args": ["acp"]}
+    ],
+    "tui": ["kimi", "kimi-cli"],
+    "cliPackage": {"name": "@moonshot-ai/kimi-code", "bin": "kimi", "acpArgs": ["acp"]},
+    "packages": [{"name": "@moonshot-ai/kimi-code", "bin": "kimi", "acpArgs": ["acp"]}],
+    "efforts": ["low", "medium", "high", "max"],
+    "resume": {"last": ["--continue"], "session": ["--session", "{id}"]}
+  },
+  {
+    "id": "copilot", "label": "GitHub Copilot",
+    "acp": [
+      {"name": "copilot", "args": ["--acp"]},
+      {"name": "copilot-language-server", "args": ["--acp"]}
+    ],
+    "tui": ["copilot"],
+    "cliPackage": {"name": "@github/copilot", "bin": "copilot", "acpArgs": ["--acp"]},
+    "packages": [
+      {"name": "@github/copilot", "bin": "copilot", "acpArgs": ["--acp"]},
+      {"name": "@github/copilot-language-server", "bin": "copilot-language-server", "acpArgs": ["--acp"]}
+    ],
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "effortFlag": "--effort",
+    "promptFlag": "-i"
+  },
+  {
+    "id": "qoder", "label": "Qoder CLI",
+    "aliases": ["qodercli"],
+    "acp": [{"name": "qodercli", "args": ["--acp"]}],
+    "tui": ["qodercli"],
+    "cliPackage": {"name": "@qoder-ai/qodercli", "bin": "qodercli", "acpArgs": ["--acp"]},
+    "packages": [{"name": "@qoder-ai/qodercli", "bin": "qodercli", "acpArgs": ["--acp"]}],
+    "efforts": ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "promptFlag": "-i"
+  },
+  {
+    "id": "qodercn", "label": "QoderCN",
+    "aliases": ["qoderclicn"],
+    "acp": [
+      {"name": "qoderclicn", "args": ["--acp"]},
+      {"name": "qodercn", "args": ["--acp"]}
+    ],
+    "tui": ["qoderclicn", "qodercn"],
+    "cliPackage": {"name": "@qodercn-ai/qoderclicn", "bin": "qoderclicn", "acpArgs": ["--acp"]},
+    "packages": [{"name": "@qodercn-ai/qoderclicn", "bin": "qoderclicn", "acpArgs": ["--acp"]}],
+    "efforts": ["off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "resume": {"last": ["--continue"], "session": ["--resume", "{id}"]},
+    "promptFlag": "-i"
+  }
+]

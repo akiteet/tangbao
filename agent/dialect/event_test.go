@@ -133,3 +133,37 @@ func TestSSEReadError(t *testing.T) {
 		t.Fatalf("payloads = %q, want only the complete event", got)
 	}
 }
+
+func TestSSELineAndEventCaps(t *testing.T) {
+	t.Run("rejects single line exceeding maxSSELineBytes", func(t *testing.T) {
+		oversizedLine := "data: " + strings.Repeat("x", maxSSELineBytes+1) + "\n\n"
+		_, err := parseSSE(strings.NewReader(oversizedLine), func(string) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "SSE line exceeds") {
+			t.Fatalf("expected SSE line size error, got %v", err)
+		}
+	})
+
+	t.Run("rejects multiline event exceeding maxSSEEventBytes", func(t *testing.T) {
+		chunk := "data: " + strings.Repeat("y", 4<<20) + "\n"
+		// 5 lines * 4 MiB = 20 MiB > maxSSEEventBytes (16 MiB)
+		oversizedEvent := strings.Repeat(chunk, 5) + "\n"
+		_, err := parseSSE(strings.NewReader(oversizedEvent), func(string) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "SSE event exceeds") {
+			t.Fatalf("expected SSE event size error, got %v", err)
+		}
+	})
+
+	t.Run("allows multiple separate events totaling over maxSSEEventBytes", func(t *testing.T) {
+		event := "data: " + strings.Repeat("z", 4<<20) + "\n\n"
+		// 5 separate events * 4 MiB = 20 MiB total, each < 16 MiB.
+		stream := strings.Repeat(event, 5)
+		count := 0
+		_, err := parseSSE(strings.NewReader(stream), func(string) error {
+			count++
+			return nil
+		})
+		if err != nil || count != 5 {
+			t.Fatalf("count=%d err=%v, want 5 and nil", count, err)
+		}
+	})
+}

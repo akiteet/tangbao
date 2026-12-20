@@ -34,19 +34,19 @@ type StartDeps struct {
 	ProjectInstructions func(string) (string, error)
 	GlobalInstructions  func() (string, error)
 	Resources           func(string) (any, error)
-	BaoziResources      func(projectID, baoziSlug string, disabledSkills []string) (any, error)
-	LoadSkill           func(projectID, baoziSlug, skillName string, disabledSkills []string) (string, string, error)
+	CompanionResources      func(projectID, companionSlug string, disabledSkills []string) (any, error)
+	LoadSkill           func(projectID, companionSlug, skillName string, disabledSkills []string) (string, string, error)
 	Tools               func(string) (*agent.Registry, error)
 	WorkspaceTools      func(string, tools.Workspace) (*agent.Registry, error)
 	ComposePrompt       func(string, string, []string, any) string
-	ComposeBaoziPrompt  func(name, slug, global, project string, toolNames []string, resources any) string
+	ComposeCompanionPrompt  func(name, slug, global, project string, toolNames []string, resources any) string
 	NewProvider         func(ProviderConfig, string) agent.Provider
 }
 
 type StartedSession struct {
 	ID, ProviderID, Model, Prompt, CacheKey string
 	Agent                                   *agent.Session
-	path, root, baozi, chat                 string
+	path, root, companion, chat                 string
 	workspace                               tools.Workspace
 	memory                                  *memory.Session
 	permission                              indexdb.PermissionMode
@@ -54,7 +54,7 @@ type StartedSession struct {
 	reasoningEffortSet                      bool
 	startDeps                               StartDeps
 	resourceProject                         string
-	baoziName                               string
+	companionName                               string
 	toolNames                               []string
 	disabledSkills                          []string
 }
@@ -81,7 +81,7 @@ func (s *Service) StartWithDeps(tabID, projectID, providerID, model string, deps
 
 func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps StartDeps, isolated bool) (StartedSession, error) {
 	var result StartedSession
-	baozi, chat, err := baoziChat(tabID)
+	companion, chat, err := companionChat(tabID)
 	if err != nil {
 		return result, err
 	}
@@ -89,20 +89,20 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 	if err != nil {
 		return result, err
 	}
-	spec := BaoziSpec{PermissionMode: indexdb.Ask}
+	spec := CompanionSpec{PermissionMode: indexdb.Ask}
 	var owner *memory.Session
-	if baozi != "" {
+	if companion != "" {
 		if s.Deps.Memory == nil {
 			return result, errors.New("memory engine unavailable")
 		}
-		owner, err = s.Deps.Memory.StartSession(baozi, memory.SessionKindBaozi, chat+".jsonl")
+		owner, err = s.Deps.Memory.StartSession(companion, memory.SessionKindCompanion, chat+".jsonl")
 		if err != nil {
 			return result, err
 		}
 		path = owner.LogPath()
-		spec, err = LoadBaoziSpec(baozi, owner.FrozenSnapshot().Persona)
+		spec, err = LoadCompanionSpec(companion, owner.FrozenSnapshot().Persona)
 		if err != nil {
-			return result, fmt.Errorf("load Baozi persona: %w", err)
+			return result, fmt.Errorf("load Companion persona: %w", err)
 		}
 		if chat != "main" {
 			if _, err := os.Stat(path); err != nil {
@@ -148,7 +148,7 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 	}
 
 	var root string
-	if projectID != "" || baozi == "" {
+	if projectID != "" || companion == "" {
 		root, err = deps.ResolveProjectPath(projectID)
 		if err != nil {
 			return result, err
@@ -157,7 +157,7 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 	resourceProject := projectID
 	var workspace tools.Workspace
 	if owner != nil {
-		root, workspace.Roots, err = baoziWorkspace(spec, root, filepath.Dir(filepath.Dir(path)))
+		root, workspace.Roots, err = companionWorkspace(spec, root, filepath.Dir(filepath.Dir(path)))
 		if err != nil {
 			return result, err
 		}
@@ -174,12 +174,12 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 		}
 		workspace.LoadSkill = func(name string) (string, string, error) {
 			currentDisabled := fallbackDisabled
-			if baozi != "" && personaPath != "" {
-				if liveSpec, ok := readBaoziSpecFromDisk(baozi, personaPath); ok {
+			if companion != "" && personaPath != "" {
+				if liveSpec, ok := readCompanionSpecFromDisk(companion, personaPath); ok {
 					currentDisabled = liveSpec.DisabledSkills
 				}
 			}
-			return deps.LoadSkill(resourceProject, baozi, name, currentDisabled)
+			return deps.LoadSkill(resourceProject, companion, name, currentDisabled)
 		}
 	}
 	projectInstructions, err := deps.ProjectInstructions(root)
@@ -194,8 +194,8 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 		return result, fmt.Errorf("load global code instructions: %w", err)
 	}
 	var resources any
-	if baozi != "" && deps.BaoziResources != nil {
-		resources, err = deps.BaoziResources(resourceProject, baozi, spec.DisabledSkills)
+	if companion != "" && deps.CompanionResources != nil {
+		resources, err = deps.CompanionResources(resourceProject, companion, spec.DisabledSkills)
 	} else {
 		resources, err = deps.Resources(resourceProject)
 	}
@@ -227,8 +227,8 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 		names = append(names, spec.Name)
 	}
 	var prompt string
-	if baozi != "" && deps.ComposeBaoziPrompt != nil {
-		prompt = deps.ComposeBaoziPrompt(spec.Name, baozi, globalInstructions, projectInstructions, names, resources)
+	if companion != "" && deps.ComposeCompanionPrompt != nil {
+		prompt = deps.ComposeCompanionPrompt(spec.Name, companion, globalInstructions, projectInstructions, names, resources)
 	} else {
 		prompt = deps.ComposePrompt(globalInstructions, projectInstructions, names, resources)
 	}
@@ -245,9 +245,9 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 	cacheKey := sessionCacheKey(tabID, path)
 	prov := deps.NewProvider(cfg, prompt)
 	initialEffort := spec.ReasoningEffort
-	if baozi != "" {
+	if companion != "" {
 		s.mu.Lock()
-		if ov, ok := s.baoziEfforts[baozi]; ok {
+		if ov, ok := s.companionEfforts[companion]; ok {
 			initialEffort = ov
 		} else if !spec.ReasoningEffortSet && spec.ReasoningEffort == "" && s.reasoningEffortSet {
 			initialEffort = s.reasoningEffort
@@ -292,9 +292,9 @@ func (s *Service) startWithDeps(tabID, projectID, providerID, model string, deps
 	}
 	return StartedSession{
 		ID: "tangma:" + tabID, ProviderID: providerID, Model: cfg.Model, Prompt: prompt, CacheKey: cacheKey,
-		Agent: a, path: path, root: root, baozi: baozi, chat: chat, workspace: workspace, memory: owner, permission: spec.PermissionMode,
+		Agent: a, path: path, root: root, companion: companion, chat: chat, workspace: workspace, memory: owner, permission: spec.PermissionMode,
 		reasoningEffort: spec.ReasoningEffort, reasoningEffortSet: spec.ReasoningEffortSet,
-		startDeps: deps, resourceProject: resourceProject, baoziName: spec.Name,
+		startDeps: deps, resourceProject: resourceProject, companionName: spec.Name,
 		toolNames: append([]string(nil), names...), disabledSkills: append([]string(nil), spec.DisabledSkills...),
 	}, nil
 }
@@ -312,17 +312,17 @@ func sessionAllowsInspectImage(a *agent.Session, visionAvailable func() bool) bo
 	return visionAvailable == nil || visionAvailable()
 }
 
-func readBaoziSpecFromDisk(baozi, personaPath string) (BaoziSpec, bool) {
-	if baozi == "" || personaPath == "" {
-		return BaoziSpec{}, false
+func readCompanionSpecFromDisk(companion, personaPath string) (CompanionSpec, bool) {
+	if companion == "" || personaPath == "" {
+		return CompanionSpec{}, false
 	}
 	data, err := os.ReadFile(personaPath)
 	if err != nil {
-		return BaoziSpec{}, false
+		return CompanionSpec{}, false
 	}
-	spec, err := LoadBaoziSpec(baozi, string(data))
+	spec, err := LoadCompanionSpec(companion, string(data))
 	if err != nil {
-		return BaoziSpec{}, false
+		return CompanionSpec{}, false
 	}
 	return spec, true
 }

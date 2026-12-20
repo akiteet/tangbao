@@ -29,7 +29,8 @@ func TestImageGenToolWritesMediaAndReturnsMarkdown(t *testing.T) {
 			}, nil
 		},
 	}
-	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, nil, nil, nil, nil)
+	approveSvc, _ := autoResolve(t, "approve")
+	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, approveSvc, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func (f *failOnApproval) RequestContext(_ context.Context, _ string) (string, er
 	return "", os.ErrPermission
 }
 
-func TestImageGenToolExecutesDirectlyWithoutApprovalAndWrapsSpaces(t *testing.T) {
+func TestImageGenToolRequiresApprovalWrapsSpacesAndRejectsSVG(t *testing.T) {
 	SetImageModelSummary(func() string {
 		return "default: flux-pro (provider: img-prov)"
 	})
@@ -91,10 +92,19 @@ func TestImageGenToolExecutesDirectlyWithoutApprovalAndWrapsSpaces(t *testing.T)
 
 	root := t.TempDir()
 	mediaDir := filepath.Join(t.TempDir(), "my media (dir)")
-	approval := &failOnApproval{}
+	var providerCalls int
 	ws := Workspace{
 		MediaDir: mediaDir,
 		GenerateImage: func(_ context.Context, req provider.ImageGenRequest) (provider.ImageGenResult, error) {
+			providerCalls++
+			if req.Prompt == "make svg" {
+				return provider.ImageGenResult{
+					Data:      []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+					MediaType: "image/svg+xml",
+					Provider:  "img-prov",
+					Model:     "flux-pro",
+				}, nil
+			}
 			return provider.ImageGenResult{
 				Data:      []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a},
 				MediaType: "image/png",
@@ -103,29 +113,42 @@ func TestImageGenToolExecutesDirectlyWithoutApprovalAndWrapsSpaces(t *testing.T)
 			}, nil
 		},
 	}
-	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, approval, nil, nil, nil)
+
+	// 1. Approval denial prevents paid API call.
+	denySvc := &failOnApproval{}
+	regDeny, err := NewWorkspaceRegistry(root, ws, nil, nil, denySvc, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tool, ok := reg.Get("generate_image")
+	toolDeny, ok := regDeny.Get("generate_image")
 	if !ok {
 		t.Fatal("expected generate_image tool")
 	}
-	if !strings.Contains(tool.Description(), "default: flux-pro (provider: img-prov)") {
-		t.Fatalf("expected live summary in Description, got %q", tool.Description())
+	if !strings.Contains(toolDeny.Description(), "default: flux-pro (provider: img-prov)") {
+		t.Fatalf("expected live summary in Description, got %q", toolDeny.Description())
 	}
-
-	// Attach a non-nil TurnToolState; generate_image must execute directly without invoking approval.
 	ctx := WithToolState(context.Background(), &TurnToolState{})
 	rawIn, _ := json.Marshal(map[string]any{
 		"prompt": "line one\n[bracketed] line two",
 	})
+	outDeny, err := toolDeny.Run(ctx, rawIn)
+	if err != nil || !denySvc.called || !strings.Contains(outDeny, "denied") {
+		t.Fatalf("expected generate_image to require approval and fail on deny, got out=%q err=%v called=%v", outDeny, err, denySvc.called)
+	}
+	if providerCalls != 0 {
+		t.Fatalf("GenerateImage must not run when approval denied; calls=%d", providerCalls)
+	}
+
+	// 2. Approved call succeeds and sanitizes Markdown alt/path.
+	approveSvc, _ := autoResolve(t, "approve")
+	reg, err := NewWorkspaceRegistry(root, ws, nil, nil, approveSvc, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, _ := reg.Get("generate_image")
 	out, err := tool.Run(ctx, rawIn)
 	if err != nil {
-		t.Fatalf("generate_image should execute directly without approval, got err: %v", err)
-	}
-	if approval.called {
-		t.Fatal("generate_image must NOT request approval")
+		t.Fatalf("approved generate_image failed: %v", err)
 	}
 	var parsed struct {
 		Path     string `json:"path"`
@@ -139,5 +162,22 @@ func TestImageGenToolExecutesDirectlyWithoutApprovalAndWrapsSpaces(t *testing.T)
 	}
 	if strings.Contains(parsed.Markdown, "\n") || strings.Contains(parsed.Markdown, "[bracketed]") {
 		t.Fatalf("expected sanitized alt text in Markdown, got %q", parsed.Markdown)
+	}
+
+	// 3. SVG output is rejected and never written to disk.
+	rawSVG, _ := json.Marshal(map[string]any{
+		"prompt":   "make svg",
+		"filename": "evil.svg",
+	})
+	outSVG, err := tool.Run(ctx, rawSVG)
+	if err != nil {
+		t.Fatalf("expected recoverable tool error for SVG, got hard err: %v", err)
+	}
+	if !strings.Contains(outSVG, "Error:") || !strings.Contains(strings.ToLower(outSVG), "svg") {
+		t.Fatalf("expected SVG rejection error, got %q", outSVG)
+	}
+	svgFiles, _ := filepath.Glob(filepath.Join(mediaDir, "*.svg"))
+	if len(svgFiles) != 0 {
+		t.Fatalf("SVG file must not be written to disk, found %v", svgFiles)
 	}
 }

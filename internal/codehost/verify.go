@@ -40,9 +40,9 @@ func (s *Service) RunVerification(ctx context.Context, req RunVerificationReq, o
 		return codedb.VerificationRun{}, err
 	}
 
-	logDir := strings.TrimSpace(req.LogDir)
-	if logDir == "" {
-		logDir = s.logDir
+	logDir, err := s.resolveConfinedLogDir(req.LogDir, ws.Cwd)
+	if err != nil {
+		return codedb.VerificationRun{}, err
 	}
 
 	runID := codedb.GenerateID()
@@ -207,4 +207,84 @@ func (s *Service) BuildFixPrompt(ctx context.Context, runID string, selectedExce
 		CodeChangedDuringRun: run.CodeChangedDuringRun,
 	}
 	return codeverify.BuildFixPromptQuote(res, selectedExcerpt), nil
+}
+
+func (s *Service) resolveConfinedLogDir(rawLogDir, wsCwd string) (string, error) {
+	trimmed := strings.TrimSpace(rawLogDir)
+	if trimmed == "" {
+		return s.logDir, nil
+	}
+	if strings.ContainsRune(trimmed, 0) || strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+		return "", fmt.Errorf("codehost: invalid logDir %q", rawLogDir)
+	}
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		cleanedRel := filepath.Clean(candidate)
+		if !filepath.IsLocal(cleanedRel) {
+			return "", fmt.Errorf("codehost: logDir %q escapes workspace", rawLogDir)
+		}
+		if strings.TrimSpace(wsCwd) == "" {
+			return "", errors.New("codehost: workspace cwd is required for relative logDir")
+		}
+		candidate = filepath.Join(wsCwd, cleanedRel)
+	}
+	absTarget, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("codehost: resolve logDir %q: %w", rawLogDir, err)
+	}
+	realTarget, err := resolveExistingAncestorPath(absTarget)
+	if err != nil {
+		return "", fmt.Errorf("codehost: resolve logDir %q: %w", rawLogDir, err)
+	}
+	for _, root := range []string{wsCwd, s.dataDir, s.logDir} {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			continue
+		}
+		realRoot, err := resolveExistingAncestorPath(absRoot)
+		if err != nil {
+			continue
+		}
+		if isWithinOrEqualDir(realRoot, realTarget) {
+			return absTarget, nil
+		}
+	}
+	return "", fmt.Errorf("codehost: logDir %q must stay within workspace or app data directory", rawLogDir)
+}
+
+func resolveExistingAncestorPath(path string) (string, error) {
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(path), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isWithinOrEqualDir(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }

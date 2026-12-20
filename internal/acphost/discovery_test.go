@@ -135,6 +135,9 @@ func TestDetectAgentsPreferenceAndFallback(t *testing.T) {
 	for _, a := range got {
 		byID[a.ID] = a
 	}
+	if _, ok := byID["gemini"]; ok {
+		t.Fatal("removed engine gemini still present")
+	}
 	if _, ok := byID["gemini-cli"]; ok {
 		t.Fatal("removed engine gemini-cli still present")
 	}
@@ -150,7 +153,7 @@ func TestDetectAgentsPreferenceAndFallback(t *testing.T) {
 		{"antigravity", "Antigravity", "native-agy", []string{"acp"}},
 		{"omp", "Oh My Pi", "native-omp", []string{"acp"}},
 		{"pi", "Pi", "adapter-pi", nil},
-		{"codebuddy", "CodeBuddy", "native-codebuddy", []string{"--acp"}},
+		{"codebuddy", "WorkBuddy", "native-codebuddy", []string{"--acp"}},
 		{"opencode", "OpenCode", "native-opencode", []string{"acp"}},
 		{"kimi-cli", "Kimi Code", "native-kimi", []string{"acp"}},
 		{"copilot", "GitHub Copilot", "native-copilot", []string{"--acp"}},
@@ -189,8 +192,8 @@ func TestDetectAgentsSecondaryCandidates(t *testing.T) {
 	if a := byID["kimi-cli"]; !a.Available || a.Kind != "acp" || a.Label != "Kimi Code" || a.Path != "alt-kimi" || !reflect.DeepEqual(a.Args, []string{"acp"}) {
 		t.Fatalf("kimi-cli fallback = %#v", a)
 	}
-	if a := byID["copilot"]; !a.Available || a.Kind != "acp" || a.Path != "alt-copilot-ls" || !reflect.DeepEqual(a.Args, []string{"--acp"}) {
-		t.Fatalf("copilot fallback = %#v", a)
+	if a := byID["copilot"]; a.Available || !a.AdapterOrphaned || !a.ACPInstalled || a.ACPMode != ACPModeAdapter || a.ACPPath != "alt-copilot-ls" {
+		t.Fatalf("copilot adapter-only without CLI should be orphaned: %#v", a)
 	}
 	if a := byID["codebuddy"]; !a.Available || a.Kind != "acp" || a.Path != "alt-codebuddy" || !reflect.DeepEqual(a.Args, []string{"--acp"}) {
 		t.Fatalf("codebuddy fallback = %#v", a)
@@ -242,6 +245,7 @@ func TestDetectEngineMetadataVersionAndCanInstall(t *testing.T) {
 	}
 
 	service := newTestService(Deps{
+		DataDir: dir,
 		Discover: func(map[string]DetectedAgent) []DetectedAgent {
 			return []DetectedAgent{
 				{ID: "kimi-cli", Label: "Kimi Code", Kind: "interactive", Available: false},
@@ -344,7 +348,8 @@ func TestDetectAgentsProbeConcurrently(t *testing.T) {
 	done := make(chan []DetectedAgent, 1)
 	go func() {
 		done <- DetectAgents(func(name string) string {
-			if name == "npx" || name == "agy" {
+			switch name {
+			case "npx", "agy", "claude", "codex", "pi":
 				return name
 			}
 			return ""
@@ -641,5 +646,315 @@ func TestDetectDualModeAndPreserveTUIAcrossOverrides(t *testing.T) {
 	}
 	if !ov.SupportsACP || ov.ACPCommand == "" {
 		t.Fatalf("expected SupportsACP updated on resolved override, got %+v", ov)
+	}
+}
+
+func TestProbeEnvSanitized(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-leaked-openai")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-leaked-anthropic")
+	t.Setenv("TANGBAO_INTERNAL_SECRET", "tangbao-secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+
+	env := sanitizedProbeEnv(nil)
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{"OPENAI_API_KEY=", "ANTHROPIC_API_KEY=", "TANGBAO_INTERNAL_SECRET=", "AWS_SECRET_ACCESS_KEY=", "sk-leaked-openai"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("sanitizedProbeEnv leaked %q", forbidden)
+		}
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TANGBAO_PROBE_HELPER", "valid")
+	if !ProbeAgentACP(exe, []string{"-test.run=^TestAgentProbeHelper$"}, 2*time.Second) {
+		t.Fatal("ProbeAgentACP failed with sanitized environment")
+	}
+}
+
+func TestDeadQoderCNDispatcherStubAndVersionExit127(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows .cmd dispatcher stub test")
+	}
+	InvalidateLivenessCache()
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+	t.Setenv("QODERCN_CLI_BIN", "")
+
+	entryDir := filepath.Join(home, ".qoder-cn", "entry")
+	if err := os.MkdirAll(entryDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	stubCmd := filepath.Join(entryDir, "qodercn.cmd")
+	stubBody := "@echo off\r\nset \"DISPATCHER=%~dp0qodercn-dispatcher.ps1\"\r\npowershell.exe -NoProfile -File \"%DISPATCHER%\" -- %*\r\nexit /b %ERRORLEVEL%\r\n"
+	if err := os.WriteFile(stubCmd, []byte(stubBody), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entryDir, "qodercn-dispatcher.ps1"), []byte("# dispatcher\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Target qoderclicn.exe is missing -> must NOT be reported as available or self-updatable.
+	spec, ok := builtinEngineSpecByID("qodercn")
+	if !ok {
+		t.Fatal("missing qodercn spec")
+	}
+	agent := detectBuiltinSpec(spec, func(name string) string {
+		if name == "qodercn" {
+			return stubCmd
+		}
+		return ""
+	}, nil, false)
+	if agent.Available || agent.CLIInstalled || agent.ACPInstalled || agent.SupportsACP || agent.SupportsTUI {
+		t.Fatalf("dead qodercn.cmd stub unexpectedly reported available: %+v", agent)
+	}
+	if isQoderSelfUpdatable(EngineInfo{ID: "qodercn", Path: stubCmd}) {
+		t.Fatal("dead qodercn.cmd stub must not be reported as self-updatable")
+	}
+
+	// 2. Once qoderclicn.exe exists in sibling bin dir -> becomes live immediately (even without changing qodercn.cmd mtime).
+	binDir := filepath.Join(home, ".qoder-cn", "bin", "qoderclicn")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(binDir, "qoderclicn.exe")
+	if err := os.WriteFile(exePath, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	agentLive := detectBuiltinSpec(spec, func(name string) string {
+		if name == "qodercn" {
+			return stubCmd
+		}
+		return ""
+	}, nil, false)
+	if !agentLive.Available || !agentLive.CLIInstalled || !agentLive.ACPInstalled || agentLive.ACPMode != ACPModeBuiltin {
+		t.Fatalf("live qodercn.cmd dispatcher should be available: %+v", agentLive)
+	}
+	if !isQoderSelfUpdatable(EngineInfo{ID: "qodercn", Path: stubCmd}) {
+		t.Fatal("live qodercn.cmd stub should be self-updatable")
+	}
+	paths, err := qoderRemovalPaths("qodercn", stubCmd)
+	if err != nil || len(paths) < 3 {
+		t.Fatalf("qoderRemovalPaths = %v, %v", paths, err)
+	}
+
+	// 3. Generic qodercn.cmd wrapper that exits 127 on --version -> not live.
+	deadDir := t.TempDir()
+	deadCmd := filepath.Join(deadDir, "qodercn.cmd")
+	if err := os.WriteFile(deadCmd, []byte("@echo off\r\necho QoderCN CLI is not installed 1>&2\r\nexit /b 127\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	InvalidateLivenessCache()
+	agentExit127 := detectBuiltinSpec(spec, func(name string) string {
+		if name == "qodercn" {
+			return deadCmd
+		}
+		return ""
+	}, nil, false)
+	if agentExit127.Available {
+		t.Fatalf("qodercn.cmd exiting 127 unexpectedly reported available: %+v", agentExit127)
+	}
+
+	// 4. Dead npm cmd-shim whose node_modules target is missing -> not live.
+	npmDir := t.TempDir()
+	deadNpm := filepath.Join(npmDir, "pi-acp.cmd")
+	if err := os.WriteFile(deadNpm, []byte("@ECHO off\r\nSET dp0=%~dp0\r\n\"%_prog%\" \"%dp0%\\node_modules\\pi-acp\\dist\\index.js\" %*\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if isExecutableLive(deadNpm) {
+		t.Fatal("dead npm shim pointing to missing node_modules script must not be live")
+	}
+}
+
+func TestOrphanedPiAdapterAndTwoLayerVersions(t *testing.T) {
+	npmDir := t.TempDir()
+	adapterPkgDir := filepath.Join(npmDir, "node_modules", "pi-acp")
+	if err := os.MkdirAll(adapterPkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adapterPkgDir, "package.json"), []byte(`{"name":"pi-acp","version":"0.0.35"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	adapterCmd := filepath.Join(npmDir, "pi-acp.cmd")
+	if runtime.GOOS != "windows" {
+		adapterCmd = filepath.Join(npmDir, "pi-acp")
+	}
+	if err := os.WriteFile(adapterCmd, []byte("\"%dp0%\\node_modules\\pi-acp\\dist\\index.js\" %*\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, ok := builtinEngineSpecByID("pi")
+	if !ok {
+		t.Fatal("missing pi spec")
+	}
+
+	// 1. Only pi-acp exists (pi CLI uninstalled) -> AdapterOrphaned=true, Available=false, never conflate Version.
+	orphaned := detectBuiltinSpec(spec, func(name string) string {
+		if name == "pi-acp" {
+			return adapterCmd
+		}
+		return ""
+	}, nil, true)
+	if orphaned.Available || orphaned.SupportsACP || orphaned.CLIInstalled || !orphaned.AdapterOrphaned || !orphaned.ACPInstalled || orphaned.ACPMode != ACPModeAdapter {
+		t.Fatalf("expected orphaned pi-acp without pi CLI, got %+v", orphaned)
+	}
+	if runtime.GOOS == "windows" && orphaned.ACPVersion != "0.0.35" {
+		t.Fatalf("expected ACPVersion=0.0.35, got %q", orphaned.ACPVersion)
+	}
+	if orphaned.Version != "" {
+		t.Fatalf("must not conflate adapter version into legacy Version when CLI is absent: %q", orphaned.Version)
+	}
+	info := engineFromDetection(orphaned)
+	if !info.CanInstall {
+		t.Fatalf("orphaned pi-acp (AdapterOnly) should allow installing missing CLI package: %+v", info)
+	}
+	if info.LayerState() != EngineLayerAdapterOnly {
+		t.Fatalf("expected LayerState=adapter-only, got %q", info.LayerState())
+	}
+	if missing := engineMissingInstallPackages(info); !reflect.DeepEqual(missing, []string{"@earendil-works/pi-coding-agent"}) {
+		t.Fatalf("expected missing install package [@earendil-works/pi-coding-agent], got %v", missing)
+	}
+
+	// 2. Both pi CLI (1.4.2) and pi-acp (0.0.35) exist -> Available=true, distinct CLI and ACP versions.
+	cliPkgDir := filepath.Join(npmDir, "node_modules", "@earendil-works", "pi-coding-agent")
+	cliBinDir := filepath.Join(cliPkgDir, "bin")
+	if err := os.MkdirAll(cliBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliPkgDir, "package.json"), []byte(`{"name":"@earendil-works/pi-coding-agent","version":"1.4.2"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cliBinDir, "pi.js"), []byte("console.log('1.4.2');\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cliCmd := filepath.Join(npmDir, "pi.cmd")
+	if runtime.GOOS != "windows" {
+		cliCmd = filepath.Join(npmDir, "pi")
+	}
+	if err := os.WriteFile(cliCmd, []byte("@ECHO off\r\nSET dp0=%~dp0\r\n\"%_prog%\" \"%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\bin\\pi.js\" %*\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	both := detectBuiltinSpec(spec, func(name string) string {
+		switch name {
+		case "pi":
+			return cliCmd
+		case "pi-acp":
+			return adapterCmd
+		}
+		return ""
+	}, nil, true)
+	if !both.Available || !both.CLIInstalled || !both.ACPInstalled || !both.SupportsACP || !both.SupportsTUI || both.AdapterOrphaned || both.ACPMode != ACPModeAdapter {
+		t.Fatalf("expected healthy two-layer pi, got %+v", both)
+	}
+	if runtime.GOOS == "windows" {
+		if both.CLIVersion != "1.4.2" || both.ACPVersion != "0.0.35" || both.Version != "1.4.2" {
+			t.Fatalf("expected distinct CLIVersion=1.4.2 ACPVersion=0.0.35 Version=1.4.2, got cli=%q acp=%q ver=%q", both.CLIVersion, both.ACPVersion, both.Version)
+		}
+	}
+}
+
+func TestStaleDisabledOnlyOverridesAutoPrunedOnUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	// Seed builtin_acp_overrides.json with:
+	// - pi: disabled-only (unavailable -> must be auto-pruned)
+	// - qodercn: disabled + custom env (unavailable -> must be preserved because it has a launch override)
+	// - codex: disabled-only (available -> must be preserved)
+	seed := []BuiltinEngineOverride{
+		{ID: "pi", Disabled: true},
+		{ID: "qodercn", Disabled: true, Env: map[string]string{"FOO": "bar"}},
+		{ID: "codex", Disabled: true},
+	}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, BuiltinOverridesFilename), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestService(Deps{
+		DataDir: dir,
+		Discover: func(map[string]DetectedAgent) []DetectedAgent {
+			return []DetectedAgent{
+				{ID: "pi", Label: "Pi", Available: false},
+				{ID: "qodercn", Label: "QoderCN", Available: false},
+				{ID: "codex", Label: "Codex", Kind: "acp", Available: true, SupportsACP: true, Path: "codex-acp", Command: "codex-acp"},
+			}
+		},
+	})
+	defer svc.Close()
+
+	all := svc.DetectAll()
+	byID := make(map[string]EngineInfo, len(all))
+	for _, e := range all {
+		byID[e.ID] = e
+	}
+	if !byID["pi"].Enabled {
+		t.Fatalf("stale disabled-only pi override should be auto-pruned, got %+v", byID["pi"])
+	}
+	if byID["qodercn"].Enabled || !byID["qodercn"].HasOverride {
+		t.Fatalf("disabled qodercn override with env should be preserved, got %+v", byID["qodercn"])
+	}
+	if byID["codex"].Enabled {
+		t.Fatalf("disabled codex override while available should be preserved, got %+v", byID["codex"])
+	}
+	if _, ok, _ := svc.GetBuiltinOverride("pi"); ok {
+		t.Fatal("pi override should have been removed from persisted overrides")
+	}
+}
+
+func TestReadVersionFromNodeShimFormats(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. pnpm global store layout with .ps1 shim referencing $PSScriptRoot/global/5/.pnpm/...
+	pnpmPkgDir := filepath.Join(dir, "pnpm", "global", "5", ".pnpm", "@openai+codex@0.42.1", "node_modules", "@openai", "codex")
+	pnpmBinDir := filepath.Join(pnpmPkgDir, "bin")
+	if err := os.MkdirAll(pnpmBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pnpmPkgDir, "package.json"), []byte(`{"name":"@openai/codex","version":"0.42.1"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pnpmBinDir, "codex.js"), []byte("console.log('ok')\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ps1Shim := filepath.Join(dir, "pnpm", "codex.ps1")
+	if err := os.WriteFile(ps1Shim, []byte(`& node "$PSScriptRoot/global/5/.pnpm/@openai+codex@0.42.1/node_modules/@openai/codex/bin/codex.js" $args`+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if v := readVersionFromNodeShim(ps1Shim); v != "0.42.1" {
+		t.Fatalf("pnpm .ps1 shim version = %q, want 0.42.1", v)
+	}
+
+	// 2. POSIX prefix/bin/<cmd> shell wrapper pointing into ../lib/node_modules/<pkg>
+	prefixDir := filepath.Join(dir, "prefix")
+	binDir := filepath.Join(prefixDir, "bin")
+	pkgDir := filepath.Join(prefixDir, "lib", "node_modules", "@agentclientprotocol", "claude-agent-acp")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"@agentclientprotocol/claude-agent-acp","version":"0.19.3"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if v := readVersionFromShimText(binDir, `exec node "$basedir/../lib/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js" "$@"`); v != "0.19.3" {
+		t.Fatalf("POSIX lib/node_modules shim version = %q, want 0.19.3", v)
+	}
+
+	// 3. Verify manifestVersionCheckCLIs covers every manifest TUI binary and excludes stdin-only adapters.
+	for _, e := range builtinManifest {
+		for _, tui := range e.TUI {
+			if !isKnownVersionCheckCLI(tui) {
+				t.Errorf("manifest TUI binary %q (%s) missing from isKnownVersionCheckCLI", tui, e.ID)
+			}
+		}
+		if e.AdapterPackage != nil && isKnownVersionCheckCLI(e.AdapterPackage.Bin) {
+			t.Errorf("stdin-only ACP adapter %q (%s) must not be in isKnownVersionCheckCLI", e.AdapterPackage.Bin, e.ID)
+		}
 	}
 }

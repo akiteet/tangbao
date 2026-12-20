@@ -113,9 +113,9 @@ func (s *Service) DispatchAsideMessage(tabID string, input agent.Message, emit f
 		session.mu.Unlock()
 		return ErrTurnNotAccepting
 	}
-	baozi := session.baozi
-	if baozi == "" {
-		baozi = "tangma"
+	companion := session.companion
+	if companion == "" {
+		companion = "tangma"
 	}
 	kind := events.SessionKindMain
 	if strings.HasPrefix(session.chat, "side-") {
@@ -130,7 +130,7 @@ func (s *Service) DispatchAsideMessage(tabID string, input agent.Message, emit f
 		ev := events.Runtime(payload)
 		ev.SessionID = tabID
 		ev.RunID = asideRunID
-		ev.BaoziID = baozi
+		ev.CompanionID = companion
 		ev.SessionKind = kind
 		ev.Lane = events.LaneReflex
 		ev.ReplyToMsgID = userMsgID

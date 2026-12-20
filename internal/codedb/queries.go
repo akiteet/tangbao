@@ -109,7 +109,7 @@ ON CONFLICT(root_path) DO UPDATE SET
 			return execErr
 		}
 		row := tx.QueryRowContext(ctx, `
-SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at
+SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at, badge_text, badge_color
 FROM projects WHERE root_path = ?`, p.RootPath)
 		return scanProject(row, &out)
 	})
@@ -117,7 +117,7 @@ FROM projects WHERE root_path = ?`, p.RootPath)
 }
 
 func scanProject(scanner interface{ Scan(...any) error }, p *Project) error {
-	if err := scanner.Scan(&p.ID, &p.RootPath, &p.Name, &p.VerifyCommandsJSON, &p.LastOpenedAt, &p.CreatedAt); err != nil {
+	if err := scanner.Scan(&p.ID, &p.RootPath, &p.Name, &p.VerifyCommandsJSON, &p.LastOpenedAt, &p.CreatedAt, &p.BadgeText, &p.BadgeColor); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -130,7 +130,7 @@ func scanProject(scanner interface{ Scan(...any) error }, p *Project) error {
 func (d *DB) GetProject(ctx context.Context, id string) (Project, error) {
 	var p Project
 	row := d.db.QueryRowContext(ctx, `
-SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at
+SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at, badge_text, badge_color
 FROM projects WHERE id = ?`, id)
 	err := scanProject(row, &p)
 	return p, err
@@ -139,7 +139,7 @@ FROM projects WHERE id = ?`, id)
 func (d *DB) GetProjectByRootPath(ctx context.Context, rootPath string) (Project, error) {
 	var p Project
 	row := d.db.QueryRowContext(ctx, `
-SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at
+SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at, badge_text, badge_color
 FROM projects WHERE root_path = ?`, cleanPath(rootPath))
 	err := scanProject(row, &p)
 	return p, err
@@ -147,7 +147,7 @@ FROM projects WHERE root_path = ?`, cleanPath(rootPath))
 
 func (d *DB) ListProjects(ctx context.Context) ([]Project, error) {
 	rows, err := d.db.QueryContext(ctx, `
-SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at
+SELECT id, root_path, name, verify_commands_json, last_opened_at, created_at, badge_text, badge_color
 FROM projects ORDER BY last_opened_at DESC, created_at DESC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -175,6 +175,30 @@ func (d *DB) SaveProjectVerifyCommands(ctx context.Context, projectID string, co
 	res, err := d.db.ExecContext(ctx,
 		"UPDATE projects SET verify_commands_json = ? WHERE id = ?",
 		string(raw), projectID,
+	)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateProjectDisplay persists the project's sidebar monogram text and color.
+// Empty values restore the automatic defaults derived by the UI.
+func (d *DB) UpdateProjectDisplay(ctx context.Context, projectID, badgeText, badgeColor string) error {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return errors.New("codedb: project id is required")
+	}
+	res, err := d.db.ExecContext(ctx,
+		"UPDATE projects SET badge_text = ?, badge_color = ? WHERE id = ?",
+		strings.TrimSpace(badgeText), strings.TrimSpace(badgeColor), projectID,
 	)
 	if err != nil {
 		return err

@@ -9,15 +9,15 @@ import (
 )
 
 // ExportZIP streams the recognized text files using paths relative to the
-// memory root. An empty baozi exports USER.md and every Baozi.
-func (e *Engine) ExportZIP(w io.Writer, baozi string) (result error) {
+// memory root. An empty companion exports USER.md and every Companion.
+func (e *Engine) ExportZIP(w io.Writer, companion string) (result error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if baozi != "" {
-		if !validSlug(baozi) {
-			return fmt.Errorf("invalid Baozi slug %q", baozi)
+	if companion != "" {
+		if !validSlug(companion) {
+			return fmt.Errorf("invalid Companion slug %q", companion)
 		}
-		dir := filepath.Join("baozis", baozi)
+		dir := filepath.Join("companions", companion)
 		if _, err := e.confinedPath(dir); err != nil {
 			return err
 		}
@@ -26,10 +26,10 @@ func (e *Engine) ExportZIP(w io.Writer, baozi string) (result error) {
 			return err
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("Baozi %q is not a directory", baozi)
+			return fmt.Errorf("Companion %q is not a directory", companion)
 		}
 	}
-	paths, err := e.memoryFiles(baozi, true)
+	paths, err := e.memoryFiles(companion, true)
 	if err != nil {
 		return err
 	}

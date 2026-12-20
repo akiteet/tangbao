@@ -4,7 +4,7 @@
 .qoder/
 .ref/
 .tmp-harness/
-/build/*
+build/
 fixture_cert.go
 mygo-update.key
 node_modules/
@@ -15,8 +15,6 @@ ui/diag*.mjs
 ui/probe.mjs
 artifacts/
 .mygo/
-sidecar/bundle/
-sidecar/tangma/dist/
 # Go 第三方依赖目录：不再使用 vendor，依赖走模块缓存；
 # github.com/egoist/mygo 的本地补丁维护在 third_party/mygo（go.mod replace）。
 vendor/
@@ -29,4 +27,6 @@ R2-FINAL-REPORT.md
 docs/ade-research-*/
 docs/*-comparison-*.md
 docs/*-plan-final.md
-!/build/assets/
+
+# 本地媒体导出工作目录
+outputs/

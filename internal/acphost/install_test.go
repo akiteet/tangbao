@@ -9,7 +9,7 @@ import (
 )
 
 func TestEngineInstallRejectsUnlistedID(t *testing.T) {
-	for _, id := range []string{"", "gemini-cli", "qwen-code", "antigravity", "@zed-industries/codex-acp", "codex;echo unsafe"} {
+	for _, id := range []string{"", "gemini", "gemini-cli", "qwen-code", "antigravity", "@zed-industries/codex-acp", "codex;echo unsafe"} {
 		if _, err := (&Service{}).Install(id); err == nil {
 			t.Fatalf("Install(%q) accepted an unlisted engine", id)
 		}
@@ -42,20 +42,125 @@ func TestEngineInstallNpmShim(t *testing.T) {
 	dir := t.TempDir()
 	name, script := "npm", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
 	if runtime.GOOS == "windows" {
-		name, script = "npm.cmd", "@echo off\r\necho %1\r\necho %2\r\necho %3\r\n"
+		name, script = "npm.cmd", "@echo off\r\nfor %%A in (%*) do echo %%A\r\n"
 	}
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	for id, pkg := range engineInstallPackages {
-		result, err := (&Service{}).Install(id)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("LOCALAPPDATA", dir)
+	t.Setenv("NPM_CONFIG_PREFIX", "")
+	t.Setenv("BUN_INSTALL", "")
+	t.Setenv("BUN_INSTALL_BIN", "")
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("HOME", dir)
+
+	for id := range engineInstallPackages {
+		wantPkgs := engineDefaultInstallPackages(id)
+		wantArgs := packageInstallArgsForMany("npm", wantPkgs)
+		svc := newTestService(Deps{
+			DataDir: t.TempDir(),
+			Discover: func(map[string]DetectedAgent) []DetectedAgent {
+				return []DetectedAgent{{ID: id, Label: builtinEngineLabel(id), Available: false}}
+			},
+		})
+		result, err := svc.Install(id)
+		_ = svc.Close()
 		if err != nil {
 			t.Fatalf("Install(%q): %v", id, err)
 		}
-		if got := strings.Fields(result.Output); len(got) != 3 || got[0] != "install" || got[1] != "-g" || got[2] != pkg+"@latest" {
-			t.Fatalf("Install(%q) arguments = %q", id, result.Output)
+		got := strings.Fields(result.Output)
+		if len(got) != len(wantArgs) {
+			t.Fatalf("Install(%q) arguments = %v, want %v", id, got, wantArgs)
 		}
+		for i := range wantArgs {
+			if got[i] != wantArgs[i] {
+				t.Fatalf("Install(%q) arg[%d] = %q, want %q (all=%v)", id, i, got[i], wantArgs[i], got)
+			}
+		}
+	}
+}
+
+func TestTwoLayerInstallMissingAdapterOnlyAndCLIOnly(t *testing.T) {
+	dir := t.TempDir()
+	name, script := "npm", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"
+	if runtime.GOOS == "windows" {
+		name, script = "npm.cmd", "@echo off\r\nfor %%A in (%*) do echo %%A\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("BUN_INSTALL", "")
+	t.Setenv("BUN_INSTALL_BIN", "")
+
+	cases := []struct {
+		name     string
+		detected DetectedAgent
+		wantArgs []string
+	}{
+		{
+			name:     "claude-code missing installs both CLI and ACP adapter",
+			detected: DetectedAgent{ID: "claude-code", Label: "Claude Code", ACPMode: ACPModeAdapter},
+			wantArgs: []string{"install", "-g", "@anthropic-ai/claude-code@latest", "@agentclientprotocol/claude-agent-acp@latest"},
+		},
+		{
+			name: "claude-code adapter-only installs missing CLI",
+			detected: DetectedAgent{
+				ID: "claude-code", Label: "Claude Code",
+				ACPMode: ACPModeAdapter, ACPInstalled: true, ACPPath: "claude-agent-acp", AdapterOrphaned: true,
+			},
+			wantArgs: []string{"install", "-g", "@anthropic-ai/claude-code@latest"},
+		},
+		{
+			name: "claude-code cli-only installs missing ACP adapter",
+			detected: DetectedAgent{
+				ID: "claude-code", Label: "Claude Code",
+				Available: true, Kind: "interactive",
+				CLIInstalled: true, SupportsTUI: true, CLIPath: "claude", ACPMode: ACPModeAdapter,
+			},
+			wantArgs: []string{"install", "-g", "@agentclientprotocol/claude-agent-acp@latest"},
+		},
+		{
+			name:     "codex missing installs both CLI and ACP adapter",
+			detected: DetectedAgent{ID: "codex", Label: "Codex", ACPMode: ACPModeAdapter},
+			wantArgs: []string{"install", "-g", "@openai/codex@latest", "@agentclientprotocol/codex-acp@latest"},
+		},
+		{
+			name: "copilot adapter-only installs @github/copilot",
+			detected: DetectedAgent{
+				ID: "copilot", Label: "GitHub Copilot",
+				ACPMode: ACPModeAdapter, ACPInstalled: true, ACPPath: "copilot-language-server", AdapterOrphaned: true,
+			},
+			wantArgs: []string{"install", "-g", "@github/copilot@latest"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService(Deps{
+				DataDir: t.TempDir(),
+				Discover: func(map[string]DetectedAgent) []DetectedAgent {
+					return []DetectedAgent{tc.detected}
+				},
+			})
+			defer svc.Close()
+			res, err := svc.Install(tc.detected.ID)
+			if err != nil {
+				t.Fatalf("Install(%q): %v", tc.detected.ID, err)
+			}
+			got := strings.Fields(res.Output)
+			if len(got) != len(tc.wantArgs) {
+				t.Fatalf("got args %v, want %v", got, tc.wantArgs)
+			}
+			for i := range tc.wantArgs {
+				if got[i] != tc.wantArgs[i] {
+					t.Fatalf("arg[%d] = %q, want %q (all=%v)", i, got[i], tc.wantArgs[i], got)
+				}
+			}
+		})
 	}
 }
 
@@ -91,29 +196,20 @@ func TestEnginePackageScopeClassification(t *testing.T) {
 	}
 }
 
-func TestParseSemverSlashPrefixedAndGeminiAndPackageMigration(t *testing.T) {
+func TestParseSemverSlashPrefixedAndPackageMigration(t *testing.T) {
 	for input, want := range map[string]string{
-		"omp/19.4.9":                  "19.4.9",
-		"omp/v19.4.9":                 "19.4.9",
-		"cli/2.1.0-beta.1+build.42":   "2.1.0-beta.1+build.42",
-		"v1.2.3":                      "1.2.3",
-		"2026/12/08":                  "",
-		"no version here":             "",
+		"omp/19.4.9":                "19.4.9",
+		"omp/v19.4.9":               "19.4.9",
+		"cli/2.1.0-beta.1+build.42": "2.1.0-beta.1+build.42",
+		"v1.2.3":                    "1.2.3",
+		"2026/12/08":                "",
+		"no version here":           "",
 	} {
 		if got := parseSemver(input); got != want {
 			t.Errorf("parseSemver(%q) = %q, want %q", input, got, want)
 		}
 	}
 
-	if got := engineInstallPackages["gemini"]; got != "@google/gemini-cli" {
-		t.Fatalf("engineInstallPackages[gemini] = %q, want @google/gemini-cli", got)
-	}
-	if got := packageExecutableNames["@google/gemini-cli"]; got != "gemini" {
-		t.Fatalf("packageExecutableNames[@google/gemini-cli] = %q, want gemini", got)
-	}
-	if got := packageACPArgs["@google/gemini-cli"]; len(got) != 1 || got[0] != "--acp" {
-		t.Fatalf("packageACPArgs[@google/gemini-cli] = %#v, want [--acp]", got)
-	}
 	if got := engineInstallPackages["copilot"]; got != "@github/copilot" {
 		t.Fatalf("engineInstallPackages[copilot] = %q, want @github/copilot", got)
 	}
@@ -209,5 +305,26 @@ func TestOmpSelfUpdateParseCheckAndUpdate(t *testing.T) {
 	res, err := svc.Install(`{"id":"omp","action":"update"}`)
 	if err != nil || !strings.Contains(res.Output, "19.5.0") {
 		t.Fatalf("Install(update omp) = %+v, %v", res, err)
+	}
+}
+
+func TestPackageInstallArgsNoBunTrust(t *testing.T) {
+	for _, tc := range []struct {
+		installed string
+		target    string
+	}{
+		{"@opencode/cli", "@opencode/cli"},
+		{"opencode-ai", "@opencode/cli"},
+		{"@agentclientprotocol/codex-acp", "@agentclientprotocol/codex-acp"},
+	} {
+		args := packageInstallArgs("bun", tc.installed, tc.target)
+		for _, a := range args {
+			if a == "--trust" {
+				t.Fatalf("packageInstallArgs(bun, %q, %q) unexpectedly included --trust: %v", tc.installed, tc.target, args)
+			}
+		}
+		if len(args) != 3 || args[0] != "add" || args[1] != "-g" {
+			t.Fatalf("unexpected bun install args: %v", args)
+		}
 	}
 }

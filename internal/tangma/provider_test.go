@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"tangbao/agent"
+	"tangbao/agent/dialect"
 )
 
 func TestProviderCacheKeyAndToolOrder(t *testing.T) {
@@ -302,5 +303,79 @@ func TestCacheTelemetryDistinguishesOmittedReadCountFromZero(t *testing.T) {
 				t.Fatalf("usage=%+v err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestProviderMessagesThinkingBlockEndToEndRoundTrip(t *testing.T) {
+	var round2Body map[string]any
+	callNum := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callNum++
+		if callNum == 2 {
+			_ = json.NewDecoder(r.Body).Decode(&round2Body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if callNum == 1 {
+			fmt.Fprint(w,
+				"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n"+
+					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"+
+					"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"let me check\"}}\n\n"+
+					"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_e2e_1\"}}\n\n"+
+					"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+					"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_e2e\",\"name\":\"echo\"}}\n\n"+
+					"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n"+
+					"data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"+
+					"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":20}}\n\n"+
+					"data: {\"type\":\"message_stop\"}\n\n")
+			return
+		}
+		fmt.Fprint(w,
+			"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":60,\"output_tokens\":1}}}\n\n"+
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"all good\"}}\n\n"+
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n"+
+				"data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer server.Close()
+
+	p := &Provider{
+		Kind:            "messages",
+		BaseURL:         server.URL,
+		ApiKey:          "k",
+		Model:           "claude-haiku-5-5",
+		ReasoningEffort: "medium",
+		HttpTransport:   func() http.RoundTripper { return http.DefaultTransport },
+	}
+	var gotBlocks []dialect.ThinkingBlock
+	calls, err := p.Complete(context.Background(), []agent.Message{{Role: "user", Content: "check"}}, nil, func(f agent.Frame) error {
+		if f.Type == agent.FrameThinkingBlock && f.ThinkingBlock != nil {
+			gotBlocks = append(gotBlocks, *f.ThinkingBlock)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Round 1 Complete: %v", err)
+	}
+	if len(calls) != 1 || len(gotBlocks) != 1 || gotBlocks[0].Signature != "sig_e2e_1" || gotBlocks[0].Thinking != "let me check" {
+		t.Fatalf("Round 1 calls=%+v blocks=%+v", calls, gotBlocks)
+	}
+
+	// Round 2 replays captured ThinkingBlocks and keeps Anthropic thinking enabled.
+	_, err = p.Complete(context.Background(), []agent.Message{
+		{Role: "user", Content: "check"},
+		{Role: "assistant", ThinkingBlocks: gotBlocks, ToolCalls: calls},
+		{Role: "tool", ToolCallID: "toolu_e2e", ToolName: "echo", Content: "ok"},
+	}, nil, func(agent.Frame) error { return nil })
+	if err != nil {
+		t.Fatalf("Round 2 Complete: %v", err)
+	}
+	if round2Body["thinking"] == nil {
+		t.Fatalf("Round 2 unexpectedly dropped thinking: %+v", round2Body)
+	}
+	msgs := round2Body["messages"].([]any)
+	asstBlocks := msgs[1].(map[string]any)["content"].([]any)
+	first := asstBlocks[0].(map[string]any)
+	if first["type"] != "thinking" || first["signature"] != "sig_e2e_1" || first["thinking"] != "let me check" {
+		t.Fatalf("Round 2 assistant first block = %+v, want unmodified thinking block", first)
 	}
 }

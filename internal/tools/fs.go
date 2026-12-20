@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -40,15 +41,23 @@ func (t deleteTool) Run(ctx context.Context, input json.RawMessage) (string, err
 	if err != nil {
 		return "", err
 	}
-	if t.isWorkspaceRoot(path) { return "", errors.New("cannot delete a workspace root") }
-	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "delete", Path: req.Path})); !ok {
+	if t.isWorkspaceRoot(path) {
+		return "", errors.New("cannot delete a workspace root")
+	}
+	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "delete", Path: req.Path, Recursive: req.Recursive})); !ok {
 		return msg, err
 	}
 	release, err := t.workspace.Writes.acquire(ctx, t.root)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer release()
-	if path, err = t.confinedPath(req.Path); err != nil { return "", err }
-	if t.isWorkspaceRoot(path) { return "", errors.New("cannot delete a workspace root") }
+	if path, err = t.confinedPath(req.Path); err != nil {
+		return "", err
+	}
+	if t.isWorkspaceRoot(path) {
+		return "", errors.New("cannot delete a workspace root")
+	}
 	if req.Recursive {
 		err = os.RemoveAll(path)
 	} else {
@@ -85,22 +94,31 @@ func (t moveTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	if t.isWorkspaceRoot(from) || t.isWorkspaceRoot(to) { return "", errors.New("cannot move a workspace root") }
+	if t.isWorkspaceRoot(from) || t.isWorkspaceRoot(to) {
+		return "", errors.New("cannot move a workspace root")
+	}
 	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "move", Path: req.From, Command: req.To, Destination: req.To})); !ok {
 		return msg, err
 	}
 	release, err := t.workspace.Writes.acquire(ctx, t.root)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer release()
-	if from, err = t.confinedPath(req.From); err != nil { return "", err }
-	if to, err = t.confinedPath(req.To); err != nil { return "", err }
-	if t.isWorkspaceRoot(from) || t.isWorkspaceRoot(to) { return "", errors.New("cannot move a workspace root") }
+	if from, err = t.confinedPath(req.From); err != nil {
+		return "", err
+	}
+	if to, err = t.confinedPath(req.To); err != nil {
+		return "", err
+	}
+	if t.isWorkspaceRoot(from) || t.isWorkspaceRoot(to) {
+		return "", errors.New("cannot move a workspace root")
+	}
 	if err := os.Rename(from, to); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("moved %s to %s", req.From, req.To), nil
 }
-
 
 // readTool reads a UTF-8 text file from the project.
 type readTool struct{ goToolRoot }
@@ -125,10 +143,11 @@ func (t readTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "read", Path: req.Path})); !allowed {
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "read", Path: req.Path})); !allowed {
 			return msg, err
 		}
- }
+	}
 	if req.Offset == nil && req.Limit == 0 {
 		return t.files.ReadFileText(path)
 	}
@@ -152,33 +171,88 @@ func (t readTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	if offset > info.Size() {
+	if info.IsDir() {
+		return "", errors.New("path is a directory")
+	}
+	size := info.Size()
+	if offset > size {
 		return "", errors.New("offset exceeds file length")
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
+	if offset > 0 {
+		if err := validateUTF8Prefix(f, 8192); err != nil {
+			return "", err
+		}
+	}
+	back := min(offset, int64(utf8.UTFMax-1))
+	probeStart := offset - back
+	if _, err := f.Seek(probeStart, io.SeekStart); err != nil {
 		return "", err
 	}
-	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
+	want := back + int64(limit) + int64(utf8.UTFMax)
+	if remaining := size - probeStart; want > remaining {
+		want = remaining
+	}
+	buf := make([]byte, want)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	buf = buf[:n]
+	relStart := int(offset - probeStart)
+	for relStart > 0 && relStart < len(buf) && !utf8.RuneStart(buf[relStart]) {
+		relStart--
+	}
+	relEnd := relStart + limit
+	if relEnd > len(buf) {
+		relEnd = len(buf)
+	}
+	for relEnd < len(buf) && !utf8.RuneStart(buf[relEnd]) {
+		relEnd++
+	}
+	chunk := buf[relStart:relEnd]
+	if !utf8.Valid(chunk) || bytes.IndexByte(chunk, 0) >= 0 {
 		return "", errors.New("file is not UTF-8 text")
 	}
-	start := int(offset)
-	for start > 0 && start < len(data) && !utf8.RuneStart(data[start]) {
-		start--
-	}
-	end := start + limit
-	if end > len(data) {
-		end = len(data)
-	}
-	for end < len(data) && !utf8.RuneStart(data[end]) {
-		end++
-	}
-	result := map[string]any{"path": path, "output": string(data[start:end]), "totalBytes": info.Size()}
-	if end < len(data) {
-		result["nextOffset"] = end
+	result := map[string]any{"path": path, "output": string(chunk), "totalBytes": size}
+	nextOffset := probeStart + int64(relEnd)
+	if nextOffset < size {
+		result["nextOffset"] = nextOffset
 	}
 	b, err := json.Marshal(result)
 	return string(b), err
+}
+
+func validateUTF8Prefix(f *os.File, maxBytes int64) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	head := make([]byte, maxBytes)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	head = head[:n]
+	if bytes.IndexByte(head, 0) >= 0 {
+		return errors.New("file is not UTF-8 text")
+	}
+	trim := len(head)
+	if n == int(maxBytes) && len(head) > 0 {
+		start := max(0, len(head)-utf8.UTFMax)
+		lastRune := -1
+		for i := len(head) - 1; i >= start; i-- {
+			if utf8.RuneStart(head[i]) {
+				lastRune = i
+				break
+			}
+		}
+		if lastRune >= 0 && !utf8.FullRune(head[lastRune:]) {
+			trim = lastRune
+		}
+	}
+	if !utf8.Valid(head[:trim]) {
+		return errors.New("file is not UTF-8 text")
+	}
+	return nil
 }
 
 // writeTool writes UTF-8 text to a project file, creating parent directories.
@@ -190,8 +264,13 @@ func (t writeTool) LedgerFile(input json.RawMessage) (string, string) {
 		Content string `json:"content"`
 		Append  bool   `json:"append"`
 	}
-	if json.Unmarshal(input, &req) != nil { return "", "" }
-	path, err := t.confinedPath(req.Path); if err != nil { return "", "" }
+	if json.Unmarshal(input, &req) != nil {
+		return "", ""
+	}
+	path, err := t.confinedPath(req.Path)
+	if err != nil {
+		return "", ""
+	}
 	if req.Append {
 		return path, ""
 	}
@@ -308,10 +387,11 @@ func (t listTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "list", Path: dir})); !allowed {
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "list", Path: dir})); !allowed {
 			return msg, err
 		}
- }
+	}
 	entries, err := t.files.ListDir(path)
 	if err != nil {
 		return "", err
@@ -419,10 +499,11 @@ func (t grepTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "grep", Path: path, Command: req.Pattern})); !allowed {
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "grep", Path: path, Command: req.Pattern})); !allowed {
 			return msg, err
 		}
- }
+	}
 	output := make([]string, 0, 501)
 	seen := 0
 	err = searchWalk(ctx, root, func(path string, entry fs.DirEntry) error {
@@ -449,55 +530,7 @@ func (t grepTool) Run(ctx context.Context, input json.RawMessage) (string, error
 				return nil
 			}
 		}
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-		var lines []string
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 4096), 4*1024*1024)
-		for scanner.Scan() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			line := scanner.Text()
-			if strings.ContainsRune(line, 0) {
-				return nil
-			}
-			lines = append(lines, line)
-		}
-		if err := scanner.Err(); err != nil {
-			return err
-		}
-		selected := make([]bool, len(lines))
-		for i, line := range lines {
-			if re.MatchString(line) {
-				start := i - req.Context
-				if start < 0 {
-					start = 0
-				}
-				end := i + req.Context
-				if end < i || end >= len(lines) {
-					end = len(lines) - 1
-				}
-				for j := start; j <= end; j++ {
-					selected[j] = true
-				}
-			}
-		}
-		for i, line := range lines {
-			if selected[i] {
-				if seen >= req.Offset {
-					output = append(output, fmt.Sprintf("%s:%d:%s", filepath.ToSlash(path), i+1, line))
-				}
-				seen++
-				if len(output) > 500 {
-					break
-				}
-			}
-		}
-		return nil
+		return grepFile(ctx, path, re, req.Context, req.Offset, &seen, &output)
 	})
 	if err != nil {
 		return "", err
@@ -510,6 +543,144 @@ func (t grepTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	result["lines"] = output
 	b, err := json.Marshal(result)
 	return string(b), err
+}
+
+const (
+	maxGrepFileBytes    = 32 << 20 // 32 MiB per-file streaming cap
+	maxGrepLineBytes    = 1 << 20  // 1 MiB per-line buffer cap
+	maxGrepContextLines = 500
+)
+
+func grepFile(ctx context.Context, path string, re *regexp.Regexp, contextLines, offset int, seen *int, output *[]string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	if contextLines > maxGrepContextLines {
+		contextLines = maxGrepContextLines
+	}
+
+	slashPath := filepath.ToSlash(path)
+	reader := bufio.NewReaderSize(file, 32*1024)
+
+	type numberedLine struct {
+		num  int
+		text string
+	}
+	var prevRing []numberedLine
+	if contextLines > 0 {
+		prevRing = make([]numberedLine, 0, contextLines)
+	}
+	lastEmitted := 0
+	afterRemaining := 0
+	lineNo := 0
+	bytesRead := 0
+
+	emitLine := func(num int, text string) bool {
+		if num <= lastEmitted {
+			return true
+		}
+		lastEmitted = num
+		if *seen >= offset {
+			*output = append(*output, fmt.Sprintf("%s:%d:%s", slashPath, num, text))
+		}
+		*seen++
+		return len(*output) <= 500
+	}
+
+	var lineBuf []byte
+	for bytesRead < maxGrepFileBytes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lineBytes, hasBinary, eof, readErr := readBoundedGrepLine(reader, lineBuf[:0], maxGrepLineBytes, maxGrepFileBytes, &bytesRead)
+		if readErr != nil {
+			return readErr
+		}
+		if hasBinary {
+			return nil
+		}
+		if len(lineBytes) == 0 && eof {
+			break
+		}
+		if cap(lineBytes) <= 64*1024 {
+			lineBuf = lineBytes
+		} else {
+			lineBuf = nil
+		}
+		trimmed := bytes.TrimSuffix(bytes.TrimSuffix(lineBytes, []byte{'\n'}), []byte{'\r'})
+		lineNo++
+		line := string(trimmed)
+
+		if re.MatchString(line) {
+			for _, prev := range prevRing {
+				if !emitLine(prev.num, prev.text) {
+					return fs.SkipAll
+				}
+			}
+			prevRing = prevRing[:0]
+			if !emitLine(lineNo, line) {
+				return fs.SkipAll
+			}
+			afterRemaining = contextLines
+		} else if afterRemaining > 0 {
+			if !emitLine(lineNo, line) {
+				return fs.SkipAll
+			}
+			afterRemaining--
+		} else if contextLines > 0 {
+			if len(prevRing) == contextLines {
+				copy(prevRing, prevRing[1:])
+				prevRing[len(prevRing)-1] = numberedLine{num: lineNo, text: line}
+			} else {
+				prevRing = append(prevRing, numberedLine{num: lineNo, text: line})
+			}
+		}
+
+		if eof {
+			break
+		}
+	}
+	return nil
+}
+
+func readBoundedGrepLine(reader *bufio.Reader, buf []byte, maxLine, maxFileBytes int, bytesRead *int) ([]byte, bool, bool, error) {
+	truncated := false
+	for {
+		frag, err := reader.ReadSlice('\n')
+		*bytesRead += len(frag)
+		if bytes.IndexByte(frag, 0) >= 0 {
+			return nil, true, false, nil
+		}
+		if !truncated {
+			space := maxLine - len(buf)
+			if space > 0 {
+				take := frag
+				if len(take) > space {
+					take = take[:space]
+					truncated = true
+				}
+				buf = append(buf, take...)
+			} else {
+				truncated = true
+			}
+		}
+		if err == nil {
+			return buf, false, false, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, false, true, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if *bytesRead >= maxFileBytes {
+				return buf, false, true, nil
+			}
+			continue
+		}
+		return nil, false, false, err
+	}
 }
 
 type globTool struct{ goToolRoot }
@@ -535,10 +706,11 @@ func (t globTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if err := validateSearchGlob(req.Pattern); err != nil {
 		return "", err
 	}
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "glob", Path: req.Pattern})); !allowed {
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "glob", Path: req.Pattern})); !allowed {
 			return msg, err
 		}
- }
+	}
 	type fileHit struct {
 		path  string
 		mtime time.Time

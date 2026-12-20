@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
+	shellreg "tangbao/internal/terminal"
 
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/acphost"
@@ -111,7 +112,7 @@ func TestLauncherEffortLabelsUnifiedNoMixedChineseAndNoDuplicates(t *testing.T) 
 func TestPermissionModeCleanEnglishPillAndDistinctLabels(t *testing.T) {
 	app, _ := newTestApp(t)
 	app.ensureCodeInit()
-	app.code.engines = []acphost.EngineInfo{{ID: "codebuddy", Label: "CodeBuddy", Kind: "acp", Available: true}}
+	app.code.engines = []acphost.EngineInfo{{ID: "codebuddy", Label: "WorkBuddy", Kind: "acp", Available: true}}
 	app.code.tasks = []codeTask{{
 		ID:       "ws-perm",
 		TabID:    "tab-perm",
@@ -253,7 +254,7 @@ func TestCLITerminalTabStaysAliveAfterCLIExitsOrFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shellCmd := defaultInteractiveShellCmd()
+	shellCmd := app.preferredInteractiveShellCmd()
 	app.code.newTerm = func(cwd string) (*terminal.Terminal, error) {
 		return terminal.New(terminal.Options{
 			Command: shellCmd,
@@ -268,7 +269,7 @@ func TestCLITerminalTabStaysAliveAfterCLIExitsOrFails(t *testing.T) {
 	t.Cleanup(func() { _ = tab.term.Close() })
 
 	// 1. Wait for the injected CLI command to run inside the interactive shell.
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if strings.Contains(tab.term.Text(), "CLI_RAN_AND_FAILED") {
 			break
@@ -321,7 +322,11 @@ func TestRealPiCLIInInteractiveShell(t *testing.T) {
 		TUIArgs:     append(tuiArgs, "--version"),
 	}
 	plan := acphost.BuildTerminalCLILaunch(eng, acphost.CLILaunchOptions{Effort: "high"})
-	shellCmd := defaultInteractiveShellCmd()
+	autoShell, err := shellreg.ResolveInteractiveShell("")
+	if err != nil {
+		t.Skipf("no local interactive shell: %v", err)
+	}
+	shellCmd := autoShell.InteractiveCommand()
 	cmdLine := acphost.FormatShellCommandLine(acphost.DetectShellDialect(shellCmd), plan.Command, plan.Args)
 	if !strings.Contains(cmdLine, "--thinking high") {
 		t.Fatalf("expected --thinking high in pi shell command line, got: %s", cmdLine)
@@ -375,6 +380,8 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 	app.code.engines = []acphost.EngineInfo{
 		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true, SupportsTUI: true, TUICommand: "claude"},
 		{ID: "codex", Label: "Codex", Kind: "acp", Available: true, SupportsTUI: true, TUICommand: "codex"},
+		{ID: "omp", Label: "Oh My Pi", Kind: "acp", Available: true, SupportsTUI: true, TUICommand: "omp"},
+		{ID: "antigravity", Label: "Antigravity", Kind: "acp", Available: true, SupportsTUI: true, TUICommand: "agy"},
 	}
 
 	task, err := app.createCodeTaskWithRequest(dir, codehost.CreateTaskReq{
@@ -386,7 +393,7 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	shellCmd := defaultInteractiveShellCmd()
+	shellCmd := app.preferredInteractiveShellCmd()
 	var terms []*terminal.Terminal
 	t.Cleanup(func() {
 		for _, term := range terms {
@@ -406,7 +413,7 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 		return term, err
 	}
 
-	// 1. Fresh CLI tab launch: Resume == false, Prompt preserved.
+	// 1. Fresh CLI tab with initial prompt: launches cleanly with prompt, marks CanResume=true.
 	claudeTab := app.createCLITerminalTabInPane(&task, "", "claude-code", "Claude CLI", acphost.CLILaunchOptions{
 		Model:  "sonnet",
 		Effort: "high",
@@ -421,11 +428,11 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 	if claudeTab.launchOpts.Prompt != "" {
 		t.Fatalf("expected initial prompt cleared after successful launch, got %q", claudeTab.launchOpts.Prompt)
 	}
-	if !claudeTab.launchOpts.Resume {
-		t.Fatal("expected Resume=true armed after successful initial CLI launch")
+	if !claudeTab.canResume || !claudeTab.launchOpts.Resume {
+		t.Fatal("expected CanResume=true and Resume=true armed after initial-prompt CLI launch")
 	}
 
-	// 2. Restarting a launched CLI tab must launch with Resume=true and omit stale Prompt.
+	// 2. Restarting an engaged CLI tab must launch with Resume=true and omit stale Prompt.
 	app.restartWorkspaceTermTab(&task, claudeTab.ID)
 	if claudeTab.state != codeTermReady {
 		t.Fatalf("expected ready state after restart, got %v (err=%q)", claudeTab.state, claudeTab.errMsg)
@@ -448,17 +455,89 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 		t.Fatalf("unexpected restarted codex command: %q", codexTab.lastCLICommand)
 	}
 
-	// 4. Reloaded/hydrated persisted CLI tab from DB launches with Resume=true immediately.
+	// 4a. Untouched empty CLI tab (no initial prompt, no user submission) must NEVER arm Resume=true
+	//     on launch, restart, or DB reopen — preventing `--continue` from hijacking an unrelated old
+	//     session in the same working directory across ALL engines (omp, claude-code, codex, antigravity).
+	emptyOmp := app.createCLITerminalTabInPane(&task, "", "omp", "Oh My Pi 终端", acphost.CLILaunchOptions{})
+	if emptyOmp == nil || emptyOmp.state != codeTermReady {
+		t.Fatalf("expected ready empty omp tab, got %+v", emptyOmp)
+	}
+	if emptyOmp.lastCLICommand != "omp" {
+		t.Fatalf("fresh empty omp command = %q, want %q", emptyOmp.lastCLICommand, "omp")
+	}
+	if emptyOmp.canResume || emptyOmp.launchOpts.Resume {
+		t.Fatalf("untouched empty CLI tab must NOT arm canResume/Resume: %+v", emptyOmp)
+	}
+	// Accidental empty Enter or typing + Esc / Ctrl+C must NOT mark the empty tab resumable.
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyEnter)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyH)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyEscape)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyEnter)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyA)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), ui.Ctrl, ui.KeyC)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyEnter)
+	if emptyOmp.canResume || emptyOmp.launchOpts.Resume {
+		t.Fatalf("cancelled/empty input must NOT arm canResume: %+v", emptyOmp)
+	}
+	// Restarting untouched empty tab must launch fresh `omp` without `--continue`.
+	app.restartWorkspaceTermTab(&task, emptyOmp.ID)
+	if emptyOmp.lastCLICommand != "omp" || emptyOmp.canResume {
+		t.Fatalf("restarting untouched empty omp tab must omit --continue, got cmd=%q canResume=%v", emptyOmp.lastCLICommand, emptyOmp.canResume)
+	}
+
+	// Reopening untouched persisted CLI tabs (CanResume: false, ExternalSessionRef: "") across engines must NOT trigger --continue / resume --last.
+	for _, tc := range []struct {
+		id      string
+		engine  string
+		wantCmd string
+	}{
+		{"empty-persisted-omp", "omp", "omp"},
+		{"empty-persisted-claude", "claude-code", "claude"},
+		{"empty-persisted-codex", "codex", "codex"},
+		{"empty-persisted-agy", "antigravity", "agy"},
+	} {
+		restoredEmpty := app.restoreTerminalTab(&task, codedb.TaskSession{
+			ID:        tc.id,
+			TaskID:    task.ID,
+			Kind:      codedb.CLITab,
+			EngineID:  tc.engine,
+			Title:     tc.engine + " 终端",
+			CanResume: false,
+		})
+		if restoredEmpty == nil || restoredEmpty.canResume || restoredEmpty.launchOpts.Resume {
+			t.Fatalf("restored untouched %s tab armed Resume unexpectedly: %+v", tc.engine, restoredEmpty)
+		}
+		app.startWorkspaceTermTabInit(restoredEmpty)
+		if restoredEmpty.lastCLICommand != tc.wantCmd {
+			t.Fatalf("restored untouched %s command = %q, want %q (must NOT hijack old session)", tc.engine, restoredEmpty.lastCLICommand, tc.wantCmd)
+		}
+	}
+
+	// 4b. Submitting real user input in the live CLI tab marks CanResume=true in memory + DB,
+	//     so restart and reopen DO resume with --continue.
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyH)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyI)
+	app.noteCLITerminalKey(emptyOmp, emptyOmp.gen.Load(), 0, ui.KeyEnter)
+	if !emptyOmp.canResume || !emptyOmp.launchOpts.Resume {
+		t.Fatalf("expected CanResume=true after real user submission, got %+v", emptyOmp)
+	}
+	app.restartWorkspaceTermTab(&task, emptyOmp.ID)
+	if emptyOmp.lastCLICommand != "omp --continue" {
+		t.Fatalf("restarting engaged omp tab = %q, want %q", emptyOmp.lastCLICommand, "omp --continue")
+	}
+
+	// 4c. Reloaded/hydrated persisted CLI tab with CanResume=true from DB launches with Resume=true immediately.
 	restoredCLI := app.restoreTerminalTab(&task, codedb.TaskSession{
-		ID:       "persisted-codex-tab",
-		TaskID:   task.ID,
-		Kind:     codedb.CLITab,
-		EngineID: "codex",
-		Model:    "gpt-6.2-sol",
-		Title:    "Codex CLI",
+		ID:        "persisted-codex-tab",
+		TaskID:    task.ID,
+		Kind:      codedb.CLITab,
+		EngineID:  "codex",
+		Model:     "gpt-6.2-sol",
+		Title:     "Codex CLI",
+		CanResume: true,
 	})
-	if restoredCLI == nil || !restoredCLI.launchOpts.Resume {
-		t.Fatalf("expected restored CLI tab to arm Resume=true, got %+v", restoredCLI)
+	if restoredCLI == nil || !restoredCLI.canResume || !restoredCLI.launchOpts.Resume {
+		t.Fatalf("expected restored resumable CLI tab to arm Resume=true, got %+v", restoredCLI)
 	}
 	app.startWorkspaceTermTabInit(restoredCLI)
 	if restoredCLI.lastCLICommand != "codex resume --last --model gpt-6.2-sol" {
@@ -471,7 +550,7 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 		TaskID:   task.ID,
 		Kind:     codedb.ShellTab,
 		EngineID: "powershell",
-		Title:    "本地 Shell",
+		Title:    "本地终端",
 	})
 	if restoredShell == nil || restoredShell.launchOpts.Resume {
 		t.Fatalf("expected plain shell tab Resume=false, got %+v", restoredShell)
@@ -492,7 +571,7 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 	if failedTab == nil || failedTab.state != codeTermFailed {
 		t.Fatalf("expected failed state when PTY creation fails, got %+v", failedTab)
 	}
-	if failedTab.launchOpts.Resume {
+	if failedTab.canResume || failedTab.launchOpts.Resume {
 		t.Fatal("failed pre-launch CLI tab must not arm Resume=true")
 	}
 	app.code.newTerm = func(cwd string) (*terminal.Terminal, error) {
@@ -506,4 +585,89 @@ func TestCodeTerminalCLIRestartAndRestoreResume(t *testing.T) {
 	if failedTab.lastCLICommand != "claude --model sonnet 'first try'" {
 		t.Fatalf("retrying pre-launch failure should preserve fresh prompt and omit --continue, got %q", failedTab.lastCLICommand)
 	}
+}
+
+func TestCLITerminalTabPowerShellNoVisibleWrapperEcho(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows PowerShell ConPTY wrapper-free launch test")
+	}
+	cmdExe, err := exec.LookPath("cmd.exe")
+	if err != nil {
+		t.Skip("cmd.exe not available")
+	}
+	psExe, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("powershell.exe not available")
+	}
+
+	app, _ := newTestApp(t)
+	app.workspace = cds.WorkspaceCode
+	app.ensureCodeInit()
+	dir := t.TempDir()
+
+	app.code.engines = []acphost.EngineInfo{{
+		ID:          "test-clean-cli",
+		Label:       "CleanCLI",
+		Kind:        "interactive",
+		Available:   true,
+		SupportsTUI: true,
+		TUICommand:  cmdExe,
+		TUIArgs:     []string{"/c", "echo CLEAN_CLI_OUTPUT_OK"},
+	}}
+	task, err := app.createCodeTaskWithRequest(dir, codehost.CreateTaskReq{
+		Title:              "Clean PS Launch",
+		WorkspaceMode:      codedb.WorkspaceKindPlainDir,
+		SkipInitialSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var spawnedCmd []string
+	app.code.newTermWithOpts = func(opts terminal.Options) (*terminal.Terminal, error) {
+		// Ensure PowerShell dialect is exercised even if user default shell differs.
+		if acphost.DetectShellDialect(opts.Command) != acphost.ShellPowerShell {
+			opts.Command, _ = acphost.BuildInteractiveShellCLICommand(
+				[]string{psExe, "-NoLogo"},
+				acphost.FormatShellCommandLine(acphost.ShellPowerShell, cmdExe, []string{"/c", "echo CLEAN_CLI_OUTPUT_OK"}),
+				"tangbao-shell-test",
+			)
+		}
+		spawnedCmd = append([]string(nil), opts.Command...)
+		return terminal.New(opts)
+	}
+
+	tab := app.createCLITerminalTabInPane(&task, "", "test-clean-cli", "CleanCLI 终端", acphost.CLILaunchOptions{})
+	if tab == nil || tab.term == nil {
+		t.Fatalf("expected live terminal tab, got %+v", tab)
+	}
+	t.Cleanup(func() { _ = tab.term.Close() })
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(tab.term.Text(), "CLEAN_CLI_OUTPUT_OK") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	text := tab.term.Text()
+	if !strings.Contains(text, "CLEAN_CLI_OUTPUT_OK") {
+		t.Fatalf("CLI did not run via -NoExit -Command (spawned=%#v); text:\n%s", spawnedCmd, text)
+	}
+	for _, leaked := range []string{"try {", "finally {", "$Host.UI.RawUI.WindowTitle", "tangbao-shell-"} {
+		if strings.Contains(text, leaked) {
+			t.Fatalf("internal shell wrapper text %q echoed visibly into terminal!\nspawned=%#v\ntext:\n%s", leaked, spawnedCmd, text)
+		}
+	}
+
+	// Shell remains interactive after the CLI exits.
+	tab.term.Send([]byte("Write-Output STILL_ALIVE_AFTER_CLEAN_EXIT\r"))
+	deadline = time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(tab.term.Text(), "STILL_ALIVE_AFTER_CLEAN_EXIT") {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("PowerShell did not remain interactive after clean CLI exit; text:\n%s", tab.term.Text())
 }

@@ -90,7 +90,7 @@ func TestMuseMemoryPipelineAutoRecallFlushAndContextHealth(t *testing.T) {
 	}
 	defer eng.Close()
 
-	memSess, err := eng.StartSession("tangbao", memory.SessionKindBaozi, "main.jsonl")
+	memSess, err := eng.StartSession("tangbao", memory.SessionKindCompanion, "main.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,13 +108,13 @@ func TestMuseMemoryPipelineAutoRecallFlushAndContextHealth(t *testing.T) {
 	}
 
 	prov := &captureProvider{
-		summaryJSON: `{"summary":"Discussed MSI release steps.","pinned_facts":["sign MSI"],"durable_memories":[{"text":"Use signtool for Windows MSI builds","target":"baozi","topic":"release-checklist"},{"text":"User prefers terse status updates","target":"user"}]}`,
+		summaryJSON: `{"summary":"Discussed MSI release steps.","pinned_facts":["sign MSI"],"durable_memories":[{"text":"Use signtool for Windows MSI builds","target":"companion","topic":"release-checklist"},{"text":"User prefers terse status updates","target":"user"}]}`,
 	}
 	a := &agent.Session{Provider: prov, Tools: &agent.Registry{}, ContextWindow: 128000}
 	svc := NewService(Deps{StateDir: dir, Memory: eng})
-	tabID := "baozi:tangbao:main"
+	tabID := "companion:tangbao:main"
 	if err := svc.Register(tabID, StartedSession{
-		Agent: a, Prompt: "You are Tangbao, a helpful coding assistant.", baozi: "tangbao", chat: "main", memory: memSess, path: memSess.LogPath(),
+		Agent: a, Prompt: "You are Tangbao, a helpful coding assistant.", companion: "tangbao", chat: "main", memory: memSess, path: memSess.LogPath(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestMuseMemoryPipelineAutoRecallFlushAndContextHealth(t *testing.T) {
 	}
 
 	health := svc.ContextHealth(tabID)
-	if !health.Active || health.BaoziSlug != "tangbao" || len(health.RecalledTopics) != 1 || health.RecalledTopics[0] != "Release Checklist" {
+	if !health.Active || health.CompanionSlug != "tangbao" || len(health.RecalledTopics) != 1 || health.RecalledTopics[0] != "Release Checklist" {
 		t.Fatalf("unexpected ContextHealth after recall: %+v", health)
 	}
 	if health.Breakdown.SystemTokens == 0 || health.Breakdown.MemoryTokens == 0 || health.Breakdown.DynamicTokens == 0 {
@@ -160,7 +160,7 @@ func TestMuseMemoryPipelineAutoRecallFlushAndContextHealth(t *testing.T) {
 	}
 
 	// Manual disk edit followed by RefreshSessionMemory updates L1 FrozenMemory.
-	memFile := filepath.Join(dir, "baozis", "tangbao", "MEMORY.md")
+	memFile := filepath.Join(dir, "companions", "tangbao", "MEMORY.md")
 	if err := os.WriteFile(memFile, []byte("- [B9] Manually edited core memory\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -180,14 +180,14 @@ func TestColdContextHealthAndColdCompactConsolidation(t *testing.T) {
 	}
 	defer eng.Close()
 
-	memSess, err := eng.StartSession("tangbao", memory.SessionKindBaozi, "main.jsonl")
+	memSess, err := eng.StartSession("tangbao", memory.SessionKindCompanion, "main.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(memSess.LogPath(), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "baozis", "tangbao", "persona.md"), []byte("---\nname: 糖包\n---\n你是糖包，温暖简洁。\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "companions", "tangbao", "persona.md"), []byte("---\nname: 糖包\n---\n你是糖包，温暖简洁。\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	// Persist a prior compacted session journal with 1 epoch and pinned facts, WITHOUT registering it.
@@ -216,7 +216,7 @@ func TestColdContextHealthAndColdCompactConsolidation(t *testing.T) {
 			return ContextSettings{ContextWindow: 1000000}, nil
 		},
 	})
-	tabID := "baozi:tangbao:main"
+	tabID := "companion:tangbao:main"
 
 	// Cold ContextHealth must hydrate real counts & tokens from disk instead of all 0s,
 	// and attribute SOUL persona tokens to SystemTokens even with empty GlobalInstructions.
@@ -282,9 +282,9 @@ func TestContextHealthDoesNotBlockDuringCompactSession(t *testing.T) {
 		)
 	}
 	svc := NewService(Deps{StateDir: t.TempDir()})
-	tabID := "baozi:tangbao:main"
+	tabID := "companion:tangbao:main"
 	if err := svc.Register(tabID, StartedSession{
-		Agent: a, Prompt: "You are Tangbao.", baozi: "tangbao", chat: "main",
+		Agent: a, Prompt: "You are Tangbao.", companion: "tangbao", chat: "main",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -403,25 +403,25 @@ func TestServiceReasoningEffortSetterAndConfigureTurn(t *testing.T) {
 		t.Fatalf("ReasoningEffort() = %q, want medium", got)
 	}
 
-	// Per-Baozi override isolates effort per Baozi and respects model capabilities.
+	// Per-Companion override isolates effort per Companion and respects model capabilities.
 	provA := &Provider{Kind: "codex-oauth", Model: "gpt-6.2-sol"}
 	provB := &Provider{Kind: "chat-completions", Model: "gpt-4o"}
-	if err := svc.Register("baozi:alpha:main", StartedSession{
+	if err := svc.Register("companion:alpha:main", StartedSession{
 		Agent: &agent.Session{Provider: provA, Tools: &agent.Registry{}},
-		baozi: "alpha", ProviderID: "codex", Model: "gpt-6.2-sol", reasoningEffort: "xhigh",
+		companion: "alpha", ProviderID: "codex", Model: "gpt-6.2-sol", reasoningEffort: "xhigh",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Register("baozi:beta:main", StartedSession{
+	if err := svc.Register("companion:beta:main", StartedSession{
 		Agent: &agent.Session{Provider: provB, Tools: &agent.Registry{}},
-		baozi: "beta", ProviderID: "openai", Model: "gpt-4o",
+		companion: "beta", ProviderID: "openai", Model: "gpt-4o",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ConfigureTurn("baozi:alpha:main", svc.Deps); err != nil {
+	if err := svc.ConfigureTurn("companion:alpha:main", svc.Deps); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.ConfigureTurn("baozi:beta:main", svc.Deps); err != nil {
+	if err := svc.ConfigureTurn("companion:beta:main", svc.Deps); err != nil {
 		t.Fatal(err)
 	}
 	if provA.ReasoningEffort != "xhigh" {
@@ -430,13 +430,13 @@ func TestServiceReasoningEffortSetterAndConfigureTurn(t *testing.T) {
 	if provB.ReasoningEffort != "" {
 		t.Fatalf("beta (gpt-4o) ReasoningEffort = %q, want empty", provB.ReasoningEffort)
 	}
-	svc.SetBaoziReasoningEffort("alpha", "minimal")
+	svc.SetCompanionReasoningEffort("alpha", "minimal")
 	if provA.ReasoningEffort != "low" {
-		t.Fatalf("alpha after SetBaoziReasoningEffort(minimal) = %q, want low", provA.ReasoningEffort)
+		t.Fatalf("alpha after SetCompanionReasoningEffort(minimal) = %q, want low", provA.ReasoningEffort)
 	}
-	svc.SetBaoziReasoningEffort("alpha", "medium")
+	svc.SetCompanionReasoningEffort("alpha", "medium")
 	if provA.ReasoningEffort != "medium" {
-		t.Fatalf("alpha after SetBaoziReasoningEffort(medium) = %q, want medium", provA.ReasoningEffort)
+		t.Fatalf("alpha after SetCompanionReasoningEffort(medium) = %q, want medium", provA.ReasoningEffort)
 	}
 }
 

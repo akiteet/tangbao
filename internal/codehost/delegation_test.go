@@ -3,10 +3,14 @@ package codehost_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"tangbao/internal/codedb"
@@ -238,5 +242,198 @@ func TestDelegationPartialAdoptionAndConflictPreservation(t *testing.T) {
 	}
 	if string(subBAfter) != "beta1-sub\nbeta2\n" {
 		t.Fatalf("sub workspace mutated on conflict: %q", subBAfter)
+	}
+}
+
+func countTreeFiles(t *testing.T, dir string) int {
+	t.Helper()
+	n := 0
+	if err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			n++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestDelegationPreservesUntrackedNewFilesWithoutObjectPollution(t *testing.T) {
+	ctx := context.Background()
+	repo := initCleanGitRepo(t)
+	svc, _, _ := newTestService(t)
+
+	proj, err := svc.OpenProject(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := svc.CreateTask(ctx, codehost.CreateTaskReq{
+		ProjectID:     proj.ID,
+		Title:         "Parent",
+		WorkspaceMode: codedb.WorkspaceKindMainDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetDelegationPolicy(parent.Task.ID, codehost.DelegationPolicy{
+		Enabled:        true,
+		AllowedEngines: []string{"tangma"},
+		MaxConcurrency: 2,
+	})
+	sub, err := svc.CreateSubTask(ctx, parent.Task.ID, codehost.CreateSubTaskReq{
+		Title:      "Sub Untracked",
+		EngineID:   "tangma",
+		BranchName: "sub/untracked",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an untracked file in a new subdirectory inside sub-task workspace.
+	newFileRel := "nested/created.txt"
+	newFileSub := filepath.Join(sub.Workspace.Cwd, filepath.FromSlash(newFileRel))
+	if err := os.MkdirAll(filepath.Dir(newFileSub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFileSub, []byte("brand new file\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	objectsDir := filepath.Join(repo, ".git", "objects")
+	beforeObjects := countTreeFiles(t, objectsDir)
+
+	preview, err := svc.PreviewIntegration(ctx, parent.Task.ID, sub.Task.ID)
+	if err != nil {
+		t.Fatalf("PreviewIntegration: %v", err)
+	}
+	if !slices.Contains(preview.ChangedFiles, newFileRel) || !preview.CanFastApply {
+		t.Fatalf("expected untracked %q in preview ChangedFiles with CanFastApply=true, got %+v", newFileRel, preview)
+	}
+	if afterPreviewObjects := countTreeFiles(t, objectsDir); afterPreviewObjects != beforeObjects {
+		t.Fatalf(".git/objects polluted by PreviewIntegration: before=%d after=%d", beforeObjects, afterPreviewObjects)
+	}
+
+	res, err := svc.IntegrateSubTask(ctx, codehost.IntegrateReq{
+		ParentTaskID: parent.Task.ID,
+		SubTaskID:    sub.Task.ID,
+	})
+	if err != nil || !res.Applied || !slices.Contains(res.AppliedFiles, newFileRel) {
+		t.Fatalf("IntegrateSubTask failed for untracked file: res=%+v err=%v", res, err)
+	}
+	if afterIntegrateObjects := countTreeFiles(t, objectsDir); afterIntegrateObjects != beforeObjects {
+		t.Fatalf(".git/objects polluted by IntegrateSubTask: before=%d after=%d", beforeObjects, afterIntegrateObjects)
+	}
+
+	got, err := os.ReadFile(filepath.Join(parent.Workspace.Cwd, filepath.FromSlash(newFileRel)))
+	if err != nil || string(got) != "brand new file\nline2\n" {
+		t.Fatalf("parent missing integrated untracked file: content=%q err=%v", string(got), err)
+	}
+}
+
+func TestDelegationSafetyCheckFailClosed(t *testing.T) {
+	ctx := context.Background()
+	nonGitDir := t.TempDir()
+	svc, _, _ := newTestService(t)
+
+	proj, err := svc.OpenProject(ctx, nonGitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Parent is a plain_dir (not a git repository), so WorktreeSafetyCheck errors.
+	parent, err := svc.CreateTask(ctx, codehost.CreateTaskReq{
+		ProjectID:     proj.ID,
+		Title:         "Plain Parent",
+		WorkspaceMode: codedb.WorkspaceKindPlainDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a git repo for a fake child task pointing to a real git workspace
+	// so only parent's WorktreeSafetyCheck fails.
+	gitRepo := initCleanGitRepo(t)
+	gitProj, err := svc.OpenProject(ctx, gitRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := svc.CreateTask(ctx, codehost.CreateTaskReq{
+		ProjectID:     gitProj.ID,
+		ParentTaskID:  parent.Task.ID,
+		Title:         "Child",
+		WorkspaceMode: codedb.WorkspaceKindMainDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.PreviewIntegration(ctx, parent.Task.ID, sub.Task.ID); err == nil {
+		t.Fatal("PreviewIntegration must fail-closed when WorktreeSafetyCheck fails")
+	}
+	if _, err := svc.IntegrateSubTask(ctx, codehost.IntegrateReq{
+		ParentTaskID:     parent.Task.ID,
+		SubTaskID:        sub.Task.ID,
+		AllowDirtyParent: true,
+	}); err == nil {
+		t.Fatal("IntegrateSubTask must fail-closed when WorktreeSafetyCheck fails")
+	}
+}
+
+func TestDelegationConcurrentCreateSubTaskRespectsCap(t *testing.T) {
+	ctx := context.Background()
+	repo := initCleanGitRepo(t)
+	svc, _, _ := newTestService(t)
+
+	proj, err := svc.OpenProject(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := svc.CreateTask(ctx, codehost.CreateTaskReq{
+		ProjectID:     proj.ID,
+		Title:         "Concurrent Parent",
+		WorkspaceMode: codedb.WorkspaceKindMainDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetDelegationPolicy(parent.Task.ID, codehost.DelegationPolicy{
+		Enabled:        true,
+		AllowedEngines: []string{"tangma"},
+		MaxConcurrency: 2,
+	})
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := svc.CreateSubTask(ctx, parent.Task.ID, codehost.CreateSubTaskReq{
+				Title:      fmt.Sprintf("Sub %d", idx),
+				EngineID:   "tangma",
+				BranchName: fmt.Sprintf("sub/conc-%d", idx),
+			})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	var succeeded, limitErrs int
+	for err := range errs {
+		if err == nil {
+			succeeded++
+		} else if errors.Is(err, codehost.ErrConcurrencyLimitReached) {
+			limitErrs++
+		} else {
+			t.Fatalf("unexpected CreateSubTask error: %v", err)
+		}
+	}
+	if succeeded != 2 || limitErrs != workers-2 {
+		t.Fatalf("succeeded=%d limitErrs=%d, want 2 and %d", succeeded, limitErrs, workers-2)
 	}
 }

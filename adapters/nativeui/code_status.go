@@ -3,7 +3,9 @@ package nativeui
 import (
 	"encoding/json"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -181,16 +183,19 @@ func (a *App) codeActiveModelLabel(task *codeTask, sess *codeSession) string {
 					if v.Model.ModelID != currentID {
 						continue
 					}
-					if v.EffortLabel != "" && grp.BaseName != "" {
-						return grp.BaseName + " · " + v.EffortLabel
+					display := formatModelDisplayLabel(grp.Provider, grp.BaseName)
+					if display == "" {
+						prov, clean := splitModelProvider(currentID, v.Model.Name)
+						display = formatModelDisplayLabel(prov, clean)
 					}
-					if strings.TrimSpace(v.Model.Name) != "" {
-						return a.appendThoughtLevelSuffix(sess, eng.ID, currentID, hasInlineGroupVariants, v.Model.Name)
+					if v.EffortLabel != "" && display != "" {
+						return display + " · " + v.EffortLabel
 					}
-					return a.appendThoughtLevelSuffix(sess, eng.ID, currentID, hasInlineGroupVariants, currentID)
+					return a.appendThoughtLevelSuffix(sess, eng.ID, currentID, hasInlineGroupVariants, display)
 				}
 			}
-			return a.appendThoughtLevelSuffix(sess, eng.ID, currentID, hasInlineGroupVariants, currentID)
+			prov, clean := splitModelProvider(currentID, currentID)
+			return a.appendThoughtLevelSuffix(sess, eng.ID, currentID, hasInlineGroupVariants, formatModelDisplayLabel(prov, clean))
 		}
 		return ""
 	}
@@ -455,9 +460,153 @@ type acpModelVariant struct {
 }
 
 type acpModelGroup struct {
-	BaseKey  string
-	BaseName string
-	Variants []acpModelVariant
+	BaseKey           string
+	Provider          string
+	BaseName          string
+	Variants          []acpModelVariant
+	DefaultVariantIdx int
+}
+
+func (g acpModelGroup) defaultVariant() (acpModelVariant, bool) {
+	if len(g.Variants) == 0 {
+		return acpModelVariant{}, false
+	}
+	idx := g.DefaultVariantIdx
+	if idx < 0 || idx >= len(g.Variants) {
+		idx = 0
+	}
+	return g.Variants[idx], true
+}
+
+func effortSortRank(raw string) int {
+	switch acphost.NormalizeEffortValue(raw) {
+	case "off":
+		return 1
+	case "auto":
+		return 2
+	case "minimal":
+		return 3
+	case "low":
+		return 4
+	case "medium":
+		return 5
+	case "high":
+		return 6
+	case "xhigh":
+		return 7
+	case "max":
+		return 8
+	case "ultra":
+		return 9
+	default:
+		return 100
+	}
+}
+
+// trimLeadingProviderPrefix strips a case-insensitive leading "<provider>" followed
+// by optional horizontal whitespace, one separator rune from seps, and optional
+// whitespace. It returns ok=false when the remainder would be empty or the next
+// non-space rune is not in seps (e.g. "openai-2 / gpt-5").
+func trimLeadingProviderPrefix(name, provider, seps string) (trimmed string, ok bool) {
+	if provider == "" || len(name) < len(provider) || !strings.EqualFold(name[:len(provider)], provider) {
+		return name, false
+	}
+	rest := strings.TrimLeft(name[len(provider):], " \t")
+	if rest == "" {
+		return name, false
+	}
+	r, size := utf8.DecodeRuneInString(rest)
+	if !strings.ContainsRune(seps, r) {
+		return name, false
+	}
+	trimmed = strings.TrimSpace(rest[size:])
+	if trimmed == "" {
+		return name, false
+	}
+	return trimmed, true
+}
+
+// splitModelProvider separates a multi-provider prefix (e.g. "openai/gpt-5",
+// "openrouter/anthropic/claude-sonnet-4") from the clean model display name.
+// It only splits on the first '/' of modelID (when non-empty and whitespace-free)
+// so single-provider models keep an empty provider and colliding model IDs across
+// providers remain unambiguous.
+func splitModelProvider(modelID, name string) (provider, displayName string) {
+	id := strings.TrimSpace(modelID)
+	rawName := strings.TrimSpace(name)
+	if id == "" {
+		id = rawName
+	}
+	modelPart := id
+	if idx := strings.IndexByte(id, '/'); idx > 0 && idx < len(id)-1 {
+		cand := id[:idx]
+		if !strings.ContainsAny(cand, " \t") {
+			provider = cand
+			modelPart = id[idx+1:]
+		}
+	}
+	if rawName == "" {
+		return provider, modelPart
+	}
+	if trimmed, ok := trimLeadingProviderPrefix(rawName, provider, "/"); ok {
+		return provider, trimmed
+	}
+	return provider, rawName
+}
+
+// formatModelDisplayLabel formats a model with its provider prefix when present
+// (e.g. "openai · gpt-5") for compact chips and native menus.
+func formatModelDisplayLabel(provider, name string) string {
+	p := strings.TrimSpace(provider)
+	n := strings.TrimSpace(name)
+	if p == "" {
+		return n
+	}
+	if n == "" {
+		return p
+	}
+	if _, alreadyPrefixed := trimLeadingProviderPrefix(n, p, "/·"); alreadyPrefixed {
+		return n
+	}
+	return p + " · " + n
+}
+
+// modelBrandHints orders brand detection hints so the model family icon wins
+// over a routing provider (e.g. Claude icon for "openrouter/claude-sonnet-4"),
+// falling back to the raw ID and provider when the model name is generic.
+func modelBrandHints(modelID, displayName, provider string) []string {
+	hints := make([]string, 0, 3)
+	for _, h := range []string{displayName, modelID, provider} {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		hints = append(hints, h)
+	}
+	return hints
+}
+
+func renderModelProviderPill(c *ui.Context, pal cds.Palette, provider string) {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		return
+	}
+	ui.Box(c).
+		Height(18).
+		Padding(0, 6).
+		Radius(4).
+		Background(pal.Surface1).
+		Border(1, pal.Border).
+		Center().
+		Shrink(0).
+		Children(func() {
+			ui.Text(c, p).
+				FontSize(cds.TextMicro).
+				FontWeight(cds.UIWeight(cds.WeightMedium)).
+				TextColor(pal.TextMuted).
+				SingleLine().
+				Top(cds.OpticalTextOffset(cds.TextMicro))
+		})
 }
 
 func normalizeEffortLabel(raw string) (string, string, bool) {
@@ -551,24 +700,24 @@ func groupACPModels(models []events.ACPModel) []acpModelGroup {
 		}
 		baseKey, baseName, ek, el, explicit, hasEffort := parseModelEffortCandidate(m)
 		if !hasEffort || (!explicit && baseCounts[baseKey] < 2) {
-			rawName := strings.TrimSpace(m.Name)
-			if rawName == "" {
-				rawName = strings.TrimSpace(m.ModelID)
-			}
+			provider, displayName := splitModelProvider(m.ModelID, m.Name)
 			groups = append(groups, acpModelGroup{
 				BaseKey:  m.ModelID,
-				BaseName: rawName,
+				Provider: provider,
+				BaseName: displayName,
 				Variants: []acpModelVariant{{Model: m}},
 			})
 			continue
 		}
 		pos, ok := index[baseKey]
 		if !ok {
+			provider, displayName := splitModelProvider(baseKey, baseName)
 			pos = len(groups)
 			index[baseKey] = pos
 			groups = append(groups, acpModelGroup{
 				BaseKey:  baseKey,
-				BaseName: baseName,
+				Provider: provider,
+				BaseName: displayName,
 			})
 		}
 		groups[pos].Variants = append(groups[pos].Variants, acpModelVariant{
@@ -577,49 +726,20 @@ func groupACPModels(models []events.ACPModel) []acpModelGroup {
 			EffortLabel: el,
 		})
 	}
-	return groups
-}
-
-func (a *App) buildACPModelMenu(m *ui.Menu, task *codeTask, sess *codeSession, models []events.ACPModel, currentModelID string, turnRunning bool) {
-	groups := groupACPModels(models)
-	if len(groups) == 0 {
-		m.Item("启动后加载模型").Disabled(true)
-		return
-	}
-	for _, grp := range groups {
-		if len(grp.Variants) == 1 {
-			v := grp.Variants[0]
-			itemLabel := strings.TrimSpace(v.Model.Name)
-			if itemLabel == "" {
-				itemLabel = v.Model.ModelID
-			}
-			selected := v.Model.ModelID == currentModelID
-			if m.Item(itemLabel).Radio(selected).Disabled(turnRunning).Chosen() {
-				a.setCodeACPModel(task, sess, v.Model.ModelID)
-			}
+	for i := range groups {
+		if len(groups[i].Variants) <= 1 {
 			continue
 		}
-		groupLabel := grp.BaseName
-		for _, v := range grp.Variants {
-			if v.Model.ModelID == currentModelID && v.EffortLabel != "" {
-				groupLabel = grp.BaseName + " · " + v.EffortLabel
+		defaultID := groups[i].Variants[0].Model.ModelID
+		sort.SliceStable(groups[i].Variants, func(a, b int) bool {
+			return effortSortRank(groups[i].Variants[a].EffortKey) < effortSortRank(groups[i].Variants[b].EffortKey)
+		})
+		for vi, v := range groups[i].Variants {
+			if v.Model.ModelID == defaultID {
+				groups[i].DefaultVariantIdx = vi
 				break
 			}
 		}
-		variants := grp.Variants
-		m.Submenu(groupLabel, func(sub *ui.Menu) {
-			sub.Item("思考强度").Disabled(true)
-			sub.Separator()
-			for _, v := range variants {
-				lbl := v.EffortLabel
-				if lbl == "" {
-					lbl = v.Model.Name
-				}
-				selected := v.Model.ModelID == currentModelID
-				if sub.Item(lbl).Radio(selected).Disabled(turnRunning).Chosen() {
-					a.setCodeACPModel(task, sess, v.Model.ModelID)
-				}
-			}
-		})
 	}
+	return groups
 }

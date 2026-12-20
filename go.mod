@@ -29,4 +29,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/egoist/mygo => ./third_party/mygo
+replace github.com/egoist/mygo => github.com/akiteet/mygo v0.7.4-tangbao.5

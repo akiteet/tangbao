@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,9 +110,9 @@ func TestReadLoopLargeNotificationAfterMalformedLine(t *testing.T) {
 	reader, writer := io.Pipe()
 	notifications := make(chan Notification, 1)
 	client := &Client{
-		notify: make(chan Notification),
-		done: make(chan struct{}),
-		failed: make(chan struct{}),
+		notify:              make(chan Notification),
+		done:                make(chan struct{}),
+		failed:              make(chan struct{}),
 		notificationHandler: func(notification Notification) { notifications <- notification },
 	}
 	readerDone := make(chan struct{})
@@ -274,12 +277,20 @@ func TestACPStderrRetainsBoundedTail(t *testing.T) {
 	want := ""
 	for _, size := range []int{0, 17, stderrLimit - 20, 71, 2*stderrLimit + 13, 1, 4093, stderrLimit} {
 		chunk := make([]byte, size)
-		for i := range chunk { chunk[i] = byte('!' + (i+size)%90) }
+		for i := range chunk {
+			chunk[i] = byte('!' + (i+size)%90)
+		}
 		n, err := client.stderr.Write(chunk)
-		if err != nil || n != size { t.Fatalf("Write(%d) = %d, %v", size, n, err) }
+		if err != nil || n != size {
+			t.Fatalf("Write(%d) = %d, %v", size, n, err)
+		}
 		want += string(chunk)
-		if len(want) > stderrLimit { want = want[len(want)-stderrLimit:] }
-		if got := client.Stderr(); got != want { t.Fatalf("diagnostic tail differs after writing %d bytes: got %d bytes, want %d", size, len(got), len(want)) }
+		if len(want) > stderrLimit {
+			want = want[len(want)-stderrLimit:]
+		}
+		if got := client.Stderr(); got != want {
+			t.Fatalf("diagnostic tail differs after writing %d bytes: got %d bytes, want %d", size, len(got), len(want))
+		}
 	}
 	chunk := bytes.Repeat([]byte("diagnostic\n"), 401)
 	if allocs := testing.AllocsPerRun(10000, func() { _, _ = client.stderr.Write(chunk) }); allocs != 0 {
@@ -480,4 +491,179 @@ func TestCloseSessionUsesShortTimeout(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("CloseSession took too long (%v), expected ~%v", elapsed, closeSessionTimeout)
 	}
+}
+
+func TestClientNotificationQueueLosslessBurst(t *testing.T) {
+	const totalChunks = 5000
+	var (
+		mu      sync.Mutex
+		msgBuf  strings.Builder
+		thBuf   strings.Builder
+		userBuf strings.Builder
+	)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce sync.Once
+	client := &Client{
+		failed: make(chan struct{}),
+		done:   make(chan struct{}),
+		notify: make(chan Notification),
+		notificationHandler: func(n Notification) {
+			firstOnce.Do(func() {
+				close(started)
+				<-release
+			})
+			var body struct {
+				Update struct {
+					Kind    string `json:"sessionUpdate"`
+					Text    string `json:"text"`
+					Content struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"update"`
+			}
+			if err := json.Unmarshal(n.Params, &body); err != nil {
+				return
+			}
+			text := body.Update.Text
+			if body.Update.Content.Type == "text" {
+				text = body.Update.Content.Text
+			}
+			mu.Lock()
+			switch body.Update.Kind {
+			case "agent_message_chunk":
+				msgBuf.WriteString(text)
+			case "agent_thought_chunk":
+				thBuf.WriteString(text)
+			case "user_message_chunk":
+				userBuf.WriteString(text)
+			}
+			mu.Unlock()
+		},
+	}
+	client.startNotifications()
+	defer func() {
+		close(client.failed)
+		<-client.notificationDone
+	}()
+
+	// Trigger consumer block on the first chunk so the queue fills up completely.
+	if !client.enqueueNotification(Notification{
+		Method: "session/update",
+		Params: json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"START|"}}}`),
+	}) {
+		t.Fatal("failed to enqueue initial chunk")
+	}
+	<-started
+
+	var wantMsg, wantTh, wantUser strings.Builder
+	wantMsg.WriteString("START|")
+	for i := 0; i < totalChunks; i++ {
+		tok := fmt.Sprintf("m%d,", i)
+		wantMsg.WriteString(tok)
+		if !client.enqueueNotification(Notification{
+			Method: "session/update",
+			Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}`, tok)),
+		}) {
+			t.Fatalf("enqueue agent_message_chunk %d failed", i)
+		}
+	}
+	for i := 0; i < 500; i++ {
+		tok := fmt.Sprintf("t%d,", i)
+		wantTh.WriteString(tok)
+		if !client.enqueueNotification(Notification{
+			Method: "session/update",
+			Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","text":%q}}`, tok)),
+		}) {
+			t.Fatalf("enqueue agent_thought_chunk %d failed", i)
+		}
+	}
+	for i := 0; i < 500; i++ {
+		tok := fmt.Sprintf("u%d,", i)
+		wantUser.WriteString(tok)
+		if !client.enqueueNotification(Notification{
+			Method: "session/update",
+			Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"s1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":%q}}}`, tok)),
+		}) {
+			t.Fatalf("enqueue user_message_chunk %d failed", i)
+		}
+	}
+
+	close(release)
+	client.waitNotifications()
+
+	if got := client.DroppedNotifications(); got != 0 {
+		t.Fatalf("DroppedNotifications() = %d, want 0", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if msgBuf.String() != wantMsg.String() {
+		t.Fatalf("agent_message_chunk mismatch: got len %d, want len %d", msgBuf.Len(), wantMsg.Len())
+	}
+	if thBuf.String() != wantTh.String() {
+		t.Fatalf("agent_thought_chunk mismatch: got len %d, want len %d", thBuf.Len(), wantTh.Len())
+	}
+	if userBuf.String() != wantUser.String() {
+		t.Fatalf("user_message_chunk mismatch: got len %d, want len %d", userBuf.Len(), wantUser.Len())
+	}
+}
+
+func TestClientNotificationQueueBackpressureUnblocksOnClose(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	client := &Client{
+		failed: make(chan struct{}),
+		done:   make(chan struct{}),
+		notify: make(chan Notification),
+		notificationHandler: func(Notification) {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		},
+	}
+	client.startNotifications()
+
+	// Block consumer on item 0.
+	client.enqueueNotification(Notification{Method: "session/update", Params: json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[]}}`)})
+	<-entered
+
+	// Fill all notificationQueueLimit slots with non-coalesceable control frames.
+	for i := 0; i < notificationQueueLimit; i++ {
+		if !client.enqueueNotification(Notification{
+			Method: "session/update",
+			Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[%d]}}`, i)),
+		}) {
+			t.Fatalf("unexpected failure filling slot %d", i)
+		}
+	}
+
+	// Next non-coalesceable frame must apply backpressure rather than dropping or panicking.
+	blockedDone := make(chan bool, 1)
+	go func() {
+		blockedDone <- client.enqueueNotification(Notification{
+			Method: "session/update",
+			Params: json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[99999]}}`),
+		})
+	}()
+
+	select {
+	case <-blockedDone:
+		t.Fatal("expected producer to block under backpressure when queue is full of non-coalesceable frames")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Closing/invalidating the client must unblock the producer immediately without deadlock.
+	client.invalidate()
+	select {
+	case ok := <-blockedDone:
+		if ok {
+			t.Fatal("expected enqueueNotification to return false after transport invalidated")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("producer deadlocked on shutdown")
+	}
+	close(release)
+	<-client.notificationDone
 }

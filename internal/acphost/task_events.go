@@ -130,7 +130,7 @@ func (s *Service) publishTaskEventLocked(tabID string, event events.Event) event
 	oldProjectionError := snapshot.ProjectionError
 	snapshot.Advance()
 	event = snapshot.Route(event)
-	if started, ok := event.Payload.(events.RunStarted); ok { event.BaoziID = started.EngineID }
+	if started, ok := event.Payload.(events.RunStarted); ok { event.CompanionID = started.EngineID }
 	snapshot.Apply(event)
 	if (snapshot.ProjectionError != "" && oldProjectionError == "") || event.Type == events.EventUserMessageChunk {
 		s.publishCheckpointLocked(snapshot)

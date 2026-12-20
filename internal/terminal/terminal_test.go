@@ -207,7 +207,7 @@ func TestTerminalActivityPreventsStaleReap(t *testing.T) {
 			svc, session, frames := startTerminalForIdleTest(t, time.Hour, time.Hour)
 			cutoff := time.Now().Add(-time.Second)
 			svc.mu.Lock()
-			session.lastActive = cutoff.Add(-time.Second)
+			session.setLastActive(cutoff.Add(-time.Second))
 			svc.mu.Unlock()
 			var err error
 			if operation == "write" {
@@ -236,25 +236,61 @@ func TestTerminalActivityPreventsStaleReap(t *testing.T) {
 	}
 }
 
-func TestTerminalOutputDoesNotRenewIdle(t *testing.T) {
+func TestTerminalOutputRenewsIdle(t *testing.T) {
 	idleSince := time.Now().Add(-time.Hour)
 	var output strings.Builder
 	session := &terminalSession{
-		output:     strings.NewReader("unsolicited background output"),
-		lastActive: idleSince,
-		done:       make(chan struct{}),
+		output: strings.NewReader("active dev server output"),
+		done:   make(chan struct{}),
 		sendFrame: func(frame TerminalFrame) error {
 			output.WriteString(frame.Data)
 			return nil
 		},
 	}
+	session.setLastActive(idleSince)
 	svc := &TerminalService{}
 	svc.readSession(session)
-	if output.String() != "unsolicited background output" {
+	if output.String() != "active dev server output" {
 		t.Fatalf("output = %q", output.String())
 	}
-	if !session.lastActive.Equal(idleSince) {
-		t.Fatal("background output renewed idle timeout")
+	if !session.lastActivityTime().After(idleSince) {
+		t.Fatal("PTY output did not renew idle timeout")
+	}
+}
+
+func TestTerminalShellArgsAndFallbackPaths(t *testing.T) {
+	for _, name := range []string{"pwsh.exe", "powershell.exe"} {
+		args := shellArgs(name)
+		hasNoLogo := false
+		for _, a := range args {
+			if strings.EqualFold(a, "-NoProfile") {
+				t.Fatalf("interactive shellArgs(%q) must not hardcode -NoProfile: %v", name, args)
+			}
+			if strings.EqualFold(a, "-NoLogo") {
+				hasNoLogo = true
+			}
+		}
+		if !hasNoLogo {
+			t.Fatalf("interactive shellArgs(%q) missing -NoLogo: %v", name, args)
+		}
+	}
+	if args := shellArgs("cmd.exe"); len(args) != 1 || args[0] != "/Q" {
+		t.Fatalf("shellArgs(cmd.exe) = %v, want [/Q]", args)
+	}
+
+	candidates := fallbackShellCandidates(`C:\Windows`, `C:\Program Files`)
+	if len(candidates) != 3 {
+		t.Fatalf("fallbackShellCandidates len = %d, want 3", len(candidates))
+	}
+	wantPaths := []string{
+		filepath.Join(`C:\Program Files`, "PowerShell", "7", "pwsh.exe"),
+		filepath.Join(`C:\Windows`, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+		filepath.Join(`C:\Windows`, "System32", "cmd.exe"),
+	}
+	for i, want := range wantPaths {
+		if candidates[i].path != want {
+			t.Fatalf("candidate[%d].path = %q, want %q", i, candidates[i].path, want)
+		}
 	}
 }
 
@@ -403,111 +439,161 @@ func TestTerminalRunOneShotAndCancel(t *testing.T) {
 }
 
 func TestShutdownStopsReaperAndIsRepeatable(t *testing.T) {
-    svc := &TerminalService{}
-    svc.mu.Lock()
-    svc.startReaper()
-    done := svc.reaperDone
-    svc.mu.Unlock()
-    for i := 0; i < 2; i++ {
-        ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-        err := Shutdown(ctx, svc)
-        cancel()
-        if err != nil { t.Fatalf("Shutdown %d: %v", i, err) }
-    }
-    select {
-    case <-done:
-    default: t.Fatal("reaper still running")
-    }
-    svc.mu.Lock()
-    closing := svc.closing
-    svc.mu.Unlock()
-    if !closing { t.Fatal("terminal admission remains open") }
+	svc := &TerminalService{}
+	svc.mu.Lock()
+	svc.startReaper()
+	done := svc.reaperDone
+	svc.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := Shutdown(ctx, svc)
+		cancel()
+		if err != nil {
+			t.Fatalf("Shutdown %d: %v", i, err)
+		}
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("reaper still running")
+	}
+	svc.mu.Lock()
+	closing := svc.closing
+	svc.mu.Unlock()
+	if !closing {
+		t.Fatal("terminal admission remains open")
+	}
 }
 
 func TestTerminalStopRemovesSessionAndShutdownReturns(t *testing.T) {
-    svc, session, _ := startTerminalForIdleTest(t, time.Hour, time.Hour)
-    if err := svc.Stop(session.id); err != nil { t.Fatal(err) }
-    select {
-    case <-session.processDone:
-    case <-time.After(15 * time.Second): t.Fatal("stopped process did not exit")
-    }
-    deadline := time.After(5 * time.Second)
-    for {
-        svc.mu.Lock()
-        _, exists := svc.sessions[session.id]
-        svc.mu.Unlock()
-        if !exists { break }
-        select {
-        case <-deadline: t.Fatal("stopped session remains in map")
-        case <-time.After(time.Millisecond):
-        }
-    }
-    ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-    defer cancel()
-    if err := Shutdown(ctx, svc); err != nil { t.Fatalf("Shutdown after Stop: %v", err) }
+	svc, session, _ := startTerminalForIdleTest(t, time.Hour, time.Hour)
+	if err := svc.Stop(session.id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-session.processDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("stopped process did not exit")
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		svc.mu.Lock()
+		_, exists := svc.sessions[session.id]
+		svc.mu.Unlock()
+		if !exists {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("stopped session remains in map")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Shutdown(ctx, svc); err != nil {
+		t.Fatalf("Shutdown after Stop: %v", err)
+	}
 }
 
 func TestShutdownWaitsForAlreadyStoppingSession(t *testing.T) {
-    processDone := make(chan struct{})
-    cleanupDone := make(chan struct{})
-    session := &terminalSession{id: "stopping", stopping: true, processDone: processDone, cleanupDone: cleanupDone}
-    svc := &TerminalService{sessions: map[string]*terminalSession{session.id: session}}
-    ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-    defer cancel()
-    result := make(chan error, 1)
-    go func() { result <- Shutdown(ctx, svc) }()
-    select {
-    case err := <-result: t.Fatalf("Shutdown returned before process exit: %v", err)
-    case <-time.After(20 * time.Millisecond):
-    }
-    close(processDone)
-    close(cleanupDone)
-    if err := <-result; err != nil { t.Fatalf("Shutdown of already-stopping session: %v", err) }
+	processDone := make(chan struct{})
+	cleanupDone := make(chan struct{})
+	session := &terminalSession{id: "stopping", stopping: true, processDone: processDone, cleanupDone: cleanupDone}
+	svc := &TerminalService{sessions: map[string]*terminalSession{session.id: session}}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- Shutdown(ctx, svc) }()
+	select {
+	case err := <-result:
+		t.Fatalf("Shutdown returned before process exit: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(processDone)
+	close(cleanupDone)
+	if err := <-result; err != nil {
+		t.Fatalf("Shutdown of already-stopping session: %v", err)
+	}
 }
 
-
 func TestShutdownDuringFailedStartFrame(t *testing.T) {
-    svc := &TerminalService{}
-    entered, release := make(chan struct{}), make(chan struct{})
-    startResult := make(chan error, 1)
-    cwd := t.TempDir()
-    go func() {
-        startResult <- svc.Stream(cwd, 80, 24, func(frame TerminalFrame) error {
-            if frame.Type == "start" { close(entered); <-release; return errors.New("start delivery failed") }
-            return nil
-        })
-    }()
-    select { case <-entered: case <-time.After(15*time.Second): t.Fatal("start frame not reached") }
-    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-    defer cancel()
-    result := make(chan error, 1)
-    go func() { result <- Shutdown(ctx, svc) }()
-    for {
-        svc.mu.Lock(); closing := svc.closing; svc.mu.Unlock()
-        if closing { break }
-        select { case <-ctx.Done(): t.Fatal("shutdown did not start"); case <-time.After(time.Millisecond): }
-    }
-    close(release)
-    if err := <-startResult; err == nil { t.Fatal("expected start failure") }
-    if err := <-result; err != nil { t.Fatalf("shutdown after failed start: %v", err) }
+	svc := &TerminalService{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	startResult := make(chan error, 1)
+	cwd := t.TempDir()
+	go func() {
+		startResult <- svc.Stream(cwd, 80, 24, func(frame TerminalFrame) error {
+			if frame.Type == "start" {
+				close(entered)
+				<-release
+				return errors.New("start delivery failed")
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("start frame not reached")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- Shutdown(ctx, svc) }()
+	for {
+		svc.mu.Lock()
+		closing := svc.closing
+		svc.mu.Unlock()
+		if closing {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("shutdown did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(release)
+	if err := <-startResult; err == nil {
+		t.Fatal("expected start failure")
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("shutdown after failed start: %v", err)
+	}
 }
 
 func TestShutdownWaitsForExitCallback(t *testing.T) {
-    svc := &TerminalService{}
-    entered, release := make(chan struct{}), make(chan struct{})
-    id, err := svc.Start(t.TempDir(), 80, 24, func(frame TerminalFrame) error {
-        if frame.Type == "exit" { close(entered); <-release }
-        return nil
-    })
-    if err != nil { t.Fatal(err) }
-    go func() { _ = svc.Stop(id) }()
-    select { case <-entered: case <-time.After(15*time.Second): close(release); t.Fatal("exit callback not reached") }
-    ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-    err = Shutdown(ctx, svc)
-    cancel()
-    if err == nil { close(release); t.Fatal("shutdown returned before exit callback finished") }
-    close(release)
-    ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-    defer cancel()
-    if err := Shutdown(ctx, svc); err != nil { t.Fatalf("shutdown after callback: %v", err) }
+	svc := &TerminalService{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	id, err := svc.Start(t.TempDir(), 80, 24, func(frame TerminalFrame) error {
+		if frame.Type == "exit" {
+			close(entered)
+			<-release
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = svc.Stop(id) }()
+	select {
+	case <-entered:
+	case <-time.After(15 * time.Second):
+		close(release)
+		t.Fatal("exit callback not reached")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	err = Shutdown(ctx, svc)
+	cancel()
+	if err == nil {
+		close(release)
+		t.Fatal("shutdown returned before exit callback finished")
+	}
+	close(release)
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Shutdown(ctx, svc); err != nil {
+		t.Fatalf("shutdown after callback: %v", err)
+	}
 }

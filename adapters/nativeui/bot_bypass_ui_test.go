@@ -1,11 +1,7 @@
 package nativeui
 
 import (
-	"bytes"
 	"context"
-	"image"
-	"image/color"
-	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +14,6 @@ import (
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/agent"
 	"tangbao/internal/events"
-	"tangbao/internal/group"
 	"tangbao/internal/provider"
 	"tangbao/internal/tangma"
 )
@@ -155,16 +150,17 @@ func TestBotBypassRenderRowsSuppressesEmptyDeepAboveAsideReply(t *testing.T) {
 	}
 	tt.Frame()
 	has(t, tt, "目前正在整理资料。")
-	// The transcript must not show a frozen "正在输入…" bubble above the aside reply.
-	// Note: topbar still shows "正在输入…", so verify there is at most one occurrence (topbar only).
-	typingCount := 0
+	// The transcript must not show a frozen waiting indicator bubble above the aside reply.
+	// Note: topbar still shows the live waiting label, so verify there is at most one occurrence (topbar only).
+	waitingCount := 0
 	for _, txt := range tt.Texts() {
-		if strings.TrimSpace(txt) == "正在输入…" {
-			typingCount++
+		trimmed := strings.TrimSpace(txt)
+		if trimmed == "正在思考…" || trimmed == "正在组织回复…" || trimmed == "正在输入…" {
+			waitingCount++
 		}
 	}
-	if typingCount > 1 {
-		t.Fatalf("expected no frozen '正在输入…' bubble in transcript above aside reply, found %d occurrences in %v", typingCount, tt.Texts())
+	if waitingCount > 1 {
+		t.Fatalf("expected no frozen waiting bubble in transcript above aside reply, found %d occurrences in %v", waitingCount, tt.Texts())
 	}
 
 	// With showProcess=true and literally zero Deep content, empty Deep row is still suppressed.
@@ -200,8 +196,8 @@ func TestBotBypassTopbarStoppingStatusWithoutProcess(t *testing.T) {
 	tt.Frame()
 
 	has(t, tt, "正在停止…")
-	if tt.HasText("正在输入…") {
-		t.Fatalf("expected topbar to show '正在停止…' instead of '正在输入…', texts=%v", tt.Texts())
+	if tt.HasText("正在输入…") || tt.HasText("正在思考…") {
+		t.Fatalf("expected topbar to show '正在停止…' instead of waiting indicator, texts=%v", tt.Texts())
 	}
 }
 
@@ -305,7 +301,7 @@ func TestBotBypassAsyncTurnEndedFallbackPreservesMsgIDOnInactiveTab(t *testing.T
 		rawText: "补充一条要求",
 		done:    true,
 	}}
-	app.bot.activeTabID = "baozi:tangbao:side-other"
+	app.bot.activeTabID = "companion:tangbao:side-other"
 
 	// Async triage hits turn-end before admitting -> emits aside RunFinished(turn_ended).
 	app.onBotEvent(events.Event{
@@ -385,138 +381,6 @@ func TestBotBypassApprovalCancelledSetsCancelledState(t *testing.T) {
 	}
 }
 
-func TestBotGroupSteerActiveSpeakerImagesNoToastAndMentionCursor(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var nonAdmin string
-
-	runner := group.TurnRunnerFunc(func(ctx context.Context, req group.TurnRequest, _ func(string)) (group.TurnResult, error) {
-		if nonAdmin != "" && req.TargetBaozi == nonAdmin {
-			select {
-			case <-started:
-			default:
-				close(started)
-			}
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return group.TurnResult{}, ctx.Err()
-			}
-			return group.TurnResult{Content: "member finished"}, nil
-		}
-		return group.TurnResult{Content: "admin reply"}, nil
-	})
-
-	app, tt := setupS3P6Group(t, runner)
-	room := createS3P6Group(t, app, tt)
-	for _, m := range room.Members {
-		if m != room.AdminID {
-			nonAdmin = m
-			break
-		}
-	}
-	if nonAdmin == "" {
-		t.Fatalf("expected a non-admin member in %+v", room.Members)
-	}
-
-	// Configure providers: admin model does NOT support images, non-admin speaker DOES support images.
-	noImg, yesImg := false, true
-	app.bot.providersLoaded = true
-	app.bot.providers = []provider.ProviderInfo{{
-		ID:         "p1",
-		Name:       "Mock",
-		Enabled:    true,
-		Configured: true,
-		Model:      "text-only",
-		Models: []provider.ProviderModel{
-			{ID: "text-only", Images: &noImg},
-			{ID: "vision-pro", Images: &yesImg},
-		},
-	}}
-	for i := range app.bot.baozis {
-		if app.bot.baozis[i].Spec.Slug == room.AdminID {
-			app.bot.baozis[i].Spec.ProviderID = "p1"
-			app.bot.baozis[i].Spec.Model = "text-only"
-		} else {
-			app.bot.baozis[i].Spec.ProviderID = "p1"
-			app.bot.baozis[i].Spec.Model = "vision-pro"
-		}
-	}
-
-	// Create a valid tiny PNG attachment.
-	imgPath := filepath.Join(t.TempDir(), "sample.png")
-	var pngBuf bytes.Buffer
-	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
-	img.Set(0, 0, color.RGBA{R: 255, A: 255})
-	if err := png.Encode(&pngBuf, img); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(imgPath, pngBuf.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	th := app.bot.groups.threads[room.ID]
-	if th == nil {
-		t.Fatal("expected group thread")
-	}
-
-	// Start a run addressed to @nonAdmin so nonAdmin becomes ActiveSpeaker(room.ID).
-	if !app.sendBotGroup(room, th, "@"+nonAdmin+" 开始工作") {
-		t.Fatal("expected initial non-admin group send to start")
-	}
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("timed out waiting for %q to become active speaker", nonAdmin)
-	}
-	if got := app.deps.Groups.ActiveSpeaker(room.ID); got != nonAdmin {
-		t.Fatalf("expected ActiveSpeaker=%q, got %q", nonAdmin, got)
-	}
-
-	// Steer without @mention while attaching an image: must check ActiveSpeaker (vision-pro), NOT AdminID (text-only)!
-	app.mu.Lock()
-	app.pendingToasts = nil
-	app.mu.Unlock()
-	th.attachments.AddPaths(imgPath)
-	if !app.sendBotGroup(room, th, "看这张图") {
-		t.Fatalf("expected un-mentioned group steer with image to succeed for vision-capable ActiveSpeaker, err=%q", th.attachments.Error)
-	}
-	app.mu.Lock()
-	toasts := append([]string(nil), app.pendingToasts...)
-	app.mu.Unlock()
-	for _, msg := range toasts {
-		if strings.Contains(msg, "已插话补充给群内成员") {
-			t.Fatalf("expected noisy steer toast to be removed, got toasts=%v", toasts)
-		}
-	}
-	close(release)
-	if th.runDone != nil {
-		select {
-		case <-th.runDone:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for group run to finish")
-		}
-	}
-	app.drainBotUI()
-	tt.Frame()
-
-	// Verify @mention Tab completion puts caret at the end so subsequent typing appends after "@<name> ".
-	click(t, tt, "输入")
-	tt.Type("@")
-	tt.Frame()
-	tt.Key(0, ui.KeyTab)
-	tt.Frame()
-	if !strings.HasPrefix(th.draft, "@") || !strings.HasSuffix(th.draft, " ") {
-		t.Fatalf("expected @mention Tab completion to end with space, got %q", th.draft)
-	}
-	beforeType := th.draft
-	tt.Type("hi")
-	tt.Frame()
-	if th.draft != beforeType+"hi" {
-		t.Fatalf("expected caret at end after @mention Tab completion, got %q want %q", th.draft, beforeType+"hi")
-	}
-}
-
 func TestBotModelCapsuleOmitsOAuthAccountLabel(t *testing.T) {
 	app, tt := newTestApp(t)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
@@ -543,10 +407,10 @@ func TestBotModelCapsuleOmitsOAuthAccountLabel(t *testing.T) {
 			Models:       []provider.ProviderModel{{ID: "gpt-5"}},
 		},
 	}
-	for i := range app.bot.baozis {
-		if app.bot.baozis[i].Spec.Slug == app.bot.activeBaozi {
-			app.bot.baozis[i].Spec.ProviderID = "codex-1"
-			app.bot.baozis[i].Spec.Model = "gpt-5"
+	for i := range app.bot.companions {
+		if app.bot.companions[i].Spec.Slug == app.bot.activeCompanion {
+			app.bot.companions[i].Spec.ProviderID = "codex-1"
+			app.bot.companions[i].Spec.Model = "gpt-5"
 		}
 	}
 	tt.Frame()
@@ -561,11 +425,11 @@ func TestBotModelCapsuleOmitsOAuthAccountLabel(t *testing.T) {
 
 func TestMarkdownFileSchemeAndWindowsPathResolution(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		want := `C:\Users\tester\.answer-me-with-html\pages\p.html`
+		want := `C:\Users\18860\.answer-me-with-html\pages\p.html`
 		for _, raw := range []string{
-			`file://C:\Users\tester\.answer-me-with-html\pages\p.html`,
-			`file:///C:\Users\tester\.answer-me-with-html\pages\p.html`,
-			`FILE://C:\Users\tester\.answer-me-with-html\pages\p.html`,
+			`file://C:\Users\18860\.answer-me-with-html\pages\p.html`,
+			`file:///C:\Users\18860\.answer-me-with-html\pages\p.html`,
+			`FILE://C:\Users\18860\.answer-me-with-html\pages\p.html`,
 			`file:///C:/Users/18860/.answer-me-with-html/pages/p.html`,
 		} {
 			got, ok := parseFileSchemePath(raw)
@@ -610,7 +474,7 @@ func TestWriteFileAtomic0600ClearsDisabledSkillsAndPreservesUnknownFrontmatter(t
 	initial := strings.Join([]string{
 		"---",
 		"custom_note: \"keep-me\"",
-		"name: \"测试包子\"",
+		"name: \"测试伙伴\"",
 		"reasoning_effort: \"high\"",
 		"permission_mode: ask",
 		"disabled_skills:",
@@ -623,13 +487,13 @@ func TestWriteFileAtomic0600ClearsDisabledSkillsAndPreservesUnknownFrontmatter(t
 		t.Fatal(err)
 	}
 
-	updatedSpec := tangma.BaoziSpec{
-		Slug:    "test-baozi",
-		Name:    "测试包子",
+	updatedSpec := tangma.CompanionSpec{
+		Slug:    "test-companion",
+		Name:    "测试伙伴",
 		Persona: "hello persona\n",
 		// DisabledSkills and ReasoningEffort intentionally cleared.
 	}
-	serialized, err := serializeBaoziPersona(updatedSpec)
+	serialized, err := serializeCompanionPersona(updatedSpec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +514,7 @@ func TestWriteFileAtomic0600ClearsDisabledSkillsAndPreservesUnknownFrontmatter(t
 			t.Fatalf("expected cleared frontmatter key %q not to resurrect on disk, got:\n%s", forbidden, content)
 		}
 	}
-	reloaded, err := tangma.LoadBaoziSpec("test-baozi", content)
+	reloaded, err := tangma.LoadCompanionSpec("test-companion", content)
 	if err != nil {
 		t.Fatal(err)
 	}

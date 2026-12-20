@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// secretStore is the OS credential store holding the vault's master key.
+// SecretStore is the OS credential store holding the vault's master key.
 // mygo's SecretsModule satisfies it; tests inject an in-memory store so a
 // test run never touches the user's keychain.
 type SecretStore interface {
@@ -26,14 +26,38 @@ type SecretStore interface {
 	Delete(key string) error
 }
 
+var (
+	ErrVaultMasterKeyMissing    = errors.New("secrets vault: master key missing while secrets.bin exists")
+	ErrVaultKeyStoreUnavailable = errors.New("secrets vault: credential store unavailable")
+	ErrVaultInvalidMasterKey    = errors.New("secrets vault: invalid master key")
+	ErrVaultCorrupt             = errors.New("secrets vault: vault cannot be decrypted or parsed")
+)
+
+// VaultError describes a fail-loud vault or credential-store failure without
+// exposing secret material.
+type VaultError struct {
+	Op     string
+	Reason string
+	Err    error
+}
+
+func (e *VaultError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("secrets vault (%s): %s", e.Op, e.Reason)
+	}
+	return fmt.Sprintf("secrets vault (%s): %v", e.Op, e.Err)
+}
+
+func (e *VaultError) Unwrap() error { return e.Err }
+
 func NewSecretsService(dir, service string, keys SecretStore, writeAtomic func(string, string, []byte) error) *SecretsService {
- return &SecretsService{dir: dir, service: service, keys: keys, writeAtomic: writeAtomic}
+	return &SecretsService{dir: dir, service: service, keys: keys, writeAtomic: writeAtomic}
 }
 
 type SecretsService struct {
- writeAtomic func(string, string, []byte) error
-	dir string
-	mu  sync.Mutex
+	writeAtomic func(string, string, []byte) error
+	dir         string
+	mu          sync.Mutex
 	// service names the credential store entry, "tangbao" when empty.
 	service string
 	// keys replaces the OS credential store. Tests set it so a test run
@@ -41,14 +65,15 @@ type SecretsService struct {
 	keys SecretStore
 }
 
-// SecretStatus reports the latest quarantined vault; it never exposes secret values.
+// SecretStatus reports the vault's filesystem metadata and any legacy backup
+// files; it never exposes secret values.
 type SecretStatus struct {
-	Recovered  bool      `json:"recovered"`
-	VaultExists bool     `json:"vaultExists"`
-	NeedsRecovery bool   `json:"needsRecovery"`
-	BackupCount int      `json:"backupCount"`
-	BackupPath string    `json:"backupPath"`
-	BackupAt   time.Time `json:"backupAt"`
+	Recovered     bool      `json:"recovered"`
+	VaultExists   bool      `json:"vaultExists"`
+	NeedsRecovery bool      `json:"needsRecovery"`
+	BackupCount   int       `json:"backupCount"`
+	BackupPath    string    `json:"backupPath"`
+	BackupAt      time.Time `json:"backupAt"`
 }
 
 // secretStore returns the credential store holding this vault's master key.
@@ -63,102 +88,98 @@ func (s *SecretsService) secretStore() SecretStore {
 	return mygo.Secrets.Service(service)
 }
 
-// quarantineVault renames an undecryptable secrets.bin so the vault can be
-// recreated without losing the old bytes on disk.
-func quarantineVault(dir string) error {
-	src := filepath.Join(dir, "secrets.bin")
-	dst := filepath.Join(dir, fmt.Sprintf("secrets.bin.broken-%d", time.Now().Unix()))
-	if err := os.Rename(src, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func (s *SecretsService) read() (map[string]string, []byte, error) {
-	return s.readMode(true)
-}
-
-func (s *SecretsService) readMode(recoverVault bool) (map[string]string, []byte, error) {
+func (s *SecretsService) readMode(initializeIfNew bool) (map[string]string, []byte, error) {
 	store := s.secretStore()
+	vaultPath := filepath.Join(s.dir, "secrets.bin")
+
 	key, err := store.Get("master-key")
-	if errors.Is(err, mygo.ErrSecretNotFound) {
-		_, statErr := os.Stat(filepath.Join(s.dir, "secrets.bin"))
+	if err != nil {
+		if !errors.Is(err, mygo.ErrSecretNotFound) {
+			return nil, nil, &VaultError{
+				Op:     "get_master_key",
+				Reason: err.Error(),
+				Err:    fmt.Errorf("%w: %w", ErrVaultKeyStoreUnavailable, err),
+			}
+		}
+		_, statErr := os.Stat(vaultPath)
 		if statErr == nil {
-			if !recoverVault { return nil, nil, errors.New("vault master key missing") }
-			// The vault exists but its master key is gone (credential entry
-			// cleared or restored from another machine). Those bytes cannot be
-			// recovered; quarantine them and start a fresh vault so provider
-			// editing keeps working instead of failing forever.
-			if qerr := quarantineVault(s.dir); qerr != nil {
-				return nil, nil, qerr
+			// Fail loud: never overwrite master-key or silently quarantine secrets.bin
+			// when an encrypted vault already exists on disk.
+			return nil, nil, &VaultError{
+				Op:     "open_vault",
+				Reason: "secrets.bin exists on disk without master-key in credential store",
+				Err:    ErrVaultMasterKeyMissing,
 			}
-			key = make([]byte, 32)
-			if _, rerr := io.ReadFull(rand.Reader, key); rerr != nil {
-				return nil, nil, rerr
-			}
-			if serr := store.Set("master-key", key); serr != nil {
-				return nil, nil, serr
-			}
-			return map[string]string{}, key, nil
 		}
 		if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, statErr
+			return nil, nil, &VaultError{
+				Op:     "stat_vault",
+				Reason: statErr.Error(),
+				Err:    statErr,
+			}
 		}
-		if !recoverVault { return map[string]string{}, nil, nil }
+		if !initializeIfNew {
+			return map[string]string{}, nil, nil
+		}
+		// First-run bootstrap: both secrets.bin and master-key are absent.
 		key = make([]byte, 32)
-		if _, err = io.ReadFull(rand.Reader, key); err != nil {
-			return nil, nil, err
+		if _, rerr := io.ReadFull(rand.Reader, key); rerr != nil {
+			return nil, nil, &VaultError{Op: "generate_master_key", Reason: rerr.Error(), Err: rerr}
 		}
-		err = store.Set("master-key", key)
+		if serr := store.Set("master-key", key); serr != nil {
+			return nil, nil, &VaultError{
+				Op:     "store_master_key",
+				Reason: serr.Error(),
+				Err:    fmt.Errorf("%w: %w", ErrVaultKeyStoreUnavailable, serr),
+			}
+		}
+		return map[string]string{}, key, nil
 	}
-	if err != nil {
-		return nil, nil, err
-	}
+
 	if len(key) != 32 {
-		return nil, nil, errors.New("invalid master key length")
+		return nil, nil, &VaultError{
+			Op:     "validate_master_key",
+			Reason: fmt.Sprintf("invalid master key length %d (expected 32)", len(key)),
+			Err:    ErrVaultInvalidMasterKey,
+		}
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &VaultError{Op: "init_cipher", Reason: err.Error(), Err: err}
 	}
 	g, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &VaultError{Op: "init_gcm", Reason: err.Error(), Err: err}
 	}
-	b, err := os.ReadFile(filepath.Join(s.dir, "secrets.bin"))
+	b, err := os.ReadFile(vaultPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, key, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &VaultError{Op: "read_vault", Reason: err.Error(), Err: err}
 	}
-	var plain []byte
 	if len(b) < g.NonceSize()+g.Overhead() {
-		err = errors.New("invalid vault")
-	} else {
-		plain, err = g.Open(nil, b[:g.NonceSize()], b[g.NonceSize():], nil)
+		return nil, nil, &VaultError{
+			Op:     "decrypt_vault",
+			Reason: "vault file is truncated or malformed",
+			Err:    ErrVaultCorrupt,
+		}
+	}
+	plain, err := g.Open(nil, b[:g.NonceSize()], b[g.NonceSize():], nil)
+	if err != nil {
+		return nil, nil, &VaultError{
+			Op:     "decrypt_vault",
+			Reason: "AES-GCM authentication failed",
+			Err:    fmt.Errorf("%w: %w", ErrVaultCorrupt, err),
+		}
 	}
 	var values map[string]string
-	if err == nil {
-		err = json.Unmarshal(plain, &values)
-		if err == nil && values == nil { err = errors.New("invalid vault contents") }
-	}
-	if err != nil {
-		if !recoverVault { return nil, nil, errors.New("invalid vault") }
-		// The vault cannot be decrypted with the current master key (key rotated,
-		// restored backup, or a damaged blob). Quarantine it and start empty with
-		// a fresh key instead of blocking every provider write behind a dead vault.
-		if qerr := quarantineVault(s.dir); qerr != nil {
-			return nil, nil, qerr
+	if err := json.Unmarshal(plain, &values); err != nil || values == nil {
+		return nil, nil, &VaultError{
+			Op:     "parse_vault",
+			Reason: "vault payload is invalid JSON",
+			Err:    ErrVaultCorrupt,
 		}
-		fresh := make([]byte, 32)
-		if _, rerr := io.ReadFull(rand.Reader, fresh); rerr != nil {
-			return nil, nil, rerr
-		}
-		if serr := store.Set("master-key", fresh); serr != nil {
-			return nil, nil, serr
-		}
-		return map[string]string{}, fresh, nil
 	}
 	return values, key, nil
 }
@@ -182,8 +203,7 @@ func (s *SecretsService) writeVault(values map[string]string, key []byte) error 
 	return s.writeAtomic(s.dir, "secrets.bin", g.Seal(nonce, nonce, b, nil))
 }
 
-// lookup returns the secret stored for name, "" when there is none. It is
-// unexported: no bound service exposes secret values.
+// Lookup returns the secret stored for name, or "" when there is none.
 func (s *SecretsService) Lookup(name string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -194,9 +214,8 @@ func (s *SecretsService) Lookup(name string) (string, error) {
 	return values[name], nil
 }
 
-// lookupAll returns every stored secret by name, as a copy. Decrypting the
-// vault once serves a whole provider list instead of once per provider.
-// It is unexported for the same reason as lookup.
+// LookupAll returns every stored secret by name as a copy so one vault
+// decryption serves a whole provider list.
 func (s *SecretsService) LookupAll() (map[string]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -253,7 +272,9 @@ func (s *SecretsService) Status() (SecretStatus, error) {
 			status.Recovered, status.BackupPath, status.BackupAt = true, path, backupAt
 		}
 	}
-	if status.VaultExists { status.Recovered = false }
+	if status.VaultExists {
+		status.Recovered = false
+	}
 	return status, nil
 }
 func (s *SecretsService) Set(provider, key string) error {
@@ -262,7 +283,7 @@ func (s *SecretsService) Set(provider, key string) error {
 	if provider == "" || key == "" {
 		return fmt.Errorf("provider and key must be nonempty")
 	}
-	values, master, err := s.read()
+	values, master, err := s.readMode(true)
 	if err != nil {
 		return err
 	}
@@ -272,9 +293,12 @@ func (s *SecretsService) Set(provider, key string) error {
 func (s *SecretsService) Delete(provider string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	values, master, err := s.read()
+	values, master, err := s.readMode(false)
 	if err != nil {
 		return err
+	}
+	if master == nil {
+		return nil
 	}
 	delete(values, provider)
 	return s.writeVault(values, master)

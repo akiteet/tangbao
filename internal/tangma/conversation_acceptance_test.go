@@ -62,9 +62,9 @@ func TestAcceptanceScenario1_CoalesceThreeSupplementsWithAttachmentBeforeFirstRe
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: &agent.Registry{}}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,7 +92,7 @@ func TestAcceptanceScenario1_CoalesceThreeSupplementsWithAttachmentBeforeFirstRe
 		}
 	}
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 	close(releaseConfigure)
 
 	if err := <-done; err != nil {
@@ -186,9 +186,9 @@ func TestAcceptanceScenario2_StreamingRevisionPreservesPartialTextAndPreventsOld
 	}
 
 	svc := NewService(Deps{StateDir: t.TempDir()})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -261,7 +261,7 @@ func TestAcceptanceScenario3_ToolStartBoundaryBlocksUnstartedSendInSameBatch(t *
 	}
 
 	dir := t.TempDir()
-	path, err := SessionPath(dir, "baozi:demo:main")
+	path, err := SessionPath(dir, "companion:demo:main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,13 +273,13 @@ func TestAcceptanceScenario3_ToolStartBoundaryBlocksUnstartedSendInSameBatch(t *
 	}
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: dir, Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{
 		Provider: prov,
 		Tools:    reg,
 		Append:   func(m agent.Message) error { return AppendMessage(path, m) },
 	}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, path: path, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, path: path, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -296,7 +296,7 @@ func TestAcceptanceScenario3_ToolStartBoundaryBlocksUnstartedSendInSameBatch(t *
 	}
 	// Wait deterministically for Coordinator to admit the restriction before releasing read_report.
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 	close(releaseRead)
 
 	if err := <-done; err != nil {
@@ -380,9 +380,9 @@ func TestAcceptanceScenario4_AlreadySubmittedSendReportsHonestStateAndNeverResen
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -394,7 +394,7 @@ func TestAcceptanceScenario4_AlreadySubmittedSendReportsHonestStateAndNeverResen
 		t.Fatal(err)
 	}
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 
 	// Before receipt arrives, runtime MUST have reported honest already-submitted status (NOT claiming retracted).
 	sawHonestNotice := false
@@ -460,9 +460,9 @@ func TestAcceptanceScenario5_FinishingFollowupWithAttachmentDeduplicatesRetry(t 
 	}
 
 	svc := NewService(Deps{StateDir: t.TempDir()})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: &agent.Registry{}}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -549,9 +549,9 @@ func TestAcceptanceScenario6_AsideUnavailableAndQuotedStopKeywordNeverAbortTurn(
 	}
 
 	svc := NewService(Deps{StateDir: t.TempDir()})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -563,7 +563,7 @@ func TestAcceptanceScenario6_AsideUnavailableAndQuotedStopKeywordNeverAbortTurn(
 		t.Fatal(err)
 	}
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 	close(releaseTool)
 
 	if err := <-done; err != nil {
@@ -630,9 +630,9 @@ func TestRegression_SpiderManVenomToIronManPivotsDeepAndWritesFile(t *testing.T)
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:test:main"
+	tabID := "companion:test:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "test", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "test", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -700,9 +700,9 @@ func TestAcceptance_StopAllCancelsTurnAndReportsInFlightTool(t *testing.T) {
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -779,9 +779,9 @@ func TestAcceptance_MidWaitSteerInvalidatesStalePendingApproval(t *testing.T) {
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{Provider: prov, Tools: reg}
-	if err := svc.Register(tabID, StartedSession{Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 

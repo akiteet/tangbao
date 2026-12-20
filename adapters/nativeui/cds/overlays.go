@@ -57,7 +57,7 @@ func Drawer(c *ui.Context, pal Palette, open *bool, title string, body func()) u
 			Children(func() {
 				ui.Text(c, title).
 					FontSize(TextFootnote).
-					FontWeight(600).
+					FontWeight(WeightSemibold).
 					TextColor(pal.TextPrimary).
 					SingleLine()
 				if IconButton(c, pal, "close", "关闭", false).Clicked() {
@@ -142,7 +142,7 @@ func ModalShellSized(c *ui.Context, pal Palette, open *bool, title string, width
 				Children(func() {
 					ui.Text(c, title).
 						FontSize(TextHeading).
-						FontWeight(600).
+						FontWeight(WeightSemibold).
 						TextColor(pal.TextPrimary).
 						Grow(1).
 						MinWidth(0).
@@ -199,7 +199,7 @@ func BoundedStatusBanner(c *ui.Context, pal Palette, text string, tone Tone, max
 				Children(func() {
 					ui.Text(c, text).
 						FontSize(TextCaption).
-						LineHeight(1.4).
+						LineHeight(LineHeightUI).
 						TextColor(fg).
 						FillWidth().
 						MinWidth(0).
@@ -407,7 +407,7 @@ func CommandPalette(c *ui.Context, pal Palette, open *bool, query *string, items
 								IconView(c, item.Icon, IconSizeSM, pal.TextSecondary)
 							}
 							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Text(c, item.Title).FontSize(TextFootnote).FontWeight(500).TextColor(pal.TextPrimary).SingleLine()
+								ui.Text(c, item.Title).FontSize(TextFootnote).FontWeight(WeightMedium).TextColor(pal.TextPrimary).SingleLine()
 								if item.Subtitle != "" {
 									ui.Text(c, item.Subtitle).FontSize(TextCaption).TextColor(pal.TextMuted).SingleLine()
 								}

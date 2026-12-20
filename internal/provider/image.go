@@ -348,8 +348,11 @@ func resolveImageModelForProvider(p ProviderInfo, wantedModel string) string {
 			return m.ID
 		}
 	}
-	if strings.Contains(strings.ToLower(p.BaseURL), "generativelanguage.googleapis.com") {
-		return "gemini-2.5-flash-image"
+	if trimmed := strings.TrimSpace(p.Model); LooksLikeImageGenModel(trimmed) {
+		return trimmed
 	}
-	return "gpt-image-1"
+	if transport.IsOfficialGeminiHost(p.BaseURL) {
+		return transport.FallbackGeminiImageModel()
+	}
+	return transport.FallbackOpenAIImageModel()
 }

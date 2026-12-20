@@ -6,11 +6,71 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/acphost"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
+	"unicode/utf8"
 )
+
+func (it *codeChatItem) appendText(delta string) {
+	if delta == "" {
+		return
+	}
+	if it.textBuf.Len() == 0 && it.text != "" {
+		it.textBuf.WriteString(it.text)
+	}
+	it.textBuf.WriteString(delta)
+	it.text = it.textBuf.String()
+}
+
+func (it *codeChatItem) appendThinking(delta string) {
+	if delta == "" {
+		return
+	}
+	if it.thinkingBuf.Len() == 0 && it.thinking != "" {
+		it.thinkingBuf.WriteString(it.thinking)
+	}
+	it.thinkingBuf.WriteString(delta)
+	it.thinking = it.thinkingBuf.String()
+}
+
+func (it *codeChatItem) setToolOutput(out string) {
+	it.toolOutputBuf.Reset()
+	it.toolOutputTruncated = false
+	it.toolOutput = ""
+	it.appendToolOutput(out)
+}
+
+func (it *codeChatItem) appendToolOutput(chunk string) {
+	if chunk == "" || it.toolOutputTruncated {
+		return
+	}
+	if it.toolOutputBuf.Len() == 0 && it.toolOutput != "" {
+		it.toolOutputBuf.WriteString(it.toolOutput)
+	}
+	remaining := maxCodeToolOutputBytes - it.toolOutputBuf.Len()
+	if remaining <= 0 {
+		it.toolOutputBuf.WriteString(codeToolOutputTruncatedNote)
+		it.toolOutputTruncated = true
+		it.toolOutput = it.toolOutputBuf.String()
+		return
+	}
+	if len(chunk) > remaining {
+		cut := remaining
+		for cut > 0 && !utf8.RuneStart(chunk[cut]) {
+			cut--
+		}
+		it.toolOutputBuf.WriteString(chunk[:cut])
+		it.toolOutputBuf.WriteString(codeToolOutputTruncatedNote)
+		it.toolOutputTruncated = true
+		it.toolOutput = it.toolOutputBuf.String()
+		return
+	}
+	it.toolOutputBuf.WriteString(chunk)
+	it.toolOutput = it.toolOutputBuf.String()
+}
 
 func (a *App) sendCodeInput(text string, attachments *cds.ComposerAttachments) bool {
 	return a.sendCodeInputForSession(nil, nil, text, attachments)
@@ -29,8 +89,7 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 			a.Notify("请先添加并选择项目目录")
 			return false
 		}
-		a.createCodeTask(a.code.activeProject)
-		task = a.activeCodeTask()
+		task = a.ensureMainWorkspaceForProject(a.code.activeProject)
 	}
 	if task == nil {
 		return false
@@ -57,19 +116,13 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 	}
 
 	engineID := sess.engineID
-	if isRemovedNativeEngine(engineID, "") {
-		engineID = ""
-	}
 	if engineID == "" {
 		engineID = task.EngineID
-	}
-	if isRemovedNativeEngine(engineID, "") {
-		engineID = ""
 	}
 	if engineID == "" {
 		engineID = a.code.selectedEngine
 	}
-	if engineID == "" || isRemovedNativeEngine(engineID, "") {
+	if engineID == "" {
 		engineID = a.pickPreferredVisibleEngine(a.code.engines)
 	}
 	if engineID == "" {
@@ -97,9 +150,9 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 	if a.deps.ACP == nil {
 		sess.items = append(sess.items,
 			&codeChatItem{id: a.nextCodeID(), kind: codeItemUser, text: text, attachments: input.Attachments, done: true},
-			&codeChatItem{id: a.nextCodeID(), kind: codeItemNotice, text: "ACP 引擎服务未就绪，无法发送消息", done: true},
+			&codeChatItem{id: a.nextCodeID(), kind: codeItemNotice, text: "编程引擎服务未就绪，无法发送消息", done: true},
 		)
-		sess.lastError = "ACP 引擎服务未就绪"
+		sess.lastError = "编程引擎服务未就绪"
 		return false
 	}
 
@@ -116,6 +169,7 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 	sess.lastError = ""
 	sess.stopReason = ""
 	sess.starting = true
+	sess.turnStartedAt = time.Now()
 	sess.list.ScrollToEnd()
 
 	taskCwd := task.effectiveCwd()
@@ -135,6 +189,11 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 	}
 	sess.turnID++
 	turnID := sess.turnID
+	var preSendChoices []codeConfigSelection
+	if len(sess.pendingChoices) > 0 {
+		preSendChoices = append([]codeConfigSelection(nil), sess.pendingChoices...)
+		sess.pendingChoices = nil
+	}
 	currentSession := func() *codeSession {
 		if a.code.sessions[tabID] != sess || sess.turnID != turnID {
 			return nil
@@ -154,6 +213,7 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 					}
 					s.starting = false
 					s.running = false
+					s.turnStartedAt = time.Time{}
 					errText := err.Error()
 					s.lastError = errText
 					if strings.Contains(strings.ToLower(errText), "provider") || strings.Contains(strings.ToLower(errText), "key") {
@@ -171,6 +231,22 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 				})
 				return
 			}
+			if len(preSendChoices) > 0 {
+				if cfgErr := applyCodeConfigSelections(acpSvc, tabID, preSendChoices); cfgErr != nil {
+					a.runOnUI(func() {
+						a.Notify("设置引擎失败：" + cfgErr.Error())
+					})
+				}
+				preSendChoices = nil
+			}
+			a.hydrateCodeACPMetadata(acpSvc, tabID, "")
+		} else if len(preSendChoices) > 0 {
+			if cfgErr := applyCodeConfigSelections(acpSvc, tabID, preSendChoices); cfgErr != nil {
+				a.runOnUI(func() {
+					a.Notify("设置引擎失败：" + cfgErr.Error())
+				})
+			}
+			preSendChoices = nil
 			a.hydrateCodeACPMetadata(acpSvc, tabID, "")
 		}
 
@@ -220,6 +296,7 @@ func (a *App) sendCodeInputForSession(task *codeTask, sess *codeSession, text st
 			}
 			s.starting = false
 			s.running = false
+			s.turnStartedAt = time.Time{}
 			a.finalizeActiveAssistantItem(s)
 			if err != nil {
 				s.lastError = err.Error()
@@ -258,6 +335,7 @@ func (a *App) stopCodeSession(tabID string) {
 		sess.turnID++
 		sess.starting = false
 		sess.running = false
+		sess.turnStartedAt = time.Time{}
 		a.finalizeActiveAssistantItem(sess)
 		sess.stopReason = string(events.RunStatusCancelled)
 	}
@@ -291,6 +369,7 @@ func (a *App) closeCodeSession(tabID string) {
 		}
 		sess.starting = false
 		sess.running = false
+		sess.turnStartedAt = time.Time{}
 		a.finalizeActiveAssistantItem(sess)
 		sess.stopReason = string(events.RunStatusCancelled)
 	}
@@ -455,6 +534,9 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 		})
 	case events.RunStarted:
 		sess.turnInput, sess.turnOutput, sess.turnCacheRead, sess.turnCacheWrite = 0, 0, 0, 0
+		if sess.turnStartedAt.IsZero() {
+			sess.turnStartedAt = time.Now()
+		}
 		sess.running = true
 		sess.starting = false
 		sess.lastError = ""
@@ -466,14 +548,14 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 		sess.starting = false
 		it := a.activeAssistantItem(sess, true)
 		it.thinkingStreaming = false
-		it.text += p.Text
+		it.appendText(p.Text)
 	case events.ReasoningDelta:
 		if !sess.running {
 			return true
 		}
 		sess.starting = false
 		it := a.activeAssistantItem(sess, true)
-		it.thinking += p.Text
+		it.appendThinking(p.Text)
 		it.thinkingStreaming = true
 	case events.ToolStarted:
 		if !sess.running {
@@ -504,7 +586,7 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 			it.toolArgs = string(p.Details.Arguments)
 		}
 		if p.Output != "" {
-			it.toolOutput = p.Output
+			it.setToolOutput(p.Output)
 		}
 		if it.toolTitle == "" && p.Details.Title != "" {
 			it.toolTitle = p.Details.Title
@@ -524,7 +606,7 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 			}
 			sess.items = append(sess.items, it)
 		}
-		it.toolOutput += p.Chunk
+		it.appendToolOutput(p.Chunk)
 	case events.ToolFinished:
 		it := a.findToolItem(sess, p.ToolCallID)
 		if it == nil {
@@ -545,7 +627,7 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 			it.toolStatus = string(events.ToolStatusSuccess)
 		}
 		if p.Output != "" {
-			it.toolOutput = p.Output
+			it.setToolOutput(p.Output)
 		}
 		if p.Error != "" {
 			it.toolError = p.Error
@@ -559,6 +641,7 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 	case events.RunFinished:
 		sess.running = false
 		sess.starting = false
+		sess.turnStartedAt = time.Time{}
 		a.finalizeActiveAssistantItem(sess)
 		if p.StopReason != "" {
 			sess.stopReason = string(p.StopReason)
@@ -602,11 +685,16 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 				}
 			}
 			if a.deps.CodeHost != nil {
+				ch := a.deps.CodeHost
+				sessID := ev.SessionID
 				unreadTrue := true
-				_, _ = a.deps.CodeHost.UpdateSessionStatus(context.Background(), codehost.UpdateSessionStatusReq{
-					SessionID: ev.SessionID,
-					Unread:    &unreadTrue,
-				})
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					_, err := ch.UpdateSessionStatus(ctx, codehost.UpdateSessionStatusReq{
+						SessionID: sessID,
+						Unread:    &unreadTrue,
+					})
+					return err
+				}, nil)
 			}
 		}
 		if task != nil {
@@ -708,11 +796,10 @@ func (a *App) onCodeEvent(ev events.Event) bool {
 				CanResume:          &p.CanResume,
 			}
 			ch := a.deps.CodeHost
-			if a.win == nil {
-				_, _ = ch.UpdateSessionStatus(context.Background(), req)
-			} else {
-				go func() { _, _ = ch.UpdateSessionStatus(context.Background(), req) }()
-			}
+			a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+				_, err := ch.UpdateSessionStatus(ctx, req)
+				return err
+			}, nil)
 		}
 	case events.CommandsUpdated:
 		var cmds []codeSlashCommand

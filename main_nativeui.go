@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -41,17 +40,19 @@ var applyWindowTheme = func(string) {}
 var initializeWindowTheme = func(uintptr) {}
 
 func main() {
+	mygo.App.SetName("糖包")
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
 	configureUpdater()
 	core, err := openCoreServices(mygo.Theme.SetSource)
 	if err != nil {
 		log.Fatal(err)
 	}
-	mygo.App.SetName("糖包")
 	deps, closeCodeDB, err := nativeDeps(core)
 	if err != nil {
 		log.Fatal(err)
 	}
-	app := nativeui.NewApp(deps)
 	var closeOnce sync.Once
 	var closeErr error
 	closeServices := func() error {
@@ -60,23 +61,39 @@ func main() {
 		})
 		return closeErr
 	}
+	lifecycle := newApplicationLifecycle(closeServices, mygo.App.Quit, mygo.App.Relaunch)
+	deps.RelaunchApp = func() error {
+		lifecycle.requestRelaunch()
+		return nil
+	}
+	app := nativeui.NewApp(deps)
 	boot, err := storage.BootstrapDir()
 	if err != nil {
 		log.Fatal(err)
 	}
-	storage.Configure(storage.Config{SourceDir: core.dir, BootstrapDir: boot, Close: closeServices,
+	storage.Configure(storage.Config{
+		SourceDir:    core.dir,
+		BootstrapDir: boot,
+		Close:        closeServices,
 		Relaunch: func() error {
-			exe, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			cmd := exec.Command(exe, os.Args[1:]...)
-			cmd.Env = os.Environ()
-			return cmd.Start()
+			lifecycle.requestRelaunch()
+			return nil
 		},
-		Quit: mygo.App.Quit,
+		Quit: lifecycle.start,
 	})
-	lifecycle := newApplicationLifecycle(closeServices, mygo.App.Quit)
+	var mainWinMu sync.Mutex
+	var mainWin *mygo.Window
+	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+		mainWinMu.Lock()
+		win := mainWin
+		mainWinMu.Unlock()
+		if win != nil {
+			win.Restore()
+			win.Show()
+			win.Focus()
+		}
+		mygo.App.Focus()
+	})
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		if !lifecycle.ready.Load() {
 			e.PreventDefault()
@@ -96,10 +113,20 @@ func main() {
 			BackgroundColor: "light-dark(#f2f0ec, #0a0a0b)",
 			Content:         ui.View(app.View),
 		})
+		mainWinMu.Lock()
+		mainWin = win
+		mainWinMu.Unlock()
 		initializeWindowTheme(win.NativeHandle())
 		app.SetThemeObserver(applyWindowTheme)
 		app.AttachWindow(win)
-		win.OnClosed(app.Close)
+		win.OnClosed(func() {
+			mainWinMu.Lock()
+			if mainWin == win {
+				mainWin = nil
+			}
+			mainWinMu.Unlock()
+			app.Close()
+		})
 		app.Start()
 	})
 	err = mygo.App.Run()
@@ -257,15 +284,15 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 			ProjectInstructions: readProjectInstructions,
 			GlobalInstructions:  core.state.globalAgentInstructions,
 			Resources:           func(id string) (any, error) { return skillSvc.CodeResources(id) },
-			BaoziResources: func(id, baoziSlug string, disabledSkills []string) (any, error) {
-				set, err := skillSvc.CodeResourcesForBaozi(id, baoziSlug)
+			CompanionResources: func(id, companionSlug string, disabledSkills []string) (any, error) {
+				set, err := skillSvc.CodeResourcesForCompanion(id, companionSlug)
 				if err != nil {
 					return nil, err
 				}
 				return resources.FilterCodeResources(set, disabledSkills), nil
 			},
-			LoadSkill: func(id, baoziSlug, skillName string, disabledSkills []string) (string, string, error) {
-				return skillSvc.GetSkillContentForBaozi(id, baoziSlug, skillName, disabledSkills)
+			LoadSkill: func(id, companionSlug, skillName string, disabledSkills []string) (string, string, error) {
+				return skillSvc.GetSkillContentForCompanion(id, companionSlug, skillName, disabledSkills)
 			},
 			WorkspaceTools: func(root string, workspace tools.Workspace) (*agent.Registry, error) {
 				tools.SetImageModelSummary(providers.ImageGenSummary)
@@ -280,13 +307,13 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 				workspace.VisionModelKey = providers.VisionModelKey
 				workspace.VisionCache = visionCache
 				return tools.NewWorkspaceRegistry(root, workspace, fileService, gitService, approvals, &tools.FileSnapshots{},
-					terminal.ResolveShell, tools.MarkToolFailure, filepath.Join(core.dir, "skills"))
+					terminal.ResolveAgentShell, tools.MarkToolFailure, filepath.Join(core.dir, "skills"))
 			},
 			ComposePrompt: func(global, project string, names []string, resources any) string {
 				return composeCodePromptWithTools(global, project, names, resources.(CodeResourceSet))
 			},
-			ComposeBaoziPrompt: func(name, slug, global, project string, names []string, resources any) string {
-				return composeBaoziPromptWithTools(name, slug, global, project, names, resources.(CodeResourceSet))
+			ComposeCompanionPrompt: func(name, slug, global, project string, names []string, resources any) string {
+				return composeCompanionPromptWithTools(name, slug, global, project, names, resources.(CodeResourceSet))
 			},
 			NewProvider: func(cfg tangma.ProviderConfig, prompt string) agent.Provider {
 				return &tangma.Provider{
@@ -314,18 +341,57 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 		if rawEffort, ok := st.Settings["bot.reasoningEffort"].(string); ok {
 			native.SetReasoningEffort(rawEffort)
 		}
+		if rawShell, ok := st.Settings[terminal.DefaultShellSettingKey].(string); ok {
+			terminal.SetDefaultShellPreference(rawShell)
+		}
 	}
+
+	settingsWriter := newAsyncSettingsWriter(250*time.Millisecond, func(batch map[string]any) error {
+		var themeMode string
+		hasTheme := false
+		var stateErr, themeErr error
+		nonTheme := 0
+		for k, v := range batch {
+			if k == "theme" {
+				if mode, ok := v.(string); ok {
+					themeMode = mode
+					hasTheme = true
+				}
+				continue
+			}
+			nonTheme++
+		}
+		if nonTheme > 0 {
+			state, err := core.state.Load()
+			if err != nil {
+				stateErr = err
+			} else {
+				if state.Settings == nil {
+					state.Settings = make(map[string]any)
+				}
+				for k, v := range batch {
+					if k == "theme" {
+						continue
+					}
+					state.Settings[k] = v
+				}
+				_, stateErr = core.state.Save(state)
+			}
+		}
+		if hasTheme {
+			_, themeErr = core.theme.SetMode(themeMode)
+		}
+		return errors.Join(stateErr, themeErr)
+	})
 
 	version := mygo.App.Version()
 	if version == "" {
 		// A plain go build does not embed mygo's package metadata.
-		version = "0.1.0"
+		version = "0.1.1"
 	}
-	groups := newBaoziGroupService(native, core.dir, filepath.Join(core.dir, "baozis"), bus.Emit)
 	return nativeui.Deps{
 		Dir: core.dir, StateDir: core.dir, LogDir: core.dir, Version: version,
 		DB: core.index, Memory: core.memories, Approval: approvals, Tangma: native, ACP: acp, CodeHost: wrappedCodeHost, ADEView: adeView,
-		Groups:    groups,
 		Providers: providers, Git: gitService, Files: fileService, Events: bus,
 		ListADECards: adeView.ListCards,
 		GetADECard:   adeView.GetCard,
@@ -344,11 +410,7 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 				Command: command,
 			}, func(string) {})
 		},
-		AppendADEAction: func(targetID string, isGroup bool, rec events.ADEActionRecord) error {
-			if isGroup {
-				_, err := groups.AppendADEAction(targetID, rec)
-				return err
-			}
+		AppendADEAction: func(targetID string, _ bool, rec events.ADEActionRecord) error {
 			return native.AppendADEAction(targetID, rec)
 		},
 		TangmaTurnDeps: func(tabID string) tangma.Deps {
@@ -366,6 +428,7 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 				state.Settings = make(map[string]any)
 			}
 			state.Settings["theme"] = string(persistedTheme(state))
+			settingsWriter.ApplyOverlay(state.Settings)
 			return state.Settings, nil
 		},
 		SaveSetting: func(key string, value any) error {
@@ -377,24 +440,19 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 				if mode == "auto" {
 					mode = string(mygo.ThemeSystem)
 				}
-				_, err := core.theme.SetMode(mode)
-				return err
+				return settingsWriter.Set("theme", mode)
 			}
-			state, err := core.state.Load()
-			if err != nil {
-				return err
-			}
-			if state.Settings == nil {
-				state.Settings = make(map[string]any)
-			}
-			state.Settings[key] = value
-			_, err = core.state.Save(state)
-			if err == nil && key == "bot.reasoningEffort" {
+			if key == "bot.reasoningEffort" {
 				if effort, ok := value.(string); ok {
 					native.SetReasoningEffort(effort)
 				}
 			}
-			return err
+			if key == terminal.DefaultShellSettingKey {
+				if pref, ok := value.(string); ok {
+					terminal.SetDefaultShellPreference(pref)
+				}
+			}
+			return settingsWriter.Set(key, value)
 		},
 		Projects: func() ([]nativeui.ProjectInfo, error) {
 			list, err := projects.List()
@@ -403,13 +461,13 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 			}
 			out := make([]nativeui.ProjectInfo, len(list))
 			for i, project := range list {
-				out[i] = nativeui.ProjectInfo(project)
+				out[i] = nativeui.ProjectInfo{Path: project.Path, Name: project.Name}
 			}
 			return out, nil
 		},
 		OpenProject: func(path string) (nativeui.ProjectInfo, error) {
 			project, err := projects.Open(path)
-			return nativeui.ProjectInfo(project), err
+			return nativeui.ProjectInfo{Path: project.Path, Name: project.Name}, err
 		},
 		PickProjectDir: projects.PickProjectDir,
 		RemoveProject:  func(path string) error { return removeNativeProject(projects, path) },
@@ -436,7 +494,7 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 		PickSavePath: func(defaultName string) (string, error) {
 			return mygo.Dialog.Save(mygo.SaveDialogOptions{Title: "保存文件", DefaultPath: defaultName})
 		},
-		BaoziDir:         func() string { return filepath.Join(core.dir, "baozis") },
+		CompanionDir:     func() string { return filepath.Join(core.dir, "companions") },
 		Skills:           skillSvc,
 		PickSkillArchive: platform.PickSkillArchive,
 		PickSkillDir:     platform.PickSkillDirectory,
@@ -486,15 +544,109 @@ func nativeDeps(core *coreServices) (nativeui.Deps, func() error, error) {
 				},
 			}, nil
 		},
-		RelaunchApp: func() error {
-			mygo.App.Relaunch()
-			return nil
-		},
 	}, func() error {
+		flushErr := settingsWriter.Close()
 		unsubADE()
 		adeView.Close()
-		return codeDB.Close()
+		return errors.Join(flushErr, codeDB.Close())
 	}, nil
+}
+
+type asyncSettingsWriter struct {
+	debounce time.Duration
+	write    func(map[string]any) error
+
+	writeMu  sync.Mutex
+	mu       sync.Mutex
+	pending  map[string]any
+	inFlight map[string]any
+	timer    *time.Timer
+	closed   bool
+}
+
+func newAsyncSettingsWriter(debounce time.Duration, write func(map[string]any) error) *asyncSettingsWriter {
+	return &asyncSettingsWriter{
+		debounce: debounce,
+		write:    write,
+	}
+}
+
+func (w *asyncSettingsWriter) Set(key string, value any) error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		if w.write == nil {
+			return nil
+		}
+		w.writeMu.Lock()
+		defer w.writeMu.Unlock()
+		return w.write(map[string]any{key: value})
+	}
+	if w.pending == nil {
+		w.pending = make(map[string]any)
+	}
+	w.pending[key] = value
+	if w.timer == nil {
+		w.timer = time.AfterFunc(w.debounce, func() {
+			if err := w.Flush(); err != nil {
+				log.Printf("async settings flush failed: %v", err)
+			}
+		})
+	} else {
+		w.timer.Reset(w.debounce)
+	}
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *asyncSettingsWriter) ApplyOverlay(dst map[string]any) {
+	if dst == nil {
+		return
+	}
+	w.mu.Lock()
+	for k, v := range w.inFlight {
+		dst[k] = v
+	}
+	for k, v := range w.pending {
+		dst[k] = v
+	}
+	w.mu.Unlock()
+}
+
+func (w *asyncSettingsWriter) Flush() error {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+
+	w.mu.Lock()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	if len(w.pending) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	batch := w.pending
+	w.pending = nil
+	w.inFlight = batch
+	w.mu.Unlock()
+
+	var err error
+	if w.write != nil {
+		err = w.write(batch)
+	}
+
+	w.mu.Lock()
+	w.inFlight = nil
+	w.mu.Unlock()
+	return err
+}
+
+func (w *asyncSettingsWriter) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return w.Flush()
 }
 
 type notifyingCodeHost struct {
@@ -571,8 +723,7 @@ func isUnconfiguredUpdateErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, placeholderUpdateHost) ||
-		strings.Contains(msg, "404") ||
+	return strings.Contains(msg, "404") ||
 		strings.Contains(msg, "no such host")
 }
 
@@ -605,6 +756,28 @@ func (n *notifyingCodeHost) ResolveApproval(ctx context.Context, approvalID, dec
 func (n *notifyingCodeHost) DeleteTask(ctx context.Context, taskID string) error {
 	err := n.Service.DeleteTask(ctx, taskID)
 	if err == nil {
+		n.fire(taskID)
+	}
+	return err
+}
+
+func (n *notifyingCodeHost) DeleteSession(ctx context.Context, sessionID string) error {
+	var taskID string
+	if tasks, err := n.Service.ListTasks(ctx, "", true); err == nil {
+		for _, td := range tasks {
+			for _, s := range td.Sessions {
+				if s.ID == sessionID {
+					taskID = td.Task.ID
+					break
+				}
+			}
+			if taskID != "" {
+				break
+			}
+		}
+	}
+	err := n.Service.DeleteSession(ctx, sessionID)
+	if err == nil && taskID != "" {
 		n.fire(taskID)
 	}
 	return err
@@ -830,9 +1003,9 @@ func emitNativeApproval(bus *nativeui.EventBus, raw string) error {
 }
 
 func closeNativeRuntimes(native *tangma.Service, acp *acphost.Service) error {
-	// ACP owns the terminal hook and has its own ten-second close budget.
-	// Cancel Tangma before waiting on either runtime; one cannot starve the other.
-	deadline := time.NewTimer(10 * time.Second)
+	// Cancel Tangma immediately and bound runtime shutdown so DB/storage close
+	// still finishes within applicationLifecycle's 4-second budget.
+	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	tabs := native.Tabs()
 	for _, tabID := range tabs {
@@ -879,17 +1052,17 @@ func (c *coreServices) rebuildNativeIndex(ctx context.Context) error {
 		if entry.IsDir() {
 			switch len(parts) {
 			case 1:
-				if rel == "." || rel == "baozis" || rel == "agent-sessions" {
+				if rel == "." || rel == "companions" || rel == "agent-sessions" {
 					return nil
 				}
 			case 2:
-				if parts[0] == "baozis" {
+				if parts[0] == "companions" {
 					if _, err := tangma.MainTabID(parts[1]); err == nil {
 						return nil
 					}
 				}
 			case 3:
-				if parts[0] == "baozis" && (parts[2] == "topics" || parts[2] == "sessions") {
+				if parts[0] == "companions" && (parts[2] == "topics" || parts[2] == "sessions") {
 					return nil
 				}
 			}
@@ -910,7 +1083,7 @@ func (c *coreServices) rebuildNativeIndex(ctx context.Context) error {
 				}
 			}
 		case 3:
-			if parts[0] == "baozis" && (parts[2] == "persona.md" || parts[2] == "MEMORY.md") {
+			if parts[0] == "companions" && (parts[2] == "persona.md" || parts[2] == "MEMORY.md") {
 				sources.Topics = append(sources.Topics, path)
 			}
 		case 4:

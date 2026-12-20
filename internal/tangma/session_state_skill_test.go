@@ -64,14 +64,14 @@ func TestRefreshSessionSkillsDuringBusyTurnAppliesAfterFinishAndNextTurn(t *test
 		t.Fatal(err)
 	}
 
-	baoziDir := filepath.Join(dir, "baozis", "coder")
-	if err := os.MkdirAll(filepath.Join(baoziDir, "sessions"), 0o700); err != nil {
+	companionDir := filepath.Join(dir, "companions", "coder")
+	if err := os.MkdirAll(filepath.Join(companionDir, "sessions"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	personaPath := filepath.Join(baoziDir, "persona.md")
+	personaPath := filepath.Join(companionDir, "persona.md")
 	writePersona := func(disabled ...string) {
 		t.Helper()
-		content, err := FormatBaoziPersona(BaoziSpec{
+		content, err := FormatCompanionPersona(CompanionSpec{
 			Slug:           "coder",
 			Name:           "Coder",
 			DisabledSkills: disabled,
@@ -86,7 +86,7 @@ func TestRefreshSessionSkillsDuringBusyTurnAppliesAfterFinishAndNextTurn(t *test
 	// Start with beta-skill disabled for coder.
 	writePersona("beta-skill")
 
-	memSess, err := eng.StartSession("coder", memory.SessionKindBaozi, "main.jsonl")
+	memSess, err := eng.StartSession("coder", memory.SessionKindCompanion, "main.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,35 +112,35 @@ func TestRefreshSessionSkillsDuringBusyTurnAppliesAfterFinishAndNextTurn(t *test
 			},
 			ProjectInstructions: func(string) (string, error) { return "", nil },
 			GlobalInstructions:  func() (string, error) { return "", nil },
-			BaoziResources: func(id, slug string, disabled []string) (any, error) {
-				set, err := skillSvc.CodeResourcesForBaozi(id, slug)
+			CompanionResources: func(id, slug string, disabled []string) (any, error) {
+				set, err := skillSvc.CodeResourcesForCompanion(id, slug)
 				if err != nil {
 					return nil, err
 				}
 				return resources.FilterCodeResources(set, disabled), nil
 			},
 			LoadSkill: func(id, slug, name string, disabled []string) (string, string, error) {
-				return skillSvc.GetSkillContentForBaozi(id, slug, name, disabled)
+				return skillSvc.GetSkillContentForCompanion(id, slug, name, disabled)
 			},
-			ComposeBaoziPrompt: func(name, slug, global, project string, names []string, res any) string {
-				return resources.ComposeBaoziPromptWithTools(name, slug, global, project, names, res.(resources.CodeResourceSet))
+			ComposeCompanionPrompt: func(name, slug, global, project string, names []string, res any) string {
+				return resources.ComposeCompanionPromptWithTools(name, slug, global, project, names, res.(resources.CodeResourceSet))
 			},
 		},
 	})
 
-	tabID := "baozi:coder:main"
+	tabID := "companion:coder:main"
 	a := &agent.Session{Provider: syncProv, Tools: &agent.Registry{}}
-	initialSet, err := skillSvc.CodeResourcesForBaozi("", "coder")
+	initialSet, err := skillSvc.CodeResourcesForCompanion("", "coder")
 	if err != nil {
 		t.Fatal(err)
 	}
 	initialRes := resources.FilterCodeResources(initialSet, []string{"beta-skill"})
-	initialPrompt := resources.ComposeBaoziPromptWithTools("Coder", "coder", "", "", nil, initialRes)
+	initialPrompt := resources.ComposeCompanionPromptWithTools("Coder", "coder", "", "", nil, initialRes)
 	if err := svc.Register(tabID, StartedSession{
 		Agent:          a,
 		Prompt:         initialPrompt,
-		baozi:          "coder",
-		baoziName:      "Coder",
+		companion:          "coder",
+		companionName:      "Coder",
 		chat:           "main",
 		memory:         memSess,
 		path:           memSess.LogPath(),

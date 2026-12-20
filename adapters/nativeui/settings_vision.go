@@ -111,7 +111,7 @@ func (a *App) renderDefaultVisionModelSetting(c *ui.Context, pal cds.Palette) {
 					TextColor(pal.TextPrimary).
 					Role(ui.RoleHeading).
 					Level(2)
-				cds.HelpTipButton(c, pal, "包子模型仅支持文本输入时，按需调用此模型识别图片附件。")
+				cds.HelpTipButton(c, pal, "伙伴模型仅支持文本输入时，按需调用此模型识别图片附件。")
 			})
 
 			trigger := ui.ButtonBase(c).

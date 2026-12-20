@@ -21,9 +21,9 @@ func SessionPath(dir, tabID string) (string, error) {
 	if tabID == "" {
 		return "", errors.New("tab id required")
 	}
-	baozi, chat, err := baoziChat(tabID)
+	companion, chat, err := companionChat(tabID)
 	if err != nil { return "", err }
-	if baozi != "" { return filepath.Join(dir, "baozis", baozi, "sessions", chat+".jsonl"), nil }
+	if companion != "" { return filepath.Join(dir, "companions", companion, "sessions", chat+".jsonl"), nil }
 	sum := sha256.Sum256([]byte(tabID))
 	return filepath.Join(dir, "agent-sessions", hex.EncodeToString(sum[:])+".jsonl"), nil
 }

@@ -4,8 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"tangbao/adapters/nativeui/cds"
@@ -16,11 +17,12 @@ import (
 func TestBotDrawerCenteredProfileHeader(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing active baozi entry")
+		t.Fatal("missing active companion entry")
 	}
 
 	app.bot.drawer = botDrawerSoulMemory
@@ -36,27 +38,24 @@ func TestBotDrawerCenteredProfileHeader(t *testing.T) {
 	view.Frame()
 
 	// Verify centered header elements are present
-	if !view.HasText("演示包子") {
-		t.Fatalf("expected bot display name %q in drawer header, texts=%v", "演示包子", view.Texts())
+	if !view.HasText("演示伙伴") {
+		t.Fatalf("expected bot display name %q in drawer header, texts=%v", "演示伙伴", view.Texts())
 	}
-	if !view.HasText("编辑包子身份") {
-		t.Fatalf("expected edit button '编辑包子身份' in centered profile block, texts=%v", view.Texts())
+	if !view.HasText("编辑伙伴身份") {
+		t.Fatalf("expected edit button '编辑伙伴身份' in centered profile block, texts=%v", view.Texts())
 	}
 
-	// Verify model label is present (e.g., default or model name)
-	modelLabel := strings.TrimSpace(app.botDisplayModel(bz, app.activeThread()))
-	if modelLabel == "" {
-		modelLabel = "跟随全局默认"
+	// Verify slug and synchronized drawer model selector are present in drawer header.
+	if !view.HasText(bz.Spec.Slug) {
+		t.Fatalf("expected slug %q in drawer header, texts=%v", bz.Spec.Slug, view.Texts())
 	}
-	if !view.HasText(modelLabel) {
-		t.Fatalf("expected model label %q in drawer header, texts=%v", modelLabel, view.Texts())
-	}
+	findRect(t, view, "抽屉模型 跟随全局默认")
 
 	// Click edit button and verify identityEditOpen toggles
 	if app.bot.identityEditOpen {
 		t.Fatal("identityEditOpen should be false initially")
 	}
-	click(t, view, "编辑包子身份")
+	click(t, view, "编辑伙伴身份")
 	if !app.bot.identityEditOpen {
 		t.Fatal("clicking edit button should toggle identityEditOpen to true")
 	}
@@ -131,14 +130,15 @@ func TestBotDrawerContextLayerAlignment(t *testing.T) {
 func TestBotDrawerMemorySectionsUniformStructure(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing active baozi entry")
+		t.Fatal("missing active companion entry")
 	}
 
-	app.bot.memBaozi = bz.Spec.Slug
+	app.bot.memCompanion = bz.Spec.Slug
 	app.bot.memLoading = false
 	app.bot.memDirty = false
 	app.bot.memTopics = nil // Empty topics
@@ -178,8 +178,8 @@ func TestBotDrawerMemorySectionsUniformStructure(t *testing.T) {
 	base := filepath.Dir(bz.PersonaPath)
 	app.bot.memTopics = []botTopicFile{
 		{
-			BaoziSlug: bz.Spec.Slug,
-			BaoziName: bz.DisplayName,
+			CompanionSlug: bz.Spec.Slug,
+			CompanionName: bz.DisplayName,
 			Name:      "test_topic.md",
 			Path:      filepath.Join(base, "topics", "test_topic.md"),
 			Content:   "# Test Topic Content",
@@ -234,20 +234,22 @@ func TestBotDrawerModelCapsuleSwitchAndEditDecoupling(t *testing.T) {
 	}
 	app.settings.defaultModel = "deepseek\x00deepseek-v4.1-flash"
 	app.refreshProviders()
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
 	app.bot.drawer = botDrawerSoulMemory
 	app.bot.drawerOpen = true
 	tt.Frame()
 
-	// Drawer shows resolved default model inside the capsule button.
+	// Both topbar and right drawer show resolved default model capsules synchronized on a single source of truth.
 	has(t, tt, "deepseek-v4.1-flash")
-	has(t, tt, "抽屉模型 deepseek-v4.1-flash")
+	findRect(t, tt, "模型 deepseek-v4.1-flash")
+	findRect(t, tt, "抽屉模型 deepseek-v4.1-flash")
 
-	// Clicking the capsule opens the model picker popover and switches models directly without closing (KeepOpenOnSelect).
-	click(t, tt, "抽屉模型 deepseek-v4.1-flash")
-	if !app.bot.drawerModelMenuOpen {
-		t.Fatal("expected drawerModelMenuOpen to be true after clicking capsule")
+	// Clicking the topbar capsule opens the model picker popover and switches models directly without closing (KeepOpenOnSelect).
+	click(t, tt, "模型 deepseek-v4.1-flash")
+	if !app.bot.modelMenuOpen || app.bot.drawerModelMenuOpen {
+		t.Fatalf("expected only topbar modelMenuOpen=true, got top=%v drawer=%v", app.bot.modelMenuOpen, app.bot.drawerModelMenuOpen)
 	}
 	// Unified 2-level style: provider header "DeepSeek" appears once (not repeated per model row).
 	dsCount := 0
@@ -262,25 +264,43 @@ func TestBotDrawerModelCapsuleSwitchAndEditDecoupling(t *testing.T) {
 	has(t, tt, "deepseek-reasoner")
 	click(t, tt, "deepseek-reasoner")
 
-	if !app.bot.drawerModelMenuOpen {
-		t.Fatal("expected drawerModelMenuOpen to stay open after selecting a model so user can keep editing")
+	if !app.bot.modelMenuOpen {
+		t.Fatal("expected modelMenuOpen to stay open after selecting a model so user can keep editing")
 	}
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing active baozi")
+		t.Fatal("missing active companion")
 	}
 	if bz.Spec.ProviderID != "deepseek" || bz.Spec.Model != "deepseek-reasoner" {
 		t.Fatalf("expected model switched to deepseek-reasoner, got provider=%q model=%q", bz.Spec.ProviderID, bz.Spec.Model)
 	}
-	// Clicking outside the popover inside the right drawer dismisses it (non-sticky).
-	drawerRect := findRect(t, tt, "包子详情抽屉")
-	tt.ClickAt(drawerRect.X+12, drawerRect.Y+12)
-	if app.bot.drawerModelMenuOpen {
-		t.Fatal("expected drawerModelMenuOpen to dismiss when clicking outside the popover inside the drawer")
+	// Clicking outside the popover dismisses it, and drawer capsule already reflects deepseek-reasoner.
+	tt.ClickAt(12, 12)
+	if app.bot.modelMenuOpen {
+		t.Fatal("expected modelMenuOpen to dismiss when clicking outside the popover")
 	}
+	findRect(t, tt, "抽屉模型 deepseek-reasoner")
 
-	// Clicking edit button opens identity editor WITHOUT model selection.
-	click(t, tt, "编辑包子身份")
+	// Switching from the right drawer model capsule keeps topbar synchronized too.
+	click(t, tt, "抽屉模型 deepseek-reasoner")
+	if !app.bot.drawerModelMenuOpen || app.bot.modelMenuOpen {
+		t.Fatalf("expected only drawerModelMenuOpen=true, got top=%v drawer=%v", app.bot.modelMenuOpen, app.bot.drawerModelMenuOpen)
+	}
+	click(t, tt, "deepseek-v4.1-flash")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.bot.drawerModelMenuOpen {
+		t.Fatal("expected Escape to dismiss drawer model popover")
+	}
+	findRect(t, tt, "模型 deepseek-v4.1-flash")
+	// Switch back to deepseek-reasoner for downstream assertions.
+	click(t, tt, "抽屉模型 deepseek-v4.1-flash")
+	click(t, tt, "deepseek-reasoner")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Clicking edit button opens unified identity modal WITHOUT model selection.
+	click(t, tt, "编辑伙伴身份")
 	if !app.bot.identityEditOpen {
 		t.Fatal("expected identityEditOpen to be true")
 	}
@@ -291,17 +311,17 @@ func TestBotDrawerModelCapsuleSwitchAndEditDecoupling(t *testing.T) {
 	// Updating identity name takes effect immediately without clicking Save and preserves the capsule-selected model.
 	app.bot.personaName = "糖包改名"
 	tt.Frame()
-	data, err := os.ReadFile(filepath.Join(app.deps.BaoziDir(), "demo", "persona.md"))
+	data, err := os.ReadFile(filepath.Join(app.deps.CompanionDir(), "demo", "persona.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := tangma.LoadBaoziSpec("demo", string(data))
+	spec, err := tangma.LoadCompanionSpec("demo", string(data))
 	if err != nil || spec.Name != "糖包改名" || spec.Model != "deepseek-reasoner" {
 		t.Fatalf("expected name updated and model preserved, got spec=%+v err=%v", spec, err)
 	}
-	click(t, tt, "关闭配置")
+	click(t, tt, "完成")
 
-	// While a turn is running, clicking the drawer model capsule allows switching and notifies "下轮对话后生效".
+	// While a turn is running, clicking the topbar model capsule allows switching and notifies "下轮对话后生效".
 	th := app.activeThread()
 	if th == nil {
 		t.Fatal("missing active thread")
@@ -310,9 +330,9 @@ func TestBotDrawerModelCapsuleSwitchAndEditDecoupling(t *testing.T) {
 	th.restartSession = false
 	th.activeModel = "deepseek-reasoner"
 	tt.Frame()
-	click(t, tt, "抽屉模型 deepseek-reasoner")
-	if !app.bot.drawerModelMenuOpen {
-		t.Fatal("drawer model menu should open while thread is running")
+	click(t, tt, "模型 deepseek-reasoner")
+	if !app.bot.modelMenuOpen {
+		t.Fatal("topbar model menu should open while thread is running")
 	}
 	click(t, tt, "deepseek-v4.1-flash")
 	if th.activeModel != "deepseek-reasoner" {
@@ -327,7 +347,8 @@ func TestBotDrawerModelCapsuleSwitchAndEditDecoupling(t *testing.T) {
 func TestBotDrawerCornerEditBadgeAndCompactPopover(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
 	app.bot.drawer = botDrawerSoulMemory
 	app.bot.drawerOpen = true
@@ -341,61 +362,110 @@ func TestBotDrawerCornerEditBadgeAndCompactPopover(t *testing.T) {
 	}, 400, 800)
 	view.Frame()
 
-	avatarRect := findRect(t, view, "演示包子")
-	editRect := findRect(t, view, "编辑包子身份")
+	avatarRect := findRect(t, view, "演示伙伴")
+	editRect := findRect(t, view, "编辑伙伴身份")
 	if editRect.X < avatarRect.X || editRect.Y < avatarRect.Y {
 		t.Fatalf("expected corner edit badge inside/near avatar bounds, avatar=%+v edit=%+v", avatarRect, editRect)
 	}
 
-	// Clicking the corner edit badge opens the centered identity popover with ONLY name and avatar picker.
-	click(t, view, "编辑包子身份")
+	// Clicking the corner edit badge opens the unified centered Edit Companion modal
+	// with enlarged hero avatar on top, inline shape/color picker (no nested popover, no redundant "形象" header), and name input.
+	click(t, view, "编辑伙伴身份")
 	if !app.bot.identityEditOpen {
 		t.Fatal("expected identityEditOpen to be true after clicking corner edit badge")
 	}
-	has(t, view, "身份设置")
-	has(t, view, "包子名称")
-	has(t, view, "形象与配色")
-	if view.HasText("角色描述") || view.HasText("保存人设") {
-		t.Fatalf("compact identity popover must not show 角色描述 or 保存人设, texts=%v", view.Texts())
+	has(t, view, "编辑伙伴")
+	has(t, view, "伙伴名称")
+	heroRect := findRect(t, view, "伙伴形象预览")
+	nameFieldRect := findRect(t, view, "伙伴名称")
+	if heroRect.W < 96 || heroRect.H < 96 {
+		t.Fatalf("expected enlarged top hero avatar stage (>=96px), got %+v", heroRect)
+	}
+	if heroRect.Y+heroRect.H >= nameFieldRect.Y {
+		t.Fatalf("expected enlarged hero avatar above name field: hero=%+v name=%+v", heroRect, nameFieldRect)
+	}
+	if slices.Contains(view.Texts(), "形象") || view.HasText("角色描述") || view.HasText("保存人设") {
+		t.Fatalf("edit companion modal must omit redundant '形象'/角色描述/保存人设 labels, texts=%v", view.Texts())
+	}
+	// Inline shape & color buttons work directly without opening a nested popover.
+	click(t, view, "形象 麻薯")
+	click(t, view, "颜色 薄荷青")
+	if app.bot.personaAvatar.Glyph != "mochi" || app.bot.personaAvatar.Color != "薄荷青" {
+		t.Fatalf("expected inline picker to update personaAvatar directly, got %+v", app.bot.personaAvatar)
 	}
 
 	// Update name and verify immediate persistence without clicking a Save button.
 	app.bot.personaName = "糖包小助手"
 	view.Frame()
 
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing active baozi after immediate save")
+		t.Fatal("missing active companion after immediate save")
 	}
 	if bz.DisplayName != "糖包小助手" {
 		t.Fatalf("expected updated name immediately, got name=%q", bz.DisplayName)
 	}
 }
 
-func TestMainBotFooterFollowsWorkingOrActiveBaozi(t *testing.T) {
+func TestBotCreateCompanionModalHeroAvatarOnTopAndInlinePicker(t *testing.T) {
+	app, tt := newTestApp(t)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+
+	click(t, tt, "新建伙伴")
+	tt.Frame()
+	if !app.bot.createModalOpen {
+		t.Fatal("expected createModalOpen=true")
+	}
+	heroRect := findRect(t, tt, "伙伴形象预览")
+	nameRect := findRect(t, tt, "伙伴名称")
+	slugRect := findRect(t, tt, "伙伴标识")
+	if heroRect.W < 96 || heroRect.H < 96 {
+		t.Fatalf("expected enlarged hero avatar stage (>=96px), got %+v", heroRect)
+	}
+	if !(heroRect.Y+heroRect.H < nameRect.Y && nameRect.Y < slugRect.Y) {
+		t.Fatalf("expected vertical order hero < name < slug: hero=%+v name=%+v slug=%+v", heroRect, nameRect, slugRect)
+	}
+	if slices.Contains(tt.Texts(), "形象") {
+		t.Fatalf("create modal must omit redundant '形象' section header, texts=%v", tt.Texts())
+	}
+	click(t, tt, "形象 麻薯")
+	click(t, tt, "颜色 薄荷青")
+	if app.bot.createAvatar.Glyph != "mochi" || app.bot.createAvatar.Color != "薄荷青" {
+		t.Fatalf("expected inline create picker to update createAvatar, got %+v", app.bot.createAvatar)
+	}
+	findRect(t, tt, "取消")
+	findRect(t, tt, "创建伙伴")
+	click(t, tt, "取消")
+	if app.bot.createModalOpen {
+		t.Fatal("expected 取消 to close create modal")
+	}
+}
+
+func TestMainBotFooterFollowsWorkingOrActiveCompanion(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
 
-	// Select primary baozi first.
-	app.selectBaozi(tangma.DefaultBaoziSlug)
+	// Select primary companion first.
+	app.selectCompanion(tangma.DefaultCompanionSlug)
 	tt.Frame()
 
 	bz, st := app.mainBotEntry()
-	if bz.Spec.Slug != tangma.DefaultBaoziSlug || st != BaoziStateIdle {
-		t.Fatalf("expected active primary baozi idle, got slug=%q state=%q", bz.Spec.Slug, st)
+	if bz.Spec.Slug != tangma.DefaultCompanionSlug || st != CompanionStateIdle {
+		t.Fatalf("expected active primary companion idle, got slug=%q state=%q", bz.Spec.Slug, st)
 	}
 
-	// Switch active selection to demo while idle -> footer should follow active baozi.
-	app.selectBaozi("demo")
+	// Switch active selection to demo while idle -> footer should follow active companion.
+	app.selectCompanion("demo")
 	tt.Frame()
 	bz, st = app.mainBotEntry()
-	if bz.Spec.Slug != "demo" || st != BaoziStateIdle {
-		t.Fatalf("expected footer to fall back to active demo baozi, got slug=%q state=%q", bz.Spec.Slug, st)
+	if bz.Spec.Slug != "demo" || st != CompanionStateIdle {
+		t.Fatalf("expected footer to fall back to active demo companion, got slug=%q state=%q", bz.Spec.Slug, st)
 	}
 
-	// Switch active back to primary, but make demo actively working -> footer must show working demo baozi!
-	app.selectBaozi(tangma.DefaultBaoziSlug)
-	demoTab := "baozi:demo:main"
+	// Switch active back to primary, but make demo actively working -> footer must show working demo companion!
+	app.selectCompanion(tangma.DefaultCompanionSlug)
+	demoTab := "companion:demo:main"
 	th := app.bot.threads[demoTab]
 	if th == nil {
 		th = &botThread{}
@@ -406,10 +476,10 @@ func TestMainBotFooterFollowsWorkingOrActiveBaozi(t *testing.T) {
 
 	bz, st = app.mainBotEntry()
 	if bz.Spec.Slug != "demo" {
-		t.Fatalf("expected footer to prioritize working baozi demo, got %q", bz.Spec.Slug)
+		t.Fatalf("expected footer to prioritize working companion demo, got %q", bz.Spec.Slug)
 	}
-	if !isWorkingBaoziState(st) {
-		t.Fatalf("expected working state for demo baozi, got %q", st)
+	if !isWorkingCompanionState(st) {
+		t.Fatalf("expected working state for demo companion, got %q", st)
 	}
 
 	// In BOTH WorkspaceChat and WorkspaceCode, the left sidebar footer hides any Bot row and keeps only Settings.
@@ -418,7 +488,7 @@ func TestMainBotFooterFollowsWorkingOrActiveBaozi(t *testing.T) {
 		app.renderMainBotFooter(c, pal)
 	}, 260, 80)
 	chatFooterView.Frame()
-	if chatFooterView.HasText("演示包子") {
+	if chatFooterView.HasText("演示伙伴") {
 		t.Fatal("expected WorkspaceChat bottom-left footer to hide Bot mascot")
 	}
 	findRect(t, chatFooterView, "设置")
@@ -429,14 +499,14 @@ func TestMainBotFooterFollowsWorkingOrActiveBaozi(t *testing.T) {
 		app.renderMainBotFooter(c, pal)
 	}, 260, 80)
 	codeFooterView.Frame()
-	if codeFooterView.HasText("演示包子") {
+	if codeFooterView.HasText("演示伙伴") {
 		t.Fatal("expected WorkspaceCode bottom-left footer to keep Settings only (no old Bot row)")
 	}
 	findRect(t, codeFooterView, "设置")
 
 	// In WorkspaceCode, ADE renders zero Bot desktop-pet overlays.
 	tt.Frame()
-	for _, forbidden := range []string{"主助手形象", "助手形象", "助手 演示包子"} {
+	for _, forbidden := range []string{"主助手形象", "助手形象", "助手 演示伙伴"} {
 		if _, ok := tt.Find(forbidden); ok {
 			t.Fatalf("expected no Bot desktop-pet %q in WorkspaceCode", forbidden)
 		}
@@ -446,7 +516,8 @@ func TestMainBotFooterFollowsWorkingOrActiveBaozi(t *testing.T) {
 func TestBotDrawerUnifiedTabsAndCapabilityToggles(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
 	app.bot.drawer = botDrawerSoulMemory
 	app.bot.drawerOpen = true
@@ -460,7 +531,7 @@ func TestBotDrawerUnifiedTabsAndCapabilityToggles(t *testing.T) {
 	view.Frame()
 
 	// Context belongs to the selected session.
-	for _, tab := range []string{"会话", "人设记忆", "权限"} {
+	for _, tab := range []string{"人设记忆", "技能", "权限", "上下文"} {
 		has(t, view, tab)
 	}
 
@@ -476,12 +547,23 @@ func TestBotDrawerUnifiedTabsAndCapabilityToggles(t *testing.T) {
 	has(t, view, "终端执行")
 	has(t, view, "外部打开")
 	has(t, view, "工作区目录")
+	// Persistent secondary capability captions must be moved to hover tooltips/help tips.
+	for _, caption := range []string{
+		"允许截屏、键鼠模拟与桌面窗口操控",
+		"允许访问网页、抓取内容与在线检索",
+		"允许在工作区内运行本地终端命令",
+		"允许调用系统默认应用打开文件或目录",
+	} {
+		if view.HasText(caption) {
+			t.Fatalf("capability toggle must not show persistent secondary caption %q, texts=%v", caption, view.Texts())
+		}
+	}
 
 	// Toggle 电脑操控 on and verify persistence without altering PermissionMode.
 	click(t, view, "电脑操控开关")
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing active baozi")
+		t.Fatal("missing active companion")
 	}
 	if !bz.Spec.Capabilities.ComputerControl {
 		t.Fatal("expected ComputerControl capability to be persisted as true")
@@ -510,70 +592,67 @@ func TestBotDrawerIdentityAndModelModalsCenteredAndEffortPersists(t *testing.T) 
 	}
 	app.settings.defaultModel = "deepseek\x00deepseek-v4.1-flash"
 	app.refreshProviders()
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
 	app.bot.drawer = botDrawerSoulMemory
 	app.bot.drawerOpen = true
 	tt.Frame()
 
-	drawerRect := findRect(t, tt, "包子详情抽屉")
-	editRect := findRect(t, tt, "编辑包子身份")
-	// Open identity modal and verify horizontal-only centering within drawerRect + vertical anchoring below trigger.
-	click(t, tt, "编辑包子身份")
-	idHeader := findRect(t, tt, "身份设置")
-	if idHeader.X < drawerRect.X {
-		t.Fatalf("identity modal spilled left of right drawer: idHeader=%+v drawer=%+v", idHeader, drawerRect)
+	// Open unified Edit Companion modal and verify enlarged hero avatar sits above form fields.
+	click(t, tt, "编辑伙伴身份")
+	has(t, tt, "编辑伙伴")
+	heroRect := findRect(t, tt, "伙伴形象预览")
+	labelRect := findRect(t, tt, "伙伴名称")
+	if heroRect.Y+heroRect.H >= labelRect.Y {
+		t.Fatalf("expected hero avatar above name field in edit modal: hero=%+v label=%+v", heroRect, labelRect)
 	}
-	if idHeader.Y < editRect.Y+editRect.H {
-		t.Fatalf("identity modal should anchor vertically below edit button, not vertically centered: idHeader=%+v editRect=%+v", idHeader, editRect)
-	}
-	// Clearing the name triggers error banner without dropping focus from the name input (B1).
-	labelRect := findRect(t, tt, "包子名称")
+	// Clearing the name triggers error banner without dropping focus from the name input.
 	tt.ClickAt(labelRect.X+20, labelRect.Y+labelRect.H+16)
 	tt.Key(ui.Ctrl, ui.KeyA)
 	tt.Key(0, ui.KeyBackspace)
-	has(t, tt, "包子名称不能为空")
-	if !tt.Focused("包子名称") {
+	has(t, tt, "伙伴名称不能为空")
+	if !tt.Focused("伙伴名称") {
 		t.Fatal("expected name input to retain focus when error banner appeared")
 	}
 	tt.Type("新糖包")
-	if !tt.Focused("包子名称") {
+	if !tt.Focused("伙伴名称") {
 		t.Fatal("expected name input to retain focus when error banner cleared")
 	}
-	// Clicking outside the identity popover inside the right drawer closes it (non-sticky).
-	tt.ClickAt(drawerRect.X+12, drawerRect.Y+12)
+	// Clicking 完成 dismisses the modal cleanly.
+	click(t, tt, "完成")
 	if app.bot.identityEditOpen {
-		t.Fatal("expected identityEditOpen to dismiss on outside click inside drawer")
+		t.Fatal("expected identityEditOpen to dismiss on 完成 click")
 	}
 
-	// Open right-drawer model popover and verify per-Baozi, model-aware thinking intensity works.
-	click(t, tt, "抽屉模型 deepseek-v4.1-flash")
+	// Open topbar model popover and verify per-Companion, model-aware thinking intensity works.
+	click(t, tt, "模型 deepseek-v4.1-flash")
 	has(t, tt, "思考强度")
 	click(t, tt, "思考强度滑杆")
 	tt.Key(0, ui.KeyEnd)
-	if !app.bot.drawerModelMenuOpen {
+	if !app.bot.modelMenuOpen {
 		t.Fatal("expected model popover to stay open after selecting effort")
 	}
-	bz, ok := app.activeBaoziEntry()
+	bz, ok := app.activeCompanionEntry()
 	if !ok || bz.Spec.ReasoningEffort != "high" {
 		t.Fatalf("expected demo Spec.ReasoningEffort='high', got %+v (ok=%v)", bz.Spec, ok)
 	}
 	if app.deps.Tangma != nil {
-		if eff, ok := app.deps.Tangma.BaoziReasoningEffort("demo"); !ok || eff != "high" {
-			t.Fatalf("expected Tangma.BaoziReasoningEffort('demo')='high', got %q (ok=%v)", eff, ok)
+		if eff, ok := app.deps.Tangma.CompanionReasoningEffort("demo"); !ok || eff != "high" {
+			t.Fatalf("expected Tangma.CompanionReasoningEffort('demo')='high', got %q (ok=%v)", eff, ok)
 		}
 	}
-	// Switching to another Baozi does NOT inherit demo's 'high' effort.
-	tt.ClickAt(drawerRect.X+12, drawerRect.Y+12)
-	app.selectBaozi(tangma.DefaultBaoziSlug)
+	// Switching to another Companion does NOT inherit demo's 'high' effort.
+	tt.ClickAt(12, 12)
+	app.selectCompanion(tangma.DefaultCompanionSlug)
 	tt.Frame()
-	other, ok := app.activeBaoziEntry()
-	if !ok || other.Spec.Slug != tangma.DefaultBaoziSlug || other.Spec.ReasoningEffort != "" {
-		t.Fatalf("expected other baozi (%s) Spec.ReasoningEffort='', got %+v", tangma.DefaultBaoziSlug, other.Spec)
+	other, ok := app.activeCompanionEntry()
+	if !ok || other.Spec.Slug != tangma.DefaultCompanionSlug || other.Spec.ReasoningEffort != "" {
+		t.Fatalf("expected other companion (%s) Spec.ReasoningEffort='', got %+v", tangma.DefaultCompanionSlug, other.Spec)
 	}
 
 	// Switch back to demo and verify model-aware effort ladders (GPT-4o hides effort; Codex shows minimal/xhigh).
-	app.selectBaozi("demo")
+	app.selectCompanion("demo")
 	tt.Frame()
 	if _, err := app.deps.Providers.Upsert(provider.ProviderConfig{
 		ID:      "openai",
@@ -591,7 +670,7 @@ func TestBotDrawerIdentityAndModelModalsCenteredAndEffortPersists(t *testing.T) 
 	app.refreshProviders()
 	tt.Frame()
 
-	click(t, tt, "抽屉模型 deepseek-v4.1-flash")
+	click(t, tt, "模型 deepseek-v4.1-flash")
 	click(t, tt, "gpt-4o")
 	if tt.HasText("思考强度") {
 		t.Fatalf("gpt-4o (non-reasoning) should hide 思考强度, texts=%v", tt.Texts())
@@ -601,7 +680,7 @@ func TestBotDrawerIdentityAndModelModalsCenteredAndEffortPersists(t *testing.T) 
 	click(t, tt, "思考强度滑杆")
 	tt.Key(0, ui.KeyEnd)
 	has(t, tt, "XHigh")
-	bz, _ = app.activeBaoziEntry()
+	bz, _ = app.activeCompanionEntry()
 	if bz.Spec.ReasoningEffort != "xhigh" {
 		t.Fatalf("expected demo Spec.ReasoningEffort='xhigh' for gpt-6.2-sol, got %q", bz.Spec.ReasoningEffort)
 	}
@@ -609,11 +688,11 @@ func TestBotDrawerIdentityAndModelModalsCenteredAndEffortPersists(t *testing.T) 
 	app.bot.reasoningEffort = "medium"
 	tt.Key(0, ui.KeyHome)
 	has(t, tt, "Default")
-	bz, _ = app.activeBaoziEntry()
+	bz, _ = app.activeCompanionEntry()
 	if bz.Spec.ReasoningEffort != "" || !bz.Spec.ReasoningEffortSet {
 		t.Fatalf("expected explicit default effort, got %+v", bz.Spec)
 	}
-	effProv, effModel := app.activeBaoziEffectiveProviderAndModel(bz)
+	effProv, effModel := app.activeCompanionEffectiveProviderAndModel(bz)
 	if eff := app.effectiveBotReasoningEffort(bz, effProv.Kind, effModel); eff != "" {
 		t.Fatalf("expected explicit default effort to stay empty despite legacy fallback, got %q", eff)
 	}
@@ -668,48 +747,49 @@ func TestBotSocialSidebarCardsAndDrawerThreeTabsTopbarHighlight(t *testing.T) {
 	app.settings.defaultModel = "deepseek\x00deepseek-v4.1-flash"
 	app.refreshProviders()
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	click(t, tt, "演示伙伴")
+	tt.Advance(250 * time.Millisecond)
 
 	th := app.activeThread()
 	if th == nil {
 		t.Fatal("missing active thread")
 	}
-	th.messages = append(th.messages, botMessage{Role: "assistant", Content: "这是一条缓存的社交卡片最近消息预览"})
-	app.refreshBaoziLastMessage("demo")
+	th.messages = append(th.messages, botMessage{Role: "assistant", Content: "这是一条缓存的对话消息"})
+	app.refreshCompanionLastMessage("demo")
 	tt.Frame()
 
-	// Social contact card in left sidebar renders name + model + cached preview, and NO side-chat rows.
+	// Direct left sidebar shows all Companions + expanded sessions directly underneath (no shortModel clutter in sidebar).
 	has(t, tt, "deepseek-v4.1-flash")
-	has(t, tt, "这是一条缓存的社交卡片最近消息预览")
 	sidebarRect := findRect(t, tt, "侧栏")
-	if r, ok := tt.Find("主会话"); ok && r.X < sidebarRect.X+sidebarRect.W {
-		t.Fatalf("side chat 主会话 leaked into left sidebar (sidebar=%+v rect=%+v)", sidebarRect, r)
+	mainChatRect := findRect(t, tt, "主会话")
+	if mainChatRect.X < sidebarRect.X || mainChatRect.X+mainChatRect.W > sidebarRect.X+sidebarRect.W-4 {
+		t.Fatalf("expected 主会话 thread strictly inside left sidebar (sidebar=%+v rect=%+v)", sidebarRect, mainChatRect)
 	}
-	if tt.HasText("新建侧边会话") {
-		t.Fatalf("新建侧边会话 button leaked outside closed right drawer: %v", tt.Texts())
+	if slices.Contains(tt.Texts(), "新建会话") {
+		t.Fatalf("expected standalone bottom 新建会话 button removed from session tree, texts=%v", tt.Texts())
 	}
+	findRect(t, tt, "新建会话 演示伙伴")
 
-	// Clicking topbar fingerprint button opens unified drawer to 会话 by default.
-	click(t, tt, "包子详情")
-	findRect(t, tt, "包子详情抽屉")
-	if app.bot.drawer != botDrawerSessions {
-		t.Fatalf("expected default inspector tab botDrawerSessions, got %v", app.bot.drawer)
-	}
-	has(t, tt, "主会话")
-	has(t, tt, "新建侧边会话")
-
-	// Create a side chat directly from right drawer.
+	// Create a side chat directly from the companion card's stationary "+" button.
 	before := len(app.bot.chatsBySlug["demo"])
-	click(t, tt, "新建侧边会话")
+	click(t, tt, "新建会话 演示伙伴")
 	waitFrame(t, tt, func() bool { return len(app.bot.chatsBySlug["demo"]) == before+1 })
 
-	// 人设记忆 merges collapsible SOUL.md + Memory into one uniform accordion tab.
-	click(t, tt, "人设记忆")
+	// Clicking topbar fingerprint button opens unified drawer to 人设记忆 by default.
+	click(t, tt, "伙伴详情")
+	findRect(t, tt, "伙伴详情抽屉")
+	if app.bot.drawer != botDrawerSoulMemory {
+		t.Fatalf("expected default inspector tab botDrawerSoulMemory, got %v", app.bot.drawer)
+	}
 	has(t, tt, "人设正文")
 	waitFrame(t, tt, func() bool { return tt.HasText("长期记忆") })
 	has(t, tt, "主题文件")
 
-	// Switching to 权限 keeps the topbar fingerprint button active (no locked legacy disconnect).
+	// Context tab shows session context details directly.
+	click(t, tt, "上下文")
+	has(t, tt, "上下文健康度")
+
+	// Switching to 权限 keeps the topbar fingerprint button active.
 	click(t, tt, "权限")
 	if app.bot.drawer != botDrawerPermissions || !app.isBotInspectorDrawerOpen() {
 		t.Fatalf("expected botDrawerPermissions active and inspector open, drawer=%v open=%v", app.bot.drawer, app.bot.drawerOpen)
@@ -721,7 +801,7 @@ func TestBotSocialSidebarCardsAndDrawerThreeTabsTopbarHighlight(t *testing.T) {
 	if app.isBotInspectorDrawerOpen() {
 		t.Fatal("expected drawer closed")
 	}
-	click(t, tt, "包子详情")
+	click(t, tt, "伙伴详情")
 	if app.bot.drawer != botDrawerPermissions {
 		t.Fatalf("expected reopening inspector to remember last tab botDrawerPermissions, got %v", app.bot.drawer)
 	}
@@ -746,18 +826,18 @@ func TestBotReasoningEffortRespectsProviderModelDeclaredEfforts(t *testing.T) {
 			},
 		},
 	}
-	for i := range app.bot.baozis {
-		if app.bot.baozis[i].Spec.Slug == app.bot.activeBaozi {
-			app.bot.baozis[i].Spec.ProviderID = "custom-p"
-			app.bot.baozis[i].Spec.Model = "declared-thinking"
-			app.bot.baozis[i].Spec.ReasoningEffort = "xhigh"
-			app.bot.baozis[i].Spec.ReasoningEffortSet = true
+	for i := range app.bot.companions {
+		if app.bot.companions[i].Spec.Slug == app.bot.activeCompanion {
+			app.bot.companions[i].Spec.ProviderID = "custom-p"
+			app.bot.companions[i].Spec.Model = "declared-thinking"
+			app.bot.companions[i].Spec.ReasoningEffort = "xhigh"
+			app.bot.companions[i].Spec.ReasoningEffortSet = true
 		}
 	}
 	tt.Frame()
 
-	bz, _ := app.activeBaoziEntry()
-	effProv, effModel := app.activeBaoziEffectiveProviderAndModel(bz)
+	bz, _ := app.activeCompanionEntry()
+	effProv, effModel := app.activeCompanionEffectiveProviderAndModel(bz)
 	// Declared ReasoningEfforts=["low","high"] yields exactly Default/Low/High and degrades "xhigh" -> "high".
 	opts := botEffortOptionsForModelSpec(effProv.Kind, providerModelSpec(effProv, effModel))
 	if len(opts) != 3 || opts[0].Value != "" || opts[1].Value != "low" || opts[2].Value != "high" {

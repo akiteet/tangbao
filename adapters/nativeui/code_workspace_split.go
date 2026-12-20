@@ -144,6 +144,14 @@ func (a *App) restoreSplitLayout(task *codeTask) {
 	a.reconcilePaneTree(task)
 }
 
+func clonePersistedSplitLayouts(src map[string]persistedTaskSplitLayout) map[string]persistedTaskSplitLayout {
+	out := make(map[string]persistedTaskSplitLayout, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 func (a *App) saveSplitLayout(task *codeTask) {
 	if task == nil || task.ID == "" {
 		return
@@ -158,9 +166,7 @@ func (a *App) saveSplitLayout(task *codeTask) {
 		}
 		delete(layouts, task.ID)
 		delete(a.code.splitLayoutJSON, task.ID)
-		if a.deps.SaveSetting != nil {
-			_ = a.deps.SaveSetting(codeSplitLayoutsSettingKey, layouts)
-		}
+		a.saveSettingDebounced(codeSplitLayoutsSettingKey, clonePersistedSplitLayouts(layouts))
 		return
 	}
 	entry := persistedTaskSplitLayout{
@@ -177,9 +183,7 @@ func (a *App) saveSplitLayout(task *codeTask) {
 	}
 	layouts[task.ID] = entry
 	a.code.splitLayoutJSON[task.ID] = string(encoded)
-	if a.deps.SaveSetting != nil {
-		_ = a.deps.SaveSetting(codeSplitLayoutsSettingKey, layouts)
-	}
+	a.saveSettingDebounced(codeSplitLayoutsSettingKey, clonePersistedSplitLayouts(layouts))
 }
 
 func (a *App) isTabVisibleInAnyPane(task *codeTask, tabID string) bool {
@@ -516,7 +520,7 @@ func (a *App) reconcilePaneTree(task *codeTask) {
 			task.ActiveSessionID = activePane.ActiveTabID
 			task.TabID = activePane.ActiveTabID
 			for _, ts := range task.Sessions {
-				if ts.ID == activePane.ActiveTabID && ts.EngineID != "" && !isRemovedNativeEngine(ts.EngineID, "") {
+				if ts.ID == activePane.ActiveTabID && ts.EngineID != "" {
 					task.EngineID = ts.EngineID
 					a.code.selectedEngine = ts.EngineID
 					break
@@ -877,7 +881,6 @@ func (a *App) renderWorkspacePaneTree(c *ui.Context, pal cds.Palette, task *code
 		node.Ratio = 50
 	}
 	node.Ratio = min(max(node.Ratio, 15), 85)
-	prevRatio := node.Ratio
 	c.Key("split-" + node.ID)
 	dragging := false
 	first := func() {
@@ -890,15 +893,12 @@ func (a *App) renderWorkspacePaneTree(c *ui.Context, pal cds.Palette, task *code
 			dragging = true
 		}
 	}
-	if node.Axis == splitVertical {
-		cds.FloatingSplit(c, pal, &node.Ratio, true, first, second)
-	} else {
-		cds.FloatingSplit(c, pal, &node.Ratio, false, first, second)
-	}
-	node.Ratio = min(max(node.Ratio, 15), 85)
-	if node.Ratio != prevRatio {
+	onCommit := func(pct float32) {
+		node.Ratio = min(max(pct, 15), 85)
 		a.saveSplitLayout(task)
 	}
+	cds.FloatingSplitWithCommit(c, pal, &node.Ratio, node.Axis == splitVertical, first, second, onCommit)
+	node.Ratio = min(max(node.Ratio, 15), 85)
 	return dragging
 }
 
@@ -958,46 +958,21 @@ func (a *App) renderPaneBody(c *ui.Context, pal cds.Palette, task *codeTask, pan
 	a.renderPaneEmptyState(c, pal, task, pane, isSplit)
 }
 
-func (a *App) renderPaneEmptyState(c *ui.Context, pal cds.Palette, task *codeTask, pane *workspacePaneNode, isSplit bool) {
-	paneID := ""
-	if pane != nil {
-		paneID = pane.ID
+func (a *App) renderPaneEmptyState(c *ui.Context, pal cds.Palette, _ *codeTask, _ *workspacePaneNode, isSplit bool) {
+	hint := "暂无打开的标签页，点击上方 + 新建会话或终端"
+	if isSplit {
+		hint = "拖拽标签页至此，或点击上方 + 新建"
 	}
 	ui.Column(c).
 		Fill().
 		Center().
-		Label("空工作区标签启动器").
+		Padding(cds.Space4).
+		Label("空工作区").
 		Children(func() {
-			btn := ui.ButtonBase(c).
-				Fill().
-				Center().
-				Label("打开启动器").
-				Tooltip("点击任意处新建标签")
-			bg := ui.Transparent
-			fg := pal.TextMuted
-			if btn.Pressed() {
-				bg = pal.SurfacePressed.Alpha(0.35)
-				fg = pal.TextPrimary
-			} else if btn.Hovered() {
-				bg = pal.SurfaceHover.Alpha(0.3)
-				fg = pal.TextSecondary
-			}
-			btn.Background(bg).Children(func() {
-				hint := "点击任意处打开启动器"
-				if isSplit {
-					hint = "点击此处打开或拖入标签"
-				}
-				ui.Text(c, hint).
-					FontSize(cds.TextCaption).
-					TextColor(fg).
-					SingleLine()
-			})
-			if btn.Clicked() {
-				if paneID != "" {
-					a.focusWorkspacePane(task, paneID)
-				}
-				a.openLauncherForPane(task, paneID)
-			}
+			ui.Text(c, hint).
+				FontSize(cds.TextCaption).
+				TextColor(pal.TextMuted).
+				SingleLine()
 		})
 }
 

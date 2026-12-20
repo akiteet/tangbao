@@ -52,6 +52,14 @@ func TestOpenWALPragmasAndSchemaMigrations(t *testing.T) {
 		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
 	}
 
+	var synchronous int
+	if err := db.SQLDB().QueryRowContext(ctx, "PRAGMA synchronous;").Scan(&synchronous); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if synchronous != 1 {
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+
 	var foreignKeys int
 	if err := db.SQLDB().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&foreignKeys); err != nil {
 		t.Fatalf("PRAGMA foreign_keys: %v", err)
@@ -683,5 +691,76 @@ func TestDeleteTaskTombstonesLegacyMigrationAndDeleteSessionAndTitle(t *testing.
 	remaining, err := db.ListAllTasks(ctx, true)
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("expected 0 tasks after tombstone re-migration, got %d (%v)", len(remaining), err)
+	}
+}
+
+func TestProjectDisplayBadgeMigrationAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+
+	ver, err := db.SchemaVersion(ctx)
+	if err != nil || ver < 8 {
+		t.Fatalf("SchemaVersion = %d, %v; want >= 8", ver, err)
+	}
+	for _, col := range []string{"badge_text", "badge_color"} {
+		var n int
+		if err := db.SQLDB().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = ?", col,
+		).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("projects.%s column count = %d, %v; want 1", col, n, err)
+		}
+	}
+
+	root := filepath.Join(t.TempDir(), "demo")
+	p, err := db.UpsertProject(ctx, codedb.Project{RootPath: root})
+	if err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+	if p.BadgeText != "" || p.BadgeColor != "" {
+		t.Fatalf("fresh project badge = %q/%q, want empty defaults", p.BadgeText, p.BadgeColor)
+	}
+
+	if err := db.UpdateProjectDisplay(ctx, p.ID, " 糖 ", "#3B82F6"); err != nil {
+		t.Fatalf("UpdateProjectDisplay: %v", err)
+	}
+	got, err := db.GetProject(ctx, p.ID)
+	if err != nil {
+		t.Fatalf("GetProject: %v", err)
+	}
+	if got.BadgeText != "糖" || got.BadgeColor != "#3B82F6" {
+		t.Fatalf("GetProject badge = %q/%q, want 糖/#3B82F6", got.BadgeText, got.BadgeColor)
+	}
+
+	// Re-opening (upsert) the same root must preserve the custom display settings.
+	again, err := db.UpsertProject(ctx, codedb.Project{RootPath: root})
+	if err != nil {
+		t.Fatalf("UpsertProject again: %v", err)
+	}
+	if again.BadgeText != "糖" || again.BadgeColor != "#3B82F6" {
+		t.Fatalf("upsert clobbered badge = %q/%q", again.BadgeText, again.BadgeColor)
+	}
+	list, err := db.ListProjects(ctx)
+	if err != nil || len(list) != 1 || list[0].BadgeText != "糖" {
+		t.Fatalf("ListProjects = %+v, %v", list, err)
+	}
+	byRoot, err := db.GetProjectByRootPath(ctx, root)
+	if err != nil || byRoot.BadgeColor != "#3B82F6" {
+		t.Fatalf("GetProjectByRootPath = %+v, %v", byRoot, err)
+	}
+
+	// Empty values restore automatic defaults.
+	if err := db.UpdateProjectDisplay(ctx, p.ID, "", ""); err != nil {
+		t.Fatalf("UpdateProjectDisplay reset: %v", err)
+	}
+	reset, _ := db.GetProject(ctx, p.ID)
+	if reset.BadgeText != "" || reset.BadgeColor != "" {
+		t.Fatalf("reset badge = %q/%q, want empty", reset.BadgeText, reset.BadgeColor)
+	}
+
+	if err := db.UpdateProjectDisplay(ctx, "missing", "X", ""); !errors.Is(err, codedb.ErrNotFound) {
+		t.Fatalf("UpdateProjectDisplay(missing) err = %v, want ErrNotFound", err)
+	}
+	if err := db.UpdateProjectDisplay(ctx, " ", "X", ""); err == nil {
+		t.Fatal("UpdateProjectDisplay(empty id) err = nil, want error")
 	}
 }

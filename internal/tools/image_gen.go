@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +15,11 @@ import (
 	"unicode"
 
 	"tangbao/internal/provider"
+)
+
+const (
+	maxGeneratedImageBytes    = 25 * 1024 * 1024 // 25 MiB
+	maxGeneratedImagesPerTurn = 10
 )
 
 type imageGenTool struct{ goToolRoot }
@@ -47,7 +53,7 @@ func currentImageModelSummary() string {
 func (imageGenTool) Name() string { return "generate_image" }
 
 func (imageGenTool) Description() string {
-	base := "Generate an image from a text prompt using the user's configured image generation provider, save it locally, and return its path and ready-to-use Markdown image syntax. Normally pass ONLY prompt (plus optional size/filename) and leave model and provider empty so the user's configured default image model is used automatically."
+	base := "Generate an image from a text prompt using the user's configured image generation provider, save it locally, and return its path and ready-to-use Markdown image syntax. Normally pass ONLY prompt (plus optional size/filename) and leave model and provider empty so the user's configured default image model is used automatically. Requires approval."
 	if summary := currentImageModelSummary(); summary != "" {
 		return base + " Currently configured: " + summary + "."
 	}
@@ -89,23 +95,39 @@ func formatMarkdownImage(alt, mdPath string) string {
 	return fmt.Sprintf("![%s](%s)", cleanAlt, dest)
 }
 
-func imageExtForMediaType(mediaType string) string {
-	switch strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0])) {
-	case "image/jpeg", "image/jpg":
-		return ".jpg"
+func validateGeneratedImageFormat(declaredMediaType string, data []byte) (mediaType, ext string, err error) {
+	declared := strings.ToLower(strings.TrimSpace(strings.Split(declaredMediaType, ";")[0]))
+	if declared == "image/svg+xml" {
+		return "", "", errors.New("svg image output is not permitted; only raster bitmap formats (png, jpeg, webp, gif) are allowed")
+	}
+	detected := http.DetectContentType(data)
+	switch detected {
+	case "image/png":
+		if declared != "" && declared != "image/png" {
+			return "", "", fmt.Errorf("image media type %q does not match detected %q", declared, detected)
+		}
+		return "image/png", ".png", nil
+	case "image/jpeg":
+		if declared != "" && declared != "image/jpeg" && declared != "image/jpg" {
+			return "", "", fmt.Errorf("image media type %q does not match detected %q", declared, detected)
+		}
+		return "image/jpeg", ".jpg", nil
 	case "image/webp":
-		return ".webp"
+		if declared != "" && declared != "image/webp" {
+			return "", "", fmt.Errorf("image media type %q does not match detected %q", declared, detected)
+		}
+		return "image/webp", ".webp", nil
 	case "image/gif":
-		return ".gif"
-	case "image/svg+xml":
-		return ".svg"
+		if declared != "" && declared != "image/gif" {
+			return "", "", fmt.Errorf("image media type %q does not match detected %q", declared, detected)
+		}
+		return "image/gif", ".gif", nil
 	default:
-		return ".png"
+		return "", "", fmt.Errorf("unsupported generated image format %q (declared %q): only png, jpeg, webp, and gif are allowed", detected, declared)
 	}
 }
 
-func sanitizeGeneratedImageName(raw, mediaType string) string {
-	ext := imageExtForMediaType(mediaType)
+func sanitizeGeneratedImageName(raw, ext string) string {
 	base := strings.TrimSpace(filepath.Base(raw))
 	base = strings.TrimSuffix(base, filepath.Ext(base))
 	base = imageFilenameSafeRe.ReplaceAllString(base, "-")
@@ -137,6 +159,17 @@ func (t imageGenTool) Run(ctx context.Context, input json.RawMessage) (string, e
 	if prompt == "" {
 		return "", errors.New("prompt is required")
 	}
+	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{
+		Tool:    "generate_image",
+		Command: prompt,
+	})); !ok {
+		return msg, err
+	}
+	if state := ToolState(ctx); state != nil {
+		if err := state.RecordImageGeneration(maxGeneratedImagesPerTurn); err != nil {
+			return "", err
+		}
+	}
 	res, err := t.workspace.GenerateImage(ctx, provider.ImageGenRequest{
 		Prompt:   prompt,
 		Provider: req.Provider,
@@ -149,6 +182,13 @@ func (t imageGenTool) Run(ctx context.Context, input json.RawMessage) (string, e
 	if len(res.Data) == 0 {
 		return "", errors.New("empty image returned by provider")
 	}
+	if len(res.Data) > maxGeneratedImageBytes {
+		return "", fmt.Errorf("generated image exceeds maximum size of %d MiB", maxGeneratedImageBytes/(1024*1024))
+	}
+	mediaType, ext, err := validateGeneratedImageFormat(res.MediaType, res.Data)
+	if err != nil {
+		return "", err
+	}
 	dir := strings.TrimSpace(t.workspace.MediaDir)
 	if dir == "" {
 		if t.root != "" {
@@ -160,7 +200,7 @@ func (t imageGenTool) Run(ctx context.Context, input json.RawMessage) (string, e
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("prepare media dir: %w", err)
 	}
-	name := sanitizeGeneratedImageName(req.Filename, res.MediaType)
+	name := sanitizeGeneratedImageName(req.Filename, ext)
 	outPath := filepath.Join(dir, name)
 	if err := os.WriteFile(outPath, res.Data, 0o600); err != nil {
 		return "", fmt.Errorf("write generated image: %w", err)
@@ -186,7 +226,7 @@ func (t imageGenTool) Run(ctx context.Context, input json.RawMessage) (string, e
 		Markdown      string `json:"markdown"`
 	}{
 		Path:          mdPath,
-		MediaType:     res.MediaType,
+		MediaType:     mediaType,
 		Bytes:         len(res.Data),
 		Provider:      res.Provider,
 		Model:         res.Model,

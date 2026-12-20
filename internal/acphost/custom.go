@@ -153,7 +153,7 @@ func validateCustomUpdateSpec(spec *CustomEngineSpec) error {
 		return err
 	}
 	spec.UpdateArgs = updateArgs
-	versionArgs, err := validateArgsSlice(spec.VersionArgs, "版本检查参数")
+	versionArgs, err := validateVersionArgs(spec.VersionArgs)
 	if err != nil {
 		return err
 	}
@@ -441,9 +441,11 @@ func detectCustomEngineVersion(spec CustomEngineSpec, resolved string) string {
 		return v
 	}
 	if resolved != "" && len(spec.VersionArgs) > 0 {
-		if out, err := runReadOnlyCommand(resolved, spec.VersionArgs, "", 3*time.Second); err == nil {
-			if v := parseSemver(out); v != "" {
-				return v
+		if safeArgs, vErr := validateVersionArgs(spec.VersionArgs); vErr == nil && len(safeArgs) > 0 {
+			if out, err := runReadOnlyCommand(resolved, safeArgs, "", 3*time.Second); err == nil {
+				if v := parseSemver(out); v != "" {
+					return v
+				}
 			}
 		}
 	}
@@ -496,6 +498,23 @@ func (s *Service) customEngineEntries(withVersion, includeDisabled bool) []Engin
 		if withVersion {
 			version = detectCustomEngineVersion(spec, resolved)
 		}
+		acpMode := ACPModeBuiltin
+		if supportsACP && supportsTUI {
+			acpBase := strings.ToLower(strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved)))
+			tuiBase := strings.ToLower(strings.TrimSuffix(filepath.Base(defaultTUICmd), filepath.Ext(defaultTUICmd)))
+			if acpBase != tuiBase {
+				acpMode = ACPModeAdapter
+			}
+		} else if supportsACP {
+			acpBase := strings.ToLower(strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved)))
+			if acpBase == "npx" || strings.HasSuffix(acpBase, "-acp") {
+				acpMode = ACPModeAdapter
+			}
+		}
+		var cliPath string
+		if supportsTUI {
+			cliPath = defaultTUICmd
+		}
 		infos = append(infos, EngineInfo{
 			ID:                spec.ID,
 			Label:             spec.Label,
@@ -518,11 +537,50 @@ func (s *Service) customEngineEntries(withVersion, includeDisabled bool) []Engin
 			SupportsTUI:       supportsTUI,
 			TUICommand:        tuiCmd,
 			TUIArgs:           tuiArgs,
+			TUILaunchArgs:     append([]string(nil), spec.TUIArgs...),
 			DefaultTUICommand: defaultTUICmd,
 			DefaultTUIArgs:    append([]string(nil), spec.TUIArgs...),
+			CLIInstalled:      supportsTUI,
+			CLIPath:           cliPath,
+			ACPMode:           acpMode,
+			ACPInstalled:      supportsACP,
+			ACPPath:           resolved,
+			ACPVersion:        version,
 		})
 	}
 	return infos
+}
+
+var allowedVersionArgFlags = map[string]bool{
+	"--version": true,
+	"-v":        true,
+	"-V":        true,
+	"-version":  true,
+	"version":   true,
+}
+
+func validateVersionArgs(args []string) ([]string, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(args))
+	for _, arg := range args {
+		if strings.ContainsRune(arg, 0) {
+			return nil, errors.New("版本检查参数包含非法字符")
+		}
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == "" {
+			continue
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	if len(cleaned) == 0 {
+		return nil, nil
+	}
+	if len(cleaned) > 1 || !allowedVersionArgFlags[cleaned[0]] {
+		return nil, errors.New("版本检查参数仅支持安全参数：--version、-v、-V、-version 或 version")
+	}
+	return cleaned, nil
 }
 
 func resolveCustomCommandPath(command string) string {

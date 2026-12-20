@@ -96,7 +96,6 @@
 //   - EmptyState(c *ui.Context, pal Palette, title, hint string) ui.Element
 //   - MarkdownColumn(c *ui.Context, body func()) ui.Element
 //   - UserBubble(c *ui.Context, pal Palette, text string) ui.Element
-//   - AssistantBubble(c *ui.Context, pal Palette, body func()) ui.Element
 //
 // ## 9. 设置页原语 (settings.go)
 //   - SettingsNavItem

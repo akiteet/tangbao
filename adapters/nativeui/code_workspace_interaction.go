@@ -3,12 +3,7 @@ package nativeui
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 
 	"github.com/egoist/mygo/ui"
 
@@ -17,82 +12,18 @@ import (
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
+	"tangbao/internal/terminal"
 )
 
-type localShellSpec struct {
-	ID    string
-	Label string
-	Icon  string
-	Cmd   []string
-}
-
-var (
-	localShellsOnce sync.Once
-	localShellsList []localShellSpec
-)
-
-func detectLocalShells() []localShellSpec {
-	localShellsOnce.Do(func() {
-		var out []localShellSpec
-		seen := make(map[string]bool)
-		add := func(id, label, icon string, cmd []string) {
-			if len(cmd) == 0 || seen[id] {
-				return
-			}
-			seen[id] = true
-			out = append(out, localShellSpec{ID: id, Label: label, Icon: icon, Cmd: cmd})
-		}
-		if runtime.GOOS == "windows" {
-			if p, err := exec.LookPath("pwsh.exe"); err == nil {
-				add("pwsh", "PowerShell 7", "shell-pwsh", []string{p, "-NoLogo"})
-			} else if p, err := exec.LookPath("powershell.exe"); err == nil {
-				add("powershell", "PowerShell", "shell-pwsh", []string{p, "-NoLogo"})
-			}
-			if p, err := exec.LookPath("cmd.exe"); err == nil {
-				add("cmd", "命令提示符 (CMD)", "shell-cmd", []string{p})
-			}
-			gitBash := ""
-			if pf := os.Getenv("ProgramFiles"); pf != "" {
-				cand := filepath.Join(pf, "Git", "bin", "bash.exe")
-				if _, err := os.Stat(cand); err == nil {
-					gitBash = cand
-				}
-			}
-			if gitBash == "" {
-				if p, err := exec.LookPath("bash.exe"); err == nil {
-					gitBash = p
-				}
-			}
-			if gitBash != "" {
-				add("bash", "Git Bash", "shell-bash", []string{gitBash, "--login", "-i"})
-			}
-			if p, err := exec.LookPath("wsl.exe"); err == nil {
-				add("wsl", "WSL", "shell-wsl", []string{p})
-			}
-		} else {
-			if sh := strings.TrimSpace(os.Getenv("SHELL")); sh != "" {
-				base := filepath.Base(sh)
-				add(base, base, "shell-bash", []string{sh})
-			}
-			for _, name := range []string{"zsh", "bash", "sh"} {
-				if p, err := exec.LookPath(name); err == nil {
-					add(name, name, "shell-bash", []string{p})
-				}
-			}
-		}
-		localShellsList = out
-	})
-	return localShellsList
-}
-
-func (a *App) createShellTabInPane(task *codeTask, paneID string, spec localShellSpec) *codeWorkspaceTermTab {
-	return a.createTerminalTabInPaneWithCmd(task, paneID, codedb.ShellTab, spec.ID, spec.Label, spec.Cmd)
+func (a *App) createShellTabInPane(task *codeTask, paneID string, spec terminal.ShellOption) *codeWorkspaceTermTab {
+	return a.createTerminalTabInPaneWithCmd(task, paneID, codedb.ShellTab, spec.ID, spec.Label, spec.InteractiveCommand())
 }
 
 type tabLaunchForm struct {
 	paneID     string
 	query      string
 	engine     string
+	lastEngine string
 	modelQuery string
 	model      string
 	effort     string
@@ -149,12 +80,19 @@ func (a *App) launchSessionInTask(task *codeTask, paneID string, spec codeSessio
 		if modelID := strings.TrimSpace(spec.ModelID); modelID != "" {
 			s.pendingChoices = append(s.pendingChoices, codeConfigSelection{kind: "model", value: modelID})
 		}
-		if effortVal := strings.TrimSpace(spec.Effort); effortVal != "" && strings.TrimSpace(spec.EffortID) != "" {
-			s.pendingChoices = append(s.pendingChoices, codeConfigSelection{
-				kind:  "option",
-				id:    strings.TrimSpace(spec.EffortID),
-				value: effortVal,
-			})
+		if effortVal := strings.TrimSpace(spec.Effort); effortVal != "" {
+			if effortID := strings.TrimSpace(spec.EffortID); effortID != "" {
+				s.pendingChoices = append(s.pendingChoices, codeConfigSelection{
+					kind:  "option",
+					id:    effortID,
+					value: effortVal,
+				})
+			} else {
+				s.pendingChoices = append(s.pendingChoices, codeConfigSelection{
+					kind:  "thought_level",
+					value: effortVal,
+				})
+			}
 		}
 		if spec.Prompt != "" {
 			s.launchPrompt = spec.Prompt
@@ -162,16 +100,16 @@ func (a *App) launchSessionInTask(task *codeTask, paneID string, spec codeSessio
 		return nil
 	case codedb.CLITab:
 		if hasEng && !eng.SupportsTerminalCLI() {
-			msg := fmt.Sprintf("%s 暂不支持终端 CLI", eng.Label)
+			msg := fmt.Sprintf("%s 暂不支持终端模式", eng.Label)
 			a.Notify(msg)
 			return fmt.Errorf("%s", msg)
 		}
 		title := strings.TrimSpace(spec.Title)
 		if title == "" {
 			if hasEng && strings.TrimSpace(eng.Label) != "" {
-				title = eng.Label + " CLI"
+				title = eng.Label + " 终端"
 			} else {
-				title = spec.EngineID + " CLI"
+				title = spec.EngineID + " 终端"
 			}
 		}
 		if tt := a.createCLITerminalTabInPane(task, paneID, spec.EngineID, title, acphost.CLILaunchOptions{
@@ -179,7 +117,7 @@ func (a *App) launchSessionInTask(task *codeTask, paneID string, spec codeSessio
 			Effort: strings.TrimSpace(spec.Effort),
 			Prompt: spec.Prompt,
 		}); tt == nil {
-			return fmt.Errorf("创建 CLI 会话失败")
+			return fmt.Errorf("创建终端会话失败")
 		}
 		return nil
 	default:
@@ -198,6 +136,35 @@ type unifiedLauncherState struct {
 	modelQuery      string
 	effortID        string
 	effortOpts      []cds.SelectOption
+	resolvedModel   string
+	resolvedEffort  string
+}
+
+func launcherSpecForTab(f *tabLaunchForm, st *unifiedLauncherState, kind codedb.TabKind, title string) codeSessionLaunchSpec {
+	modelID := strings.TrimSpace(st.resolvedModel)
+	effort := strings.TrimSpace(st.resolvedEffort)
+	if kind == codedb.CLITab {
+		// Honor explicit user-configured CLI flags in Settings unless the user
+		// explicitly clicked a different model/effort in the launcher.
+		if strings.TrimSpace(f.model) == "" && acphost.HasCLIModelArg(st.selected.TUILaunchArgs) {
+			modelID = ""
+		}
+		if strings.TrimSpace(f.effort) == "" && acphost.HasCLIEffortArg(st.selected.TUILaunchArgs) {
+			effort = ""
+		}
+	}
+	spec := codeSessionLaunchSpec{
+		Kind:     kind,
+		EngineID: st.selected.ID,
+		Title:    strings.TrimSpace(title),
+		ModelID:  modelID,
+		Effort:   effort,
+		Prompt:   f.prompt,
+	}
+	if kind == codedb.ChatTab {
+		spec.EffortID = st.effortID
+	}
+	return spec
 }
 
 func (a *App) ensureLauncherEngineCapabilities(cwd string, eng acphost.EngineInfo) {
@@ -232,7 +199,7 @@ func (a *App) ensureLauncherEngineCapabilities(cwd string, eng acphost.EngineInf
 func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd string) unifiedLauncherState {
 	var st unifiedLauncherState
 	for _, e := range a.code.engines {
-		if !e.Available || !a.isCodeEngineEnabled(e) || isRemovedNativeEngine(e.ID, e.Kind) {
+		if !e.Available || !a.isCodeEngineEnabled(e) {
 			continue
 		}
 		st.engines = append(st.engines, e)
@@ -269,6 +236,13 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 	if !st.selectedFound {
 		return st
 	}
+	if f.lastEngine != "" && f.lastEngine != st.selected.ID {
+		f.model = ""
+		f.effort = ""
+		f.modelQuery = ""
+		f.errMsg = ""
+	}
+	f.lastEngine = st.selected.ID
 
 	a.ensureLauncherEngineCapabilities(cwd, st.selected)
 
@@ -278,7 +252,15 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 	}
 	cliProtocol := st.selected.CapabilitySource(acphost.TerminalCapabilities).Protocol
 
-	for _, proto := range []string{chatProtocol, cliProtocol} {
+	// Prefer native CLI capability catalogs (e.g. claude-control, app-server,
+	// agy-models, omp-models) over generic ACP probes for canonical Models and
+	// per-model Reasoning tables, while still merging Options/Modes from ACP.
+	protos := []string{chatProtocol, cliProtocol}
+	if cliProtocol != "" && cliProtocol != "acp" {
+		protos = []string{cliProtocol, chatProtocol}
+	}
+	nativeCatalogModels := false
+	for _, proto := range protos {
 		if proto == "" {
 			continue
 		}
@@ -286,6 +268,9 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 			c := entry.latest.choices
 			if len(st.choices.Models) == 0 && len(c.Models) > 0 {
 				st.choices.Models = c.Models
+				if proto == cliProtocol && proto != "acp" {
+					nativeCatalogModels = true
+				}
 			}
 			if len(st.choices.Options) == 0 && len(c.Options) > 0 {
 				st.choices.Options = c.Options
@@ -307,8 +292,10 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 			for _, ts := range candidate.Sessions {
 				if ts.EngineID == st.selected.ID {
 					if sess := a.code.sessions[ts.ID]; sess != nil && sess.liveCapabilities {
-						if liveModels, _ := codeAvailableACPModels(sess); len(liveModels) > 0 {
-							st.choices.Models = liveModels
+						if !nativeCatalogModels {
+							if liveModels, _ := codeAvailableACPModels(sess); len(liveModels) > 0 {
+								st.choices.Models = liveModels
+							}
 						}
 						if len(sess.configOptions) > 0 {
 							st.choices.Options = sess.configOptions
@@ -330,16 +317,61 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 		}
 	}
 
+	// Reconcile any previously selected model against the active engine's catalog
+	// so stale model IDs from another engine or pre-refresh format shifts cannot bleed.
+	allGroups := groupACPModels(st.choices.Models)
+	if f.model != "" && len(st.choices.Models) > 0 {
+		foundExact := false
+		for _, m := range st.choices.Models {
+			if m.ModelID == f.model {
+				foundExact = true
+				break
+			}
+		}
+		if !foundExact {
+			reqBase, _, reqEffort, _, hasReqEffort := splitModelAndEffort(events.ACPModel{ModelID: f.model})
+			wantEffort := acphost.NormalizeEffortValue(f.effort)
+			if wantEffort == "" && hasReqEffort {
+				wantEffort = acphost.NormalizeEffortValue(reqEffort)
+			}
+			remapped := ""
+			for _, grp := range allGroups {
+				if !strings.EqualFold(grp.BaseKey, reqBase) {
+					continue
+				}
+				if len(grp.Variants) > 1 && wantEffort != "" {
+					for _, v := range grp.Variants {
+						if strings.EqualFold(acphost.NormalizeEffortValue(v.EffortKey), wantEffort) {
+							remapped = v.Model.ModelID
+							break
+						}
+					}
+				}
+				if remapped == "" {
+					if defV, ok := grp.defaultVariant(); ok {
+						remapped = defV.Model.ModelID
+					}
+				}
+				break
+			}
+			f.model = remapped
+		}
+	}
+
 	st.modelQuery = strings.ToLower(strings.TrimSpace(f.modelQuery))
 	filteredModels := make([]events.ACPModel, 0, len(st.choices.Models))
 	for _, m := range st.choices.Models {
-		_, cleanName, _, _, _ := splitModelAndEffort(m)
-		if cleanName == "" {
-			cleanName = m.ModelID
+		baseKey, cleanName, _, _, _ := splitModelAndEffort(m)
+		provider, displayName := splitModelProvider(baseKey, cleanName)
+		if displayName == "" {
+			displayName = m.ModelID
 		}
 		if st.modelQuery == "" ||
+			strings.Contains(strings.ToLower(displayName), st.modelQuery) ||
+			strings.Contains(strings.ToLower(provider), st.modelQuery) ||
 			strings.Contains(strings.ToLower(cleanName), st.modelQuery) ||
-			strings.Contains(strings.ToLower(m.ModelID), st.modelQuery) {
+			strings.Contains(strings.ToLower(m.ModelID), st.modelQuery) ||
+			strings.Contains(strings.ToLower(m.Name), st.modelQuery) {
 			filteredModels = append(filteredModels, m)
 		}
 	}
@@ -373,14 +405,44 @@ func (a *App) resolveUnifiedLauncherState(f *tabLaunchForm, task *codeTask, cwd 
 			f.effort = ""
 		}
 	}
+
+	// Resolve exact model + effort matching what is visually selected in the launcher.
+	if st.activeGroup != nil && len(st.activeGroup.Variants) > 1 {
+		chosen, _ := st.activeGroup.defaultVariant()
+		matched := false
+		if f.model != "" {
+			for _, v := range st.activeGroup.Variants {
+				if v.Model.ModelID == f.model {
+					chosen = v
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && f.effort != "" {
+			for _, v := range st.activeGroup.Variants {
+				if strings.EqualFold(v.EffortKey, f.effort) {
+					chosen = v
+					break
+				}
+			}
+		}
+		st.resolvedModel = chosen.Model.ModelID
+		st.resolvedEffort = chosen.EffortKey
+	} else if st.activeGroup != nil && len(st.activeGroup.Variants) == 1 {
+		st.resolvedModel = st.activeGroup.Variants[0].Model.ModelID
+		st.resolvedEffort = f.effort
+	} else {
+		st.resolvedModel = f.model
+		st.resolvedEffort = f.effort
+	}
 	return st
 }
 
 type launcherEngineColumnOpts struct {
 	showShellStrip       bool
 	disabled             bool
-	listMaxH             float32
-	onLaunchShell        func(localShellSpec)
+	onLaunchShell        func(terminal.ShellOption)
 	onLaunchDefaultShell func()
 	onOpenSettings       func()
 	onLaunchChat         func()
@@ -435,6 +497,7 @@ func (a *App) renderLauncherEngineColumn(
 	ui.Row(c).
 		FillWidth().
 		Height(40).
+		Shrink(0).
 		Padding(0, 12).
 		Gap(8).
 		AlignItems(ui.Center).
@@ -467,15 +530,17 @@ func (a *App) renderLauncherEngineColumn(
 		ui.Row(c).
 			FillWidth().
 			Height(38).
+			Shrink(0).
 			Padding(0, 10).
 			Gap(6).
 			AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).
 			BorderColor(p.Border).
 			Children(func() {
-				shells := detectLocalShells()
+				shells := terminal.DetectLocalShells()
 				if len(shells) == 0 {
-					if cds.IconButtonSized(c, p, "terminal", "本地 Shell (Ctrl+Shift+T)", cds.ButtonHeightSM, false).Clicked() && opts.onLaunchDefaultShell != nil {
+					defBtn := cds.IconButtonSized(c, p, "terminal", "本地终端 (Ctrl+Shift+T)", cds.ButtonHeightSM, false).Disabled(opts.disabled)
+					if !opts.disabled && defBtn.Clicked() && opts.onLaunchDefaultShell != nil {
 						opts.onLaunchDefaultShell()
 					}
 				} else {
@@ -487,6 +552,7 @@ func (a *App) renderLauncherEngineColumn(
 							Radius(cds.RadiusBtnSM).
 							Center().
 							Shrink(0).
+							Disabled(opts.disabled).
 							Label(spec.Label).
 							Tooltip(spec.Label)
 						cds.InteractiveCursor(shBtn)
@@ -498,7 +564,7 @@ func (a *App) renderLauncherEngineColumn(
 						shBtn.Children(func() {
 							cds.BrandIconWithFallback(c, p, cds.IconSizeMD, spec.Icon, p.TextSecondary, p.TextPrimary, spec.Icon, spec.ID, spec.Label)
 						})
-						if shBtn.Clicked() && opts.onLaunchShell != nil {
+						if !opts.disabled && shBtn.Clicked() && opts.onLaunchShell != nil {
 							opts.onLaunchShell(spec)
 						}
 					}
@@ -510,12 +576,8 @@ func (a *App) renderLauncherEngineColumn(
 			})
 	}
 
-	// 3. Unified engine list
-	listMaxH := opts.listMaxH
-	if listMaxH <= 0 {
-		listMaxH = 330
-	}
-	engScroll := ui.Scroll(c).FillWidth().MaxHeight(listMaxH).Padding(4).Gap(2)
+	// 3. Unified engine list (fills remaining fixed-height column space)
+	engScroll := ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Padding(4).Gap(2)
 	if engScroll.Shortcut(0, ui.KeyEnter) {
 		a.triggerLauncherDefaultLaunch(st, !opts.disabled, opts.onLaunchChat, opts.onLaunchTerminal)
 	}
@@ -573,7 +635,7 @@ func (a *App) renderLauncherEngineColumn(
 						MinWidth(0)
 					if !e.SupportsChatUI() {
 						ui.Box(c).Padding(1, 5).Radius(4).Background(p.Surface1).Shrink(0).Children(func() {
-							ui.Text(c, "仅终端").FontSize(10).TextColor(p.TextMuted).SingleLine()
+							ui.Text(c, "仅终端").FontSize(cds.TextMicro).TextColor(p.TextMuted).SingleLine()
 						})
 					}
 				})
@@ -587,7 +649,6 @@ func (a *App) renderLauncherEngineColumn(
 
 type launcherConfigColumnOpts struct {
 	disabled         bool
-	listMaxH         float32
 	onLaunchChat     func()
 	onLaunchTerminal func()
 	onOpenSettings   func()
@@ -601,9 +662,8 @@ func (a *App) renderLauncherConfigColumn(
 	opts launcherConfigColumnOpts,
 ) {
 	if !st.selectedFound {
-		ui.Column(c).FillWidth().Grow(1).MinHeight(220).Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
+		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Center().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
 			ui.Text(c, "未检测到可用编程引擎").FontSize(cds.TextFootnote).TextColor(p.TextSecondary)
-			ui.Text(c, "请先在引擎设置中安装或启用至少一个编程引擎").FontSize(cds.TextCaption).TextColor(p.TextMuted)
 			if opts.onOpenSettings != nil && cds.ButtonSized(c, p, "打开编程引擎设置", cds.ButtonSecondary, cds.ButtonSM).Clicked() {
 				opts.onOpenSettings()
 			}
@@ -615,6 +675,7 @@ func (a *App) renderLauncherConfigColumn(
 	ui.Row(c).
 		FillWidth().
 		Height(40).
+		Shrink(0).
 		Padding(0, 12).
 		Gap(8).
 		AlignItems(ui.Center).
@@ -637,13 +698,9 @@ func (a *App) renderLauncherConfigColumn(
 			}
 		})
 
-	// 2. Scrollable grouped model list with brand SVGs
-	listMaxH := opts.listMaxH
-	if listMaxH <= 0 {
-		listMaxH = 190
-	}
+	// 2. Scrollable grouped model list with brand SVGs (absorbs vertical delta)
 	var selectedGroup *acpModelGroup
-	modScroll := ui.Scroll(c).FillWidth().MaxHeight(listMaxH).Padding(4).Gap(2)
+	modScroll := ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Padding(4).Gap(2)
 	if modScroll.Shortcut(0, ui.KeyEnter) {
 		a.triggerLauncherDefaultLaunch(st, !opts.disabled, opts.onLaunchChat, opts.onLaunchTerminal)
 	}
@@ -678,32 +735,33 @@ func (a *App) renderLauncherConfigColumn(
 			grp := st.modelGroups[mi]
 			c.Key("launch-mod-" + grp.BaseKey + fmt.Sprintf("-%d", mi))
 			isModSel := false
-			for _, v := range grp.Variants {
-				if v.Model.ModelID == f.model {
-					isModSel = true
-					break
+			if st.resolvedModel != "" {
+				for _, v := range grp.Variants {
+					if v.Model.ModelID == st.resolvedModel {
+						isModSel = true
+						break
+					}
 				}
 			}
-			if !isModSel && f.model == "" && mi == 0 {
+			if !isModSel && st.resolvedModel == "" && mi == 0 {
 				isModSel = true
 			}
 			if isModSel && selectedGroup == nil {
 				selectedGroup = &st.modelGroups[mi]
 			}
 			label := strings.TrimSpace(grp.BaseName)
-			if label == "" && len(grp.Variants) > 0 {
-				label = grp.Variants[0].Model.ModelID
-			}
-			modelHints := make([]string, 0, 3)
+			rawModelID := grp.BaseKey
 			if len(grp.Variants) > 0 && grp.Variants[0].Model.ModelID != "" {
-				modelHints = append(modelHints, grp.Variants[0].Model.ModelID)
+				rawModelID = grp.Variants[0].Model.ModelID
 			}
-			if grp.BaseKey != "" {
-				modelHints = append(modelHints, grp.BaseKey)
+			if label == "" {
+				label = rawModelID
 			}
-			if label != "" {
-				modelHints = append(modelHints, label)
+			rowLabel := label
+			if grp.Provider != "" {
+				rowLabel = label + " · " + grp.Provider
 			}
+			modelHints := modelBrandHints(rawModelID, label, grp.Provider)
 			mRow := ui.ButtonBase(c).
 				FillWidth().
 				Height(34).
@@ -712,7 +770,7 @@ func (a *App) renderLauncherConfigColumn(
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
 				Gap(8).
-				Label(label).
+				Label(rowLabel).
 				Checked(isModSel)
 			cds.InteractiveCursor(mRow)
 			bg := ui.Transparent
@@ -735,22 +793,29 @@ func (a *App) renderLauncherConfigColumn(
 						Grow(1).
 						MinWidth(0)
 				})
-				if isModSel {
-					cds.IconView(c, "check", cds.IconSizeSM, p.Brand)
-				}
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+					renderModelProviderPill(c, p, grp.Provider)
+					if isModSel {
+						cds.IconView(c, "check", cds.IconSizeSM, p.Brand)
+					}
+				})
 			})
 			if mRow.Clicked() && len(grp.Variants) > 0 {
-				chosen := grp.Variants[0]
-				if f.effort != "" {
-					matched := false
-					for _, v := range grp.Variants {
-						if strings.EqualFold(v.EffortKey, f.effort) {
-							chosen = v
-							matched = true
-							break
+				chosen, _ := grp.defaultVariant()
+				if len(grp.Variants) > 1 {
+					if f.effort != "" {
+						for _, v := range grp.Variants {
+							if strings.EqualFold(v.EffortKey, f.effort) {
+								chosen = v
+								break
+							}
 						}
 					}
-					if !matched {
+					f.model = chosen.Model.ModelID
+					f.effort = chosen.EffortKey
+				} else {
+					if f.effort != "" {
+						matched := false
 						if _, nextOpts := resolveLauncherEffortOptions(st.choices, chosen.Model.ModelID, &grp); len(nextOpts) > 0 {
 							for _, opt := range nextOpts {
 								if opt.Value != "" && strings.EqualFold(opt.Value, f.effort) {
@@ -759,12 +824,12 @@ func (a *App) renderLauncherConfigColumn(
 								}
 							}
 						}
+						if !matched {
+							f.effort = ""
+						}
 					}
-					if !matched {
-						f.effort = ""
-					}
+					f.model = chosen.Model.ModelID
 				}
-				f.model = chosen.Model.ModelID
 			}
 		}
 	})
@@ -772,15 +837,16 @@ func (a *App) renderLauncherConfigColumn(
 	// 3. Deduplicated model-aware reasoning effort pills
 	if len(st.effortOpts) > 0 {
 		cds.Divider(c, p)
-		effortRow := ui.Row(c).FillWidth().Padding(8, 12).Gap(4).Wrap().AlignItems(ui.Center)
+		effortRow := ui.Row(c).FillWidth().Shrink(0).Padding(8, 12).Gap(4).Wrap().AlignItems(ui.Center)
 		if effortRow.Shortcut(0, ui.KeyEnter) {
 			a.triggerLauncherDefaultLaunch(st, !opts.disabled, opts.onLaunchChat, opts.onLaunchTerminal)
 		}
 		effortRow.Children(func() {
+			activeEffort := st.resolvedEffort
 			for _, eo := range st.effortOpts {
 				opt := eo
 				c.Key("launch-effort-" + opt.Label)
-				active := (opt.Value == "" && f.effort == "") || (opt.Value != "" && strings.EqualFold(f.effort, opt.Value))
+				active := (opt.Value == "" && activeEffort == "") || (opt.Value != "" && strings.EqualFold(activeEffort, opt.Value))
 				pill := ui.ButtonBase(c).
 					Height(24).
 					Padding(0, 8).
@@ -805,12 +871,16 @@ func (a *App) renderLauncherConfigColumn(
 				})
 				if pill.Clicked() {
 					f.effort = opt.Value
-					if selectedGroup != nil && len(selectedGroup.Variants) > 1 {
-						for _, v := range selectedGroup.Variants {
-							if (opt.Value == "" && v.EffortKey == "") || (opt.Value != "" && strings.EqualFold(v.EffortKey, opt.Value)) {
-								f.model = v.Model.ModelID
-								break
+					if selectedGroup != nil {
+						if len(selectedGroup.Variants) > 1 {
+							for _, v := range selectedGroup.Variants {
+								if (opt.Value == "" && v.EffortKey == "") || (opt.Value != "" && strings.EqualFold(v.EffortKey, opt.Value)) {
+									f.model = v.Model.ModelID
+									break
+								}
 							}
+						} else if f.model == "" && len(selectedGroup.Variants) == 1 {
+							f.model = selectedGroup.Variants[0].Model.ModelID
 						}
 					}
 				}
@@ -823,6 +893,7 @@ func (a *App) renderLauncherConfigColumn(
 		cds.Divider(c, p)
 		ui.Row(c).
 			FillWidth().
+			Shrink(0).
 			Padding(8, 12).
 			Gap(8).
 			AlignItems(ui.Center).
@@ -840,7 +911,7 @@ func (a *App) renderLauncherConfigColumn(
 
 	// 5. Optional initial prompt input
 	cds.Divider(c, p)
-	ui.Box(c).FillWidth().Padding(10, 12, 8, 12).Children(func() {
+	ui.Box(c).FillWidth().Shrink(0).Padding(10, 12, 8, 12).Children(func() {
 		ui.Row(c).
 			FillWidth().
 			Height(36).
@@ -864,9 +935,9 @@ func (a *App) renderLauncherConfigColumn(
 	})
 
 	// 6. Bottom dual launch buttons
-	ui.Row(c).FillWidth().Padding(0, 12, 12, 12).Gap(8).Children(func() {
+	ui.Row(c).FillWidth().Shrink(0).Padding(0, 12, 12, 12).Gap(8).Children(func() {
 		chatDisabled := opts.disabled || !st.selected.SupportsChatUI()
-		chatTip := "启动引擎 Chat (Ctrl+Enter)"
+		chatTip := "启动对话会话 (Ctrl+Enter)"
 		if !st.selected.SupportsChatUI() {
 			chatTip = st.selected.ChatUIBlockedReason()
 		}
@@ -900,16 +971,16 @@ func (a *App) renderLauncherConfigColumn(
 				cds.IconView(c, "chat", cds.IconSizeSM, chatFg)
 				ui.Text(c, "启动聊天").FontSize(cds.TextCaption).FontWeight(500).TextColor(chatFg).SingleLine()
 			})
-			ui.Text(c, "Ctrl+↵").FontSize(11).TextColor(p.TextMuted).SingleLine()
+			ui.Text(c, "Ctrl+↵").FontSize(cds.TextMicro).TextColor(p.TextMuted).SingleLine()
 		})
 		if !chatDisabled && chatBtn.Clicked() && opts.onLaunchChat != nil {
 			opts.onLaunchChat()
 		}
 
 		termDisabled := opts.disabled || !st.selected.SupportsTerminalCLI()
-		termTip := "启动终端 CLI (Enter)"
+		termTip := "启动终端会话 (Enter)"
 		if !st.selected.SupportsTerminalCLI() {
-			termTip = st.selected.Label + " 未检测到终端 CLI"
+			termTip = st.selected.Label + " 未检测到可用终端"
 		}
 		termBtn := ui.ButtonBase(c).
 			Grow(1).
@@ -943,7 +1014,7 @@ func (a *App) renderLauncherConfigColumn(
 				cds.IconView(c, "terminal", cds.IconSizeSM, termFg)
 				ui.Text(c, "启动终端").FontSize(cds.TextCaption).FontWeight(600).TextColor(termFg).SingleLine()
 			})
-			ui.Text(c, "↵").FontSize(11).TextColor(termFg.Alpha(0.75)).SingleLine()
+			ui.Text(c, "↵").FontSize(cds.TextMicro).TextColor(termFg.Alpha(0.75)).SingleLine()
 		})
 		if !termDisabled && termBtn.Clicked() && opts.onLaunchTerminal != nil {
 			opts.onLaunchTerminal()
@@ -961,7 +1032,7 @@ type unifiedSessionLauncherModalOpts struct {
 	topStrip         func()
 	onLaunchChat     func()
 	onLaunchTerminal func()
-	onLaunchShell    func(localShellSpec)
+	onLaunchShell    func(terminal.ShellOption)
 	onLaunchDefault  func()
 	onOpenSettings   func()
 }
@@ -986,12 +1057,18 @@ func (a *App) renderUnifiedSessionLauncherModal(c *ui.Context, pal cds.Palette, 
 				opts.topStrip()
 			}
 
-			leftListMaxH := float32(312)
-			if opts.showShellStrip {
-				leftListMaxH = 274
+			bodyH := float32(404)
+			if _, winH := c.Size(); winH > 0 {
+				availBody := winH - 150
+				if opts.topStrip != nil {
+					availBody -= 96
+				}
+				bodyH = min(bodyH, max(float32(280), availBody))
 			}
 			ui.Row(c).
 				FillWidth().
+				Height(bodyH).
+				Shrink(0).
 				AlignItems(ui.Stretch).
 				Radius(10).
 				Background(pal.Surface3).
@@ -1002,6 +1079,8 @@ func (a *App) renderUnifiedSessionLauncherModal(c *ui.Context, pal cds.Palette, 
 					// Left pane: Engine search + optional OS shell quick-launch + list
 					ui.Column(c).
 						Width(236).
+						FillHeight().
+						MinHeight(0).
 						Shrink(0).
 						BorderWidth(0, 1, 0, 0).
 						BorderColor(pal.Border).
@@ -1009,7 +1088,6 @@ func (a *App) renderUnifiedSessionLauncherModal(c *ui.Context, pal cds.Palette, 
 							a.renderLauncherEngineColumn(c, pal, opts.form, st, launcherEngineColumnOpts{
 								showShellStrip:       opts.showShellStrip,
 								disabled:             !opts.canSubmit,
-								listMaxH:             leftListMaxH,
 								onLaunchShell:        opts.onLaunchShell,
 								onLaunchDefaultShell: opts.onLaunchDefault,
 								onOpenSettings:       opts.onOpenSettings,
@@ -1021,11 +1099,12 @@ func (a *App) renderUnifiedSessionLauncherModal(c *ui.Context, pal cds.Palette, 
 					// Right pane: Model search/list (with brand SVGs) + reasoning effort + prompt + dual launch buttons
 					ui.Column(c).
 						Grow(1).
+						FillHeight().
+						MinHeight(0).
 						MinWidth(0).
 						Children(func() {
 							a.renderLauncherConfigColumn(c, pal, opts.form, st, launcherConfigColumnOpts{
 								disabled:         !opts.canSubmit,
-								listMaxH:         176,
 								onLaunchChat:     opts.onLaunchChat,
 								onLaunchTerminal: opts.onLaunchTerminal,
 								onOpenSettings:   opts.onOpenSettings,
@@ -1076,14 +1155,7 @@ func (a *App) renderTabLauncherModal(c *ui.Context, pal cds.Palette) {
 		if !st.selectedFound {
 			return
 		}
-		if err := a.launchSessionInTask(t, targetPaneID, codeSessionLaunchSpec{
-			Kind:     codedb.ChatTab,
-			EngineID: st.selected.ID,
-			ModelID:  f.model,
-			EffortID: st.effortID,
-			Effort:   f.effort,
-			Prompt:   f.prompt,
-		}); err != nil {
+		if err := a.launchSessionInTask(t, targetPaneID, launcherSpecForTab(f, &st, codedb.ChatTab, "")); err != nil {
 			f.errMsg = err.Error()
 		} else {
 			open = false
@@ -1093,13 +1165,7 @@ func (a *App) renderTabLauncherModal(c *ui.Context, pal cds.Palette) {
 		if !st.selectedFound {
 			return
 		}
-		if err := a.launchSessionInTask(t, targetPaneID, codeSessionLaunchSpec{
-			Kind:     codedb.CLITab,
-			EngineID: st.selected.ID,
-			ModelID:  f.model,
-			Effort:   f.effort,
-			Prompt:   f.prompt,
-		}); err != nil {
+		if err := a.launchSessionInTask(t, targetPaneID, launcherSpecForTab(f, &st, codedb.CLITab, "")); err != nil {
 			f.errMsg = err.Error()
 		} else {
 			open = false
@@ -1120,7 +1186,7 @@ func (a *App) renderTabLauncherModal(c *ui.Context, pal cds.Palette) {
 		errMsg:           f.errMsg,
 		onLaunchChat:     launchChat,
 		onLaunchTerminal: launchTerminal,
-		onLaunchShell: func(spec localShellSpec) {
+		onLaunchShell: func(spec terminal.ShellOption) {
 			a.createShellTabInPane(t, targetPaneID, spec)
 			open = false
 		},
@@ -1157,8 +1223,21 @@ func resolveLauncherEffortOptions(choices acphost.CapabilityChoices, selectedMod
 	}
 
 	effectiveModelID := strings.TrimSpace(selectedModel)
-	if effectiveModelID == "" && activeGroup != nil && len(activeGroup.Variants) > 0 {
-		effectiveModelID = strings.TrimSpace(activeGroup.Variants[0].Model.ModelID)
+	if activeGroup != nil && len(activeGroup.Variants) > 0 {
+		belongs := false
+		if effectiveModelID != "" {
+			for _, v := range activeGroup.Variants {
+				if v.Model.ModelID == effectiveModelID {
+					belongs = true
+					break
+				}
+			}
+		}
+		if !belongs {
+			if defV, ok := activeGroup.defaultVariant(); ok {
+				effectiveModelID = strings.TrimSpace(defV.Model.ModelID)
+			}
+		}
 	}
 
 	if activeGroup != nil && len(activeGroup.Variants) > 1 {

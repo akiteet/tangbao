@@ -16,14 +16,13 @@ import (
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
-	"tangbao/internal/group"
 	"tangbao/internal/sessionlog"
 	"tangbao/internal/tangma"
 )
 
-func setupTestBotBaozi(t *testing.T, dir string) string {
+func setupTestBotCompanion(t *testing.T, dir string) string {
 	t.Helper()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	tabID, err := tangma.MainTabID("tangbao")
@@ -49,7 +48,7 @@ func emitADECardEvent(bus *EventBus, snap adeview.ADECardSnapshot) {
 
 func TestADECardUpdatedNotSwallowedByOnCodeEvent(t *testing.T) {
 	dir := t.TempDir()
-	tabID := setupTestBotBaozi(t, dir)
+	tabID := setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Frame()
@@ -150,7 +149,7 @@ func TestADECardUpdatedNotSwallowedByOnCodeEvent(t *testing.T) {
 
 func TestBotADECardVisibleWhenShowProcessFalse(t *testing.T) {
 	dir := t.TempDir()
-	tabID := setupTestBotBaozi(t, dir)
+	tabID := setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	app.bot.showProcess = false
@@ -195,7 +194,7 @@ func TestBotADECardVisibleWhenShowProcessFalse(t *testing.T) {
 
 func TestBotADECardDeduplicationSingleAndGroup(t *testing.T) {
 	dir := t.TempDir()
-	tabID := setupTestBotBaozi(t, dir)
+	tabID := setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Frame()
@@ -243,56 +242,11 @@ func TestBotADECardDeduplicationSingleAndGroup(t *testing.T) {
 	if cardCount != 1 || anchorCount != 1 {
 		t.Fatalf("expected 1 inline session row and 1 anchor in single chat, got cardCount=%d anchorCount=%d; texts=%v", cardCount, anchorCount, tt.Texts())
 	}
-
-	groupSvc := group.NewService(group.NewStore(dir), nil, nil, func() map[group.BaoziID]string {
-		return map[group.BaoziID]string{"tangbao": "糖包"}
-	}, group.DefaultConfig())
-	app.deps.Groups = groupSvc
-	room := group.Group{ID: "g-dedup", Name: "研发群", AdminID: "tangbao", Members: []string{"tangbao"}, CreatedAt: time.Now()}
-	if err := groupSvc.Store().Create(room); err != nil {
-		t.Fatal(err)
-	}
-	app.reloadBotGroups()
-	app.selectBotGroup(room.ID)
-	gth := app.bot.groups.threads[room.ID]
-	gth.messages = []group.GroupMessage{
-		{
-			MsgID:   "gm-1",
-			GroupID: room.ID,
-			Sender:  "tangbao",
-			Role:    "assistant",
-			Content: "群聊首次引用",
-			Widgets: []events.WidgetRef{{Kind: events.WidgetKindADETask, TaskID: "task-dup-1", SessionID: "sess-dup-1"}},
-		},
-		{
-			MsgID:   "gm-2",
-			GroupID: room.ID,
-			Sender:  "tangbao",
-			Role:    "assistant",
-			Content: "群聊第二次引用",
-			Widgets: []events.WidgetRef{{Kind: events.WidgetKindADETask, TaskID: "task-dup-1", SessionID: "sess-dup-1"}},
-		},
-	}
-	tt.Frame()
-
-	cardCount = 0
-	anchorCount = 0
-	for _, txt := range tt.Texts() {
-		if txt == "去重验证任务" {
-			cardCount++
-		}
-		if txt == "↑ 去重验证任务" {
-			anchorCount++
-		}
-	}
-	if cardCount != 1 || anchorCount != 1 {
-		t.Fatalf("expected 1 inline session row and 1 anchor in group chat, got cardCount=%d anchorCount=%d; texts=%v", cardCount, anchorCount, tt.Texts())
-	}
 }
 
 func TestBotADECardRestartFinalSummaryFallbackAndMarkRead(t *testing.T) {
 	dir := t.TempDir()
-	tabID := setupTestBotBaozi(t, dir)
+	tabID := setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 
@@ -409,7 +363,7 @@ func TestBotADECardRestartFinalSummaryFallbackAndMarkRead(t *testing.T) {
 
 func TestSidebarFooterSettingsOnlyAndNoMascotInCodeWorkspace(t *testing.T) {
 	dir := t.TempDir()
-	setupTestBotBaozi(t, dir)
+	setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Frame()
@@ -449,11 +403,11 @@ func TestSidebarFooterSettingsOnlyAndNoMascotInCodeWorkspace(t *testing.T) {
 
 func TestBotComposerADEEntryModelSelectorPopoverAndFiltering(t *testing.T) {
 	dir := t.TempDir()
-	tabID := setupTestBotBaozi(t, dir)
+	tabID := setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 
-	// 1. Zero visible ADE sessions: persistent entry is still visible above composer's right edge.
+	// 1. Built-in 「糖包」 mounts perched desktop pet on top-right edge of composer.
 	app.deps.ListADECards = func(_ context.Context, _ bool) ([]adeview.ADECardSnapshot, error) {
 		return nil, nil
 	}
@@ -461,16 +415,26 @@ func TestBotComposerADEEntryModelSelectorPopoverAndFiltering(t *testing.T) {
 
 	entryRect := findRect(t, tt, "ADE 任务入口")
 	findRect(t, tt, "ADE 助手形象")
-	if entryRect.W < 54 || entryRect.H < 54 {
-		t.Fatalf("expected compact frameless desktop-pet ADE entry >= 54x54, got %+v", entryRect)
-	}
 	inputRect := findRect(t, tt, "输入")
-	if entryRect.Y+entryRect.H > inputRect.Y+2 {
-		t.Fatalf("expected floating ADE entry perched cleanly above composer input without overlapping, entry=%+v input=%+v", entryRect, inputRect)
+	if entryRect.Y >= inputRect.Y {
+		t.Fatalf("expected perched desktop pet above/at top edge of composer input for built-in tangbao, entry=%+v input=%+v", entryRect, inputRect)
 	}
 	if entryRect.X < inputRect.X+inputRect.W/2 {
-		t.Fatalf("expected ADE entry right-aligned on composer top-right edge, entry=%+v input=%+v", entryRect, inputRect)
+		t.Fatalf("expected perched desktop pet right-aligned on composer, entry=%+v input=%+v", entryRect, inputRect)
 	}
+
+	// Non-builtin instance MUST NOT render perched desktop pet; hides ADE entry when idle.
+	addDemo(t, app, tt)
+	app.selectCompanion("demo")
+	tt.Frame()
+	if _, ok := tt.Find("ADE 助手形象"); ok {
+		t.Fatal("non-builtin instance must not render perched desktop pet")
+	}
+	if _, ok := tt.Find("ADE 任务入口"); ok {
+		t.Fatal("non-builtin instance must keep composer uncluttered when ADE has no active/unread/pending cards")
+	}
+	app.selectCompanion(tangma.DefaultCompanionSlug)
+	tt.Frame()
 
 	// Click entry -> opens Model-Selector-style popover with clean empty state.
 	click(t, tt, "ADE 任务入口")
@@ -649,38 +613,11 @@ func TestBotComposerADEEntryModelSelectorPopoverAndFiltering(t *testing.T) {
 
 	click(t, tt, "ADE 任务入口")
 	tt.Frame()
-
-	// 3. Verify persistent composer-top-right entry also renders in group chat.
-	app.bot.ade.cards = nil
-	app.bot.ade.cardsLoaded = false
-	app.deps.ListADECards = func(_ context.Context, _ bool) ([]adeview.ADECardSnapshot, error) {
-		return nil, nil
-	}
-	groupSvc := group.NewService(group.NewStore(dir), nil, nil, func() map[group.BaoziID]string {
-		return map[group.BaoziID]string{"tangbao": "糖包"}
-	}, group.DefaultConfig())
-	app.deps.Groups = groupSvc
-	room := group.Group{ID: "g-ade-entry", Name: "ADE 联调群", AdminID: "tangbao", Members: []string{"tangbao"}, CreatedAt: time.Now()}
-	if err := groupSvc.Store().Create(room); err != nil {
-		t.Fatal(err)
-	}
-	app.reloadBotGroups()
-	app.selectBotGroup(room.ID)
-	tt.Frame()
-
-	grpEntryRect := findRect(t, tt, "ADE 任务入口")
-	grpInputRect := findRect(t, tt, "输入")
-	if grpEntryRect.Y+grpEntryRect.H > grpInputRect.Y+2 {
-		t.Fatalf("expected group ADE entry above composer input, entry=%+v input=%+v", grpEntryRect, grpInputRect)
-	}
-	click(t, tt, "ADE 任务入口")
-	tt.Frame()
-	has(t, tt, "暂无进行中或待查看的会话")
 }
 
 func TestBotADECardClickNavigatesToExactCodeTab(t *testing.T) {
 	dir := t.TempDir()
-	setupTestBotBaozi(t, dir)
+	setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 

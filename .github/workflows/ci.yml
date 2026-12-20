@@ -1,0 +1,47 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $bad = gofmt -l . | Where-Object { $_ -notmatch '^(third_party|build|vendor)/' }
+          if ($bad) { $bad; throw 'gofmt: unformatted files' }
+      - name: vet
+        run: go vet -mod=readonly ./...
+      - name: test
+        run: go test -mod=readonly -count=1 ./...
+      - name: contracts
+        shell: pwsh
+        run: ./scripts/check-contracts.ps1
+      - name: file size guard
+        shell: pwsh
+        run: |
+          $big = Get-ChildItem -Recurse -File -Filter *.go |
+            Where-Object { $_.FullName -notmatch '[\\/](third_party|build|vendor)[\\/]' -and (Get-Content $_.FullName).Count -gt 3000 }
+          foreach ($f in $big) { Write-Warning "$($f.FullName) exceeds 3000 lines" }
+
+  cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build non-UI packages (linux)
+        run: go build -mod=readonly ./internal/... ./agent/...
+      - name: vet windows target
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: go vet -mod=readonly ./internal/... ./agent/...

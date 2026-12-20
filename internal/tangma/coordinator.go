@@ -45,6 +45,8 @@ type steeredMessage struct {
 	mode    events.SteerMode
 }
 
+const maxSeenMsgIDs = 1024
+
 // Coordinator owns admission, epoch-ordered tool gating, and cancellation for a
 // single chat. Reflex sees a detached snapshot and can enqueue steering. Deep
 // owns the agent and journal.
@@ -58,6 +60,8 @@ type Coordinator struct {
 	steerEpoch                               uint64
 	consumedEpoch                            uint64
 	seenMsgIDs                               map[string]struct{}
+	seenMsgOrder                             []string
+	seenMsgHead                              int
 	pending                                  []agent.Message
 	next                                     []steeredMessage
 	asidePending                             []agent.Message
@@ -119,14 +123,10 @@ func (c *Coordinator) steerMessage(mode events.SteerMode, input agent.Message) e
 	if msgID == "" {
 		msgID = rand.Text()
 	}
-	if c.seenMsgIDs == nil {
-		c.seenMsgIDs = make(map[string]struct{})
-	}
-	if _, dup := c.seenMsgIDs[msgID]; dup {
+	if c.markMsgIDSeenLocked(msgID) {
 		c.mu.Unlock()
 		return nil
 	}
-	c.seenMsgIDs[msgID] = struct{}{}
 
 	message := input
 	message.Role = "user"
@@ -222,12 +222,53 @@ func (c *Coordinator) leaveTriage(done chan struct{}) {
 	c.mu.Unlock()
 }
 
-func (c *Coordinator) waitForTriage() {
+func (c *Coordinator) resetSeenMsgIDsLocked(initialMsgID string) {
+	c.seenMsgIDs = make(map[string]struct{})
+	c.seenMsgOrder = c.seenMsgOrder[:0]
+	c.seenMsgHead = 0
+	if id := strings.TrimSpace(initialMsgID); id != "" {
+		c.markMsgIDSeenLocked(id)
+	}
+}
+
+func (c *Coordinator) clearSeenMsgIDsLocked() {
+	c.seenMsgIDs = nil
+	c.seenMsgOrder = nil
+	c.seenMsgHead = 0
+}
+
+func (c *Coordinator) markMsgIDSeenLocked(msgID string) bool {
+	if c.seenMsgIDs == nil {
+		c.seenMsgIDs = make(map[string]struct{})
+	}
+	if _, dup := c.seenMsgIDs[msgID]; dup {
+		return true
+	}
+	if len(c.seenMsgOrder) < maxSeenMsgIDs {
+		c.seenMsgOrder = append(c.seenMsgOrder, msgID)
+	} else {
+		evict := c.seenMsgOrder[c.seenMsgHead]
+		delete(c.seenMsgIDs, evict)
+		c.seenMsgOrder[c.seenMsgHead] = msgID
+		c.seenMsgHead = (c.seenMsgHead + 1) % maxSeenMsgIDs
+	}
+	c.seenMsgIDs[msgID] = struct{}{}
+	return false
+}
+
+func (c *Coordinator) waitForTriage(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		c.mu.Lock()
 		if c.inflightTriage <= 0 {
 			c.mu.Unlock()
-			return
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return err
 		}
 		waitCh := c.triageIdleCh
 		if waitCh == nil {
@@ -235,7 +276,11 @@ func (c *Coordinator) waitForTriage() {
 			c.triageIdleCh = waitCh
 		}
 		c.mu.Unlock()
-		<-waitCh
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 

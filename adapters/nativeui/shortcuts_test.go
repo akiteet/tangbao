@@ -63,7 +63,8 @@ func TestGlobalShortcutCatalogConflictFree(t *testing.T) {
 func TestGlobalShortcutsAndOverlays(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 
 	// Ctrl+B toggles sidebar.
 	if app.sidebarCollapsed {
@@ -95,7 +96,7 @@ func TestGlobalShortcutsAndOverlays(t *testing.T) {
 	}
 	has(t, tt, "快捷键一览")
 	has(t, tt, "命令面板 / 快速跳转")
-	if tt.HasText("搜索并执行全局命令、切换包子或工作区操作") {
+	if tt.HasText("搜索并执行全局命令、切换伙伴或工作区操作") {
 		t.Fatal("shortcuts overlay should not render redundant secondary descriptions")
 	}
 	tt.Key(0, ui.KeyEscape)
@@ -111,9 +112,9 @@ func TestGlobalShortcutsAndOverlays(t *testing.T) {
 		t.Fatal("F1 should toggle shortcuts cheatsheet closed")
 	}
 
-	// Ctrl+Shift+D toggles Bot drawer (default 会话 tab), Esc closes it.
+	// Ctrl+Shift+D toggles Bot drawer (default 人设记忆 tab), Esc closes it.
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyD)
-	if !app.bot.drawerOpen || app.bot.drawer != botDrawerSessions {
+	if !app.bot.drawerOpen || app.bot.drawer != botDrawerSoulMemory {
 		t.Fatalf("Ctrl+Shift+D should open bot inspector drawer, open=%v drawer=%v", app.bot.drawerOpen, app.bot.drawer)
 	}
 	tt.Key(0, ui.KeyEscape)
@@ -122,15 +123,15 @@ func TestGlobalShortcutsAndOverlays(t *testing.T) {
 	}
 
 	// Ctrl+N in Bot mode creates a new side chat.
-	beforeChats := len(app.bot.chatsBySlug[app.bot.activeBaozi])
+	beforeChats := len(app.bot.chatsBySlug[app.bot.activeCompanion])
 	tt.Key(ui.Cmd, ui.KeyN)
 	deadline := tt
 	_ = deadline
-	for i := 0; i < 20 && len(app.bot.chatsBySlug[app.bot.activeBaozi]) == beforeChats; i++ {
+	for i := 0; i < 20 && len(app.bot.chatsBySlug[app.bot.activeCompanion]) == beforeChats; i++ {
 		tt.Frame()
 	}
-	if len(app.bot.chatsBySlug[app.bot.activeBaozi]) != beforeChats+1 {
-		t.Fatalf("Ctrl+N in Bot mode should create a side chat: before=%d after=%d", beforeChats, len(app.bot.chatsBySlug[app.bot.activeBaozi]))
+	if len(app.bot.chatsBySlug[app.bot.activeCompanion]) != beforeChats+1 {
+		t.Fatalf("Ctrl+N in Bot mode should create a side chat: before=%d after=%d", beforeChats, len(app.bot.chatsBySlug[app.bot.activeCompanion]))
 	}
 
 	// Ctrl+L focuses Bot composer input, and typing bare keys does not trigger shortcuts.
@@ -197,7 +198,7 @@ func TestADEShortcutsTabsAndDiff(t *testing.T) {
 	has(t, tt, "关闭此分屏")
 	// Right pane is empty; click its "关闭此分屏" button at its top-right edge rather than Pane 1's.
 	leftClose := findRect(t, tt, "关闭此分屏")
-	emptyPane := findRect(t, tt, "点击此处打开或拖入标签")
+	emptyPane := findRect(t, tt, "空工作区")
 	rightCloseX := emptyPane.X + emptyPane.W - leftClose.W/2 - 6
 	rightCloseY := leftClose.Y + leftClose.H/2
 	tt.Move(rightCloseX, rightCloseY)

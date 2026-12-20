@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
-	"path/filepath"
 	"strings"
+
+	"tangbao/internal/git"
 )
 
 // gitStatusTool reports git status entries for the project.
@@ -20,14 +21,16 @@ func (gitStatusTool) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{}}`)
 }
 func (t gitStatusTool) Run(ctx context.Context, input json.RawMessage) (string, error) {
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "git_status"})); !allowed {
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "git_status"})); !allowed {
 			return msg, err
 		}
- }
+	}
 	entries, err := t.git.Status(t.root)
 	if err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && strings.Contains(strings.ToLower(string(exitErr.Stderr)), "not a git repository") {
+		if strings.Contains(strings.ToLower(err.Error()), "not a git repository") ||
+			(errors.As(err, &exitErr) && strings.Contains(strings.ToLower(string(exitErr.Stderr)), "not a git repository")) {
 			return "[]", nil
 		}
 		return "", err
@@ -57,11 +60,15 @@ func (t gitDiffTool) Run(ctx context.Context, input json.RawMessage) (string, er
 	if err := json.Unmarshal(input, &req); err != nil {
 		return "", err
 	}
-	if ToolState(ctx) != nil { if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "git_diff", Path: req.Path})); !allowed {
+	pathspec, err := git.ValidatePathspec(req.Path)
+	if err != nil {
+		return "", err
+	}
+	if ToolState(ctx) != nil {
+		if msg, allowed, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "git_diff", Path: pathspec})); !allowed {
 			return msg, err
 		}
- }
+	}
 	// path is a git pathspec, repo-relative, not a host filesystem path.
-	return t.git.Diff(t.root, filepath.ToSlash(strings.TrimSpace(req.Path)))
+	return t.git.Diff(t.root, pathspec)
 }
-

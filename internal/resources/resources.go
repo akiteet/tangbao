@@ -19,7 +19,7 @@ type CodeSkill struct {
 	Path                   string `json:"path"`
 	Dir                    string `json:"dir,omitempty"`
 	Source                 string `json:"source"`
-	OwnerBaozi             string `json:"ownerBaozi,omitempty"`
+	OwnerCompanion             string `json:"ownerCompanion,omitempty"`
 	SourceType             string `json:"sourceType,omitempty"`
 	SourceURL              string `json:"sourceUrl,omitempty"`
 	SourcePath             string `json:"sourcePath,omitempty"`
@@ -133,30 +133,30 @@ func Frontmatter(data string) (map[string]string, string, error) {
 }
 
 func (s *Service) CodeResources(projectID string) (CodeResourceSet, error) {
-	return s.codeResourcesWithBaozis(projectID, nil, true)
+	return s.codeResourcesWithCompanions(projectID, nil, true)
 }
 
-func (s *Service) CodeResourcesForBaozi(projectID, baoziSlug string) (CodeResourceSet, error) {
+func (s *Service) CodeResourcesForCompanion(projectID, companionSlug string) (CodeResourceSet, error) {
 	var slugs []string
-	if baoziSlug != "" && !strings.ContainsAny(baoziSlug, `/\`) && baoziSlug != "." && baoziSlug != ".." {
-		slugs = []string{baoziSlug}
+	if companionSlug != "" && !strings.ContainsAny(companionSlug, `/\`) && companionSlug != "." && companionSlug != ".." {
+		slugs = []string{companionSlug}
 	}
-	return s.codeResourcesWithBaozis(projectID, slugs, false)
+	return s.codeResourcesWithCompanions(projectID, slugs, false)
 }
 
-// CodeResourcesAllBaozis scans global skills, project skills, and any legacy
-// baozi-specific skill directories for the provided baozi slugs.
-func (s *Service) CodeResourcesAllBaozis(projectID string, baoziSlugs []string) (CodeResourceSet, error) {
-	clean := make([]string, 0, len(baoziSlugs))
-	for _, slug := range baoziSlugs {
+// CodeResourcesAllCompanions scans global skills, project skills, and any legacy
+// companion-specific skill directories for the provided companion slugs.
+func (s *Service) CodeResourcesAllCompanions(projectID string, companionSlugs []string) (CodeResourceSet, error) {
+	clean := make([]string, 0, len(companionSlugs))
+	for _, slug := range companionSlugs {
 		if slug != "" && !strings.ContainsAny(slug, `/\`) && slug != "." && slug != ".." {
 			clean = append(clean, slug)
 		}
 	}
-	return s.codeResourcesWithBaozis(projectID, clean, false)
+	return s.codeResourcesWithCompanions(projectID, clean, false)
 }
 
-func (s *Service) codeResourcesWithBaozis(projectID string, baoziSlugs []string, applyGlobalDisabled bool) (CodeResourceSet, error) {
+func (s *Service) codeResourcesWithCompanions(projectID string, companionSlugs []string, applyGlobalDisabled bool) (CodeResourceSet, error) {
 	result := CodeResourceSet{Skills: []CodeSkill{}, Prompts: []CodePrompt{}}
 	if applyGlobalDisabled && s.Settings == nil {
 		return result, errors.New("state service unavailable")
@@ -183,20 +183,20 @@ func (s *Service) codeResourcesWithBaozis(projectID string, baoziSlugs []string,
 		disabled = ParseDisabledSkills(settings)
 	}
 	roots := []struct {
-		path, source, ownerBaozi string
+		path, source, ownerCompanion string
 		ensure                   bool
 	}{
 		{filepath.Join(s.Dir, "skills"), "global", "", true},
 	}
-	for _, slug := range baoziSlugs {
+	for _, slug := range companionSlugs {
 		roots = append(roots, struct {
-			path, source, ownerBaozi string
+			path, source, ownerCompanion string
 			ensure                   bool
-		}{filepath.Join(s.Dir, "baozis", slug, "skills"), "baozi", slug, false})
+		}{filepath.Join(s.Dir, "companions", slug, "skills"), "companion", slug, false})
 	}
 	if root != "" {
 		roots = append(roots, struct {
-			path, source, ownerBaozi string
+			path, source, ownerCompanion string
 			ensure                   bool
 		}{filepath.Join(root, ".tangbao", "skills"), "project", "", true})
 	}
@@ -232,8 +232,8 @@ func (s *Service) codeResourcesWithBaozis(projectID string, baoziSlugs []string,
 				return nil
 			}
 			dedupKey := name
-			if r.ownerBaozi != "" {
-				dedupKey = "baozi:" + r.ownerBaozi + ":" + name
+			if r.ownerCompanion != "" {
+				dedupKey = "companion:" + r.ownerCompanion + ":" + name
 			}
 			if seen[dedupKey] {
 				return nil
@@ -270,7 +270,7 @@ func (s *Service) codeResourcesWithBaozis(projectID string, baoziSlugs []string,
 				Path:                   abs,
 				Dir:                    skillDir,
 				Source:                 r.source,
-				OwnerBaozi:             r.ownerBaozi,
+				OwnerCompanion:             r.ownerCompanion,
 				SourceType:             strings.TrimSpace(metaRec.SourceType),
 				SourceURL:              srcURL,
 				SourcePath:             strings.TrimSpace(metaRec.SourcePath),
@@ -342,6 +342,12 @@ func EnsureCodeResourceDirectory(path string, mkdirAll func(string, os.FileMode)
 
 var skillNamePattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
+const (
+	maxSkillZipEntries    = 512
+	maxSkillZipFileBytes  = 10 << 20 // 10 MiB per uncompressed entry
+	maxSkillZipTotalBytes = 50 << 20 // 50 MiB total uncompressed payload
+)
+
 // ImportSkill extracts one skill archive without replacing an existing skill.
 func (s *Service) ImportSkill(projectPath, scope, archivePath string) (CodeSkill, error) {
 	if scope != "global" && scope != "project" {
@@ -412,7 +418,11 @@ func (s *Service) importSkillArchive(targetID, scope, archivePath string, record
 }
 
 func parseSkillZipMetadata(archive *zip.Reader) (name, description string, disableModelInvocation bool, err error) {
+	if len(archive.File) > maxSkillZipEntries {
+		return "", "", false, fmt.Errorf("archive exceeds maximum entry count (%d)", maxSkillZipEntries)
+	}
 	var skillFile *zip.File
+	var declaredTotal uint64
 	for _, entry := range archive.File {
 		// ZIP paths always use forward slashes; reject Windows separators and drive paths too.
 		if strings.ContainsAny(entry.Name, `\:`) || strings.HasPrefix(entry.Name, "/") || !filepath.IsLocal(filepath.FromSlash(entry.Name)) {
@@ -426,6 +436,15 @@ func parseSkillZipMetadata(archive *zip.Reader) (name, description string, disab
 		mode := entry.Mode()
 		if !mode.IsRegular() && !mode.IsDir() {
 			return "", "", false, fmt.Errorf("unsupported archive entry: %s", entry.Name)
+		}
+		if mode.IsRegular() {
+			if entry.UncompressedSize64 > maxSkillZipFileBytes {
+				return "", "", false, fmt.Errorf("archive entry %s exceeds maximum file size (%d bytes)", entry.Name, maxSkillZipFileBytes)
+			}
+			if entry.UncompressedSize64 > maxSkillZipTotalBytes-declaredTotal {
+				return "", "", false, fmt.Errorf("archive exceeds maximum total extracted size (%d bytes)", maxSkillZipTotalBytes)
+			}
+			declaredTotal += entry.UncompressedSize64
 		}
 		if path.Base(entry.Name) == "SKILL.md" {
 			if skillFile != nil {
@@ -448,9 +467,12 @@ func parseSkillZipMetadata(archive *zip.Reader) (name, description string, disab
 	if err != nil {
 		return "", "", false, err
 	}
-	data, readErr := io.ReadAll(input)
+	data, readErr := io.ReadAll(io.LimitReader(input, maxSkillZipFileBytes+1))
 	if err := errors.Join(readErr, input.Close()); err != nil {
 		return "", "", false, err
+	}
+	if len(data) > maxSkillZipFileBytes {
+		return "", "", false, fmt.Errorf("SKILL.md exceeds maximum file size (%d bytes)", maxSkillZipFileBytes)
 	}
 	meta, _, err := Frontmatter(string(data))
 	if err != nil {
@@ -478,6 +500,7 @@ func extractSkillZip(archive *zip.Reader, dstDir string) (name, description stri
 	if err := os.MkdirAll(dstDir, 0700); err != nil {
 		return "", "", false, err
 	}
+	var totalExtracted int64
 	for _, entry := range archive.File {
 		rel := entry.Name
 		if root != "." {
@@ -490,6 +513,9 @@ func extractSkillZip(archive *zip.Reader, dstDir string) (name, description stri
 			continue
 		}
 		target := filepath.Join(dstDir, filepath.FromSlash(rel))
+		if checkRel, relErr := filepath.Rel(dstDir, target); relErr != nil || checkRel == ".." || strings.HasPrefix(checkRel, ".."+string(filepath.Separator)) {
+			return "", "", false, fmt.Errorf("invalid archive extraction path: %s", entry.Name)
+		}
 		if entry.Mode().IsDir() {
 			if err := os.MkdirAll(target, 0700); err != nil {
 				return "", "", false, err
@@ -498,6 +524,14 @@ func extractSkillZip(archive *zip.Reader, dstDir string) (name, description stri
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return "", "", false, err
+		}
+		remaining := int64(maxSkillZipTotalBytes) - totalExtracted
+		if remaining <= 0 {
+			return "", "", false, fmt.Errorf("archive exceeds maximum total extracted size (%d bytes)", maxSkillZipTotalBytes)
+		}
+		limit := int64(maxSkillZipFileBytes)
+		if remaining < limit {
+			limit = remaining
 		}
 		input, err := entry.Open()
 		if err != nil {
@@ -508,10 +542,17 @@ func extractSkillZip(archive *zip.Reader, dstDir string) (name, description stri
 			_ = input.Close()
 			return "", "", false, err
 		}
-		_, copyErr := io.Copy(output, input)
-		if err := errors.Join(copyErr, output.Close(), input.Close()); err != nil {
-			return "", "", false, err
+		n, copyErr := io.Copy(output, io.LimitReader(input, limit+1))
+		if closeErr := errors.Join(copyErr, output.Close(), input.Close()); closeErr != nil {
+			return "", "", false, closeErr
 		}
+		if n > int64(maxSkillZipFileBytes) {
+			return "", "", false, fmt.Errorf("archive entry %s exceeds maximum file size (%d bytes)", entry.Name, maxSkillZipFileBytes)
+		}
+		if totalExtracted+n > int64(maxSkillZipTotalBytes) {
+			return "", "", false, fmt.Errorf("archive exceeds maximum total extracted size (%d bytes)", maxSkillZipTotalBytes)
+		}
+		totalExtracted += n
 	}
 	return name, description, disableModelInvocation, nil
 }

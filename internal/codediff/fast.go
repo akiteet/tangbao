@@ -2,6 +2,7 @@ package codediff
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +21,11 @@ const (
 	// maxFastPatchReadBytes caps raw file/patch reads for single-file diff preview
 	// so multi-megabyte generated files load instantly without memory spikes.
 	maxFastPatchReadBytes = 512 << 10 // 512 KiB
+
+	maxDiffCacheSummaries    = 64
+	maxDiffCacheParsed       = 64
+	maxDiffCacheContents     = 64
+	maxDiffCacheContentBytes = 32 << 20 // 32 MiB aggregate budget per content/patch store
 )
 
 // FileSummary holds lightweight per-file metadata returned by ListChanges
@@ -48,24 +54,141 @@ type FileContents struct {
 	IsBinary bool
 }
 
+type parsedDiffEntry struct {
+	pd  *ParsedDiff
+	raw string
+}
+
+type lruItem[V any] struct {
+	key   string
+	value V
+	bytes int64
+}
+
+type lruCache[V any] struct {
+	maxEntries int
+	maxBytes   int64
+	totalBytes int64
+	items      map[string]*list.Element
+	order      *list.List // front = MRU, back = LRU
+}
+
+func newLRUCache[V any](maxEntries int, maxBytes int64) *lruCache[V] {
+	return &lruCache[V]{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+		items:      make(map[string]*list.Element),
+		order:      list.New(),
+	}
+}
+
+func (l *lruCache[V]) get(key string) (V, bool) {
+	el, ok := l.items[key]
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	l.order.MoveToFront(el)
+	return el.Value.(*lruItem[V]).value, true
+}
+
+func (l *lruCache[V]) put(key string, value V, sizeBytes int64) {
+	if sizeBytes < 0 {
+		sizeBytes = 0
+	}
+	if l.maxBytes > 0 && sizeBytes > l.maxBytes {
+		l.deleteKey(key)
+		return
+	}
+	if el, ok := l.items[key]; ok {
+		item := el.Value.(*lruItem[V])
+		l.totalBytes += sizeBytes - item.bytes
+		item.value = value
+		item.bytes = sizeBytes
+		l.order.MoveToFront(el)
+	} else {
+		item := &lruItem[V]{key: key, value: value, bytes: sizeBytes}
+		el := l.order.PushFront(item)
+		l.items[key] = el
+		l.totalBytes += sizeBytes
+	}
+	l.evict()
+}
+
+func (l *lruCache[V]) evict() {
+	for (l.maxEntries > 0 && l.order.Len() > l.maxEntries) ||
+		(l.maxBytes > 0 && l.totalBytes > l.maxBytes && l.order.Len() > 0) {
+		back := l.order.Back()
+		if back == nil {
+			break
+		}
+		item := back.Value.(*lruItem[V])
+		delete(l.items, item.key)
+		l.totalBytes -= item.bytes
+		l.order.Remove(back)
+	}
+}
+
+func (l *lruCache[V]) deleteKey(key string) {
+	el, ok := l.items[key]
+	if !ok {
+		return
+	}
+	item := el.Value.(*lruItem[V])
+	delete(l.items, key)
+	l.totalBytes -= item.bytes
+	l.order.Remove(el)
+}
+
+func (l *lruCache[V]) deletePrefixExcluding(prefix, keepPrefix string) {
+	for k := range l.items {
+		if strings.HasPrefix(k, prefix) && (keepPrefix == "" || !strings.HasPrefix(k, keepPrefix)) {
+			l.deleteKey(k)
+		}
+	}
+}
+
+func (l *lruCache[V]) clear() {
+	l.items = make(map[string]*list.Element)
+	l.order.Init()
+	l.totalBytes = 0
+}
+
+func (l *lruCache[V]) len() int {
+	return len(l.items)
+}
+
+func (l *lruCache[V]) bytes() int64 {
+	return l.totalBytes
+}
+
 // DiffCache caches ChangeSummary and per-file ParsedDiff values keyed by
-// (cwd, scope, baseCommit, fingerprint) so switching files or re-opening the
-// Diff panel does zero redundant git calls and zero redundant parsing.
+// (cwd, scope, baseCommit, fingerprint) with bounded LRU eviction so switching
+// files or re-opening the Diff panel does zero redundant git calls without
+// unbounded memory growth.
 type DiffCache struct {
-	mu        sync.RWMutex
-	summaries map[string]ChangeSummary
-	parsed    map[string]*ParsedDiff
-	rawPatch  map[string]string
-	contents  map[string]FileContents
+	mu        sync.Mutex
+	summaries *lruCache[ChangeSummary]
+	parsed    *lruCache[parsedDiffEntry]
+	contents  *lruCache[FileContents]
 }
 
 // NewDiffCache constructs an empty thread-safe DiffCache.
 func NewDiffCache() *DiffCache {
-	return &DiffCache{
-		summaries: make(map[string]ChangeSummary),
-		parsed:    make(map[string]*ParsedDiff),
-		rawPatch:  make(map[string]string),
-		contents:  make(map[string]FileContents),
+	c := &DiffCache{}
+	c.initLocked()
+	return c
+}
+
+func (c *DiffCache) initLocked() {
+	if c.summaries == nil {
+		c.summaries = newLRUCache[ChangeSummary](maxDiffCacheSummaries, 0)
+	}
+	if c.parsed == nil {
+		c.parsed = newLRUCache[parsedDiffEntry](maxDiffCacheParsed, maxDiffCacheContentBytes)
+	}
+	if c.contents == nil {
+		c.contents = newLRUCache[FileContents](maxDiffCacheContents, maxDiffCacheContentBytes)
 	}
 }
 
@@ -77,40 +200,40 @@ func (c *DiffCache) fileKey(cwd string, scope DiffScope, baseCommit, fp, relPath
 	return c.summaryKey(cwd, scope, baseCommit) + "\x00" + fp + "\x00" + filepath.ToSlash(relPath)
 }
 
+func (c *DiffCache) invalidateStaleScopeLocked(scopeKey, activeFP string) {
+	scopePrefix := scopeKey + "\x00"
+	keepPrefix := scopePrefix + activeFP + "\x00"
+	c.parsed.deletePrefixExcluding(scopePrefix, keepPrefix)
+	c.contents.deletePrefixExcluding(scopePrefix, keepPrefix)
+}
+
 // GetSummary returns a cached ChangeSummary if its fingerprint matches fp.
 func (c *DiffCache) GetSummary(cwd string, scope DiffScope, baseCommit, fp string) (ChangeSummary, bool) {
 	if c == nil || fp == "" {
 		return ChangeSummary{}, false
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	sum, ok := c.summaries[c.summaryKey(cwd, scope, baseCommit)]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	sum, ok := c.summaries.get(c.summaryKey(cwd, scope, baseCommit))
 	if !ok || sum.Fingerprint != fp {
 		return ChangeSummary{}, false
 	}
 	return sum, true
 }
 
-// PutSummary stores a ChangeSummary in cache.
+// PutSummary stores a ChangeSummary in cache and evicts any stale per-file
+// parsed/content entries for prior fingerprints in the same scope.
 func (c *DiffCache) PutSummary(cwd string, scope DiffScope, baseCommit string, sum ChangeSummary) {
 	if c == nil || sum.Fingerprint == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.initLocked()
 	key := c.summaryKey(cwd, scope, baseCommit)
-	if prev, ok := c.summaries[key]; ok && prev.Fingerprint != sum.Fingerprint {
-		// Evict stale per-file entries for the previous fingerprint.
-		stalePrefix := key + "\x00" + prev.Fingerprint + "\x00"
-		for k := range c.parsed {
-			if strings.HasPrefix(k, stalePrefix) {
-				delete(c.parsed, k)
-				delete(c.rawPatch, k)
-				delete(c.contents, k)
-			}
-		}
-	}
-	c.summaries[key] = sum
+	c.invalidateStaleScopeLocked(key, sum.Fingerprint)
+	c.summaries.put(key, sum, 0)
 }
 
 // GetParsed returns a cached ParsedDiff and raw patch for a file under fingerprint fp.
@@ -118,30 +241,29 @@ func (c *DiffCache) GetParsed(cwd string, scope DiffScope, baseCommit, fp, relPa
 	if c == nil || fp == "" {
 		return nil, "", false
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	k := c.fileKey(cwd, scope, baseCommit, fp, relPath)
-	pd, ok := c.parsed[k]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	entry, ok := c.parsed.get(c.fileKey(cwd, scope, baseCommit, fp, relPath))
 	if !ok {
 		return nil, "", false
 	}
-	return pd, c.rawPatch[k], true
+	return entry.pd, entry.raw, true
 }
 
-// PutParsed stores a ParsedDiff and raw patch in cache.
+// PutParsed stores a ParsedDiff and raw patch in cache and invalidates stale
+// entries for prior fingerprints in the same scope.
 func (c *DiffCache) PutParsed(cwd string, scope DiffScope, baseCommit, fp, relPath string, pd *ParsedDiff, raw string) {
 	if c == nil || fp == "" || pd == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.parsed) > 128 {
-		c.parsed = make(map[string]*ParsedDiff)
-		c.rawPatch = make(map[string]string)
-	}
+	c.initLocked()
+	scopeKey := c.summaryKey(cwd, scope, baseCommit)
+	c.invalidateStaleScopeLocked(scopeKey, fp)
 	k := c.fileKey(cwd, scope, baseCommit, fp, relPath)
-	c.parsed[k] = pd
-	c.rawPatch[k] = raw
+	c.parsed.put(k, parsedDiffEntry{pd: pd, raw: raw}, int64(len(raw)))
 }
 
 // GetContents returns cached old/new file texts for a file under fingerprint fp.
@@ -149,23 +271,25 @@ func (c *DiffCache) GetContents(cwd string, scope DiffScope, baseCommit, fp, rel
 	if c == nil || fp == "" {
 		return FileContents{}, false
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	fc, ok := c.contents[c.fileKey(cwd, scope, baseCommit, fp, relPath)]
-	return fc, ok
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.initLocked()
+	return c.contents.get(c.fileKey(cwd, scope, baseCommit, fp, relPath))
 }
 
-// PutContents stores old/new file texts in cache.
+// PutContents stores old/new file texts in cache and invalidates stale entries
+// for prior fingerprints in the same scope.
 func (c *DiffCache) PutContents(cwd string, scope DiffScope, baseCommit, fp, relPath string, fc FileContents) {
 	if c == nil || fp == "" {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.contents) > 128 {
-		c.contents = make(map[string]FileContents)
-	}
-	c.contents[c.fileKey(cwd, scope, baseCommit, fp, relPath)] = fc
+	c.initLocked()
+	scopeKey := c.summaryKey(cwd, scope, baseCommit)
+	c.invalidateStaleScopeLocked(scopeKey, fp)
+	k := c.fileKey(cwd, scope, baseCommit, fp, relPath)
+	c.contents.put(k, fc, int64(len(fc.OldText)+len(fc.NewText)))
 }
 
 // Clear drops all cached summaries and parsed diffs.
@@ -175,10 +299,10 @@ func (c *DiffCache) Clear() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.summaries = make(map[string]ChangeSummary)
-	c.parsed = make(map[string]*ParsedDiff)
-	c.rawPatch = make(map[string]string)
-	c.contents = make(map[string]FileContents)
+	c.initLocked()
+	c.summaries.clear()
+	c.parsed.clear()
+	c.contents.clear()
 }
 
 // ListChanges returns the list of changed files for cwd using fast native git
@@ -247,6 +371,12 @@ func ListChanges(
 			if numOut, numErr := gitExec(ctx, repoTop, "diff", "--numstat", "-z", headRef); numErr == nil {
 				applyNumstat(files, numOut)
 			}
+		}
+	}
+
+	for i := range files {
+		if !files[i].IsBinary && IsUnpreviewableFile(repoTop, files[i].Path, files[i].Status, false) {
+			files[i].IsBinary = true
 		}
 	}
 
@@ -737,7 +867,7 @@ func listPlainChanges(ctx context.Context, cwd string, plainBaseline *TurnBounda
 			Status:    code,
 			Additions: fc.Additions,
 			Deletions: fc.Deletions,
-			IsBinary:  fc.IsBinary,
+			IsBinary:  IsUnpreviewableFile(cwd, fc.Path, code, fc.IsBinary),
 		})
 		fmt.Fprintf(h, "%s:%s:%d:%d\n", fc.Path, code, fc.Additions, fc.Deletions)
 	}

@@ -98,110 +98,6 @@ func FormatEffortLabel(raw string) string {
 	}
 }
 
-// SupportedCLIEfforts returns the canonical effort values verified to be
-// accepted by the given engine's terminal CLI. Unknown or non-effort CLIs
-// return nil so the launcher never fabricates unsupported flags.
-func SupportedCLIEfforts(engineID string) []string {
-	switch canonicalEngineID(engineID) {
-	case "pi":
-		return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-	case "omp":
-		return []string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"}
-	case "claude-code":
-		return []string{"low", "medium", "high", "xhigh", "max"}
-	case "codex":
-		return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
-	case "antigravity":
-		return []string{"low", "medium", "high", "xhigh", "max"}
-	case "codebuddy":
-		return []string{"minimal", "low", "medium", "high", "xhigh", "max"}
-	case "qoder", "qodercn":
-		return []string{"off", "auto", "minimal", "low", "medium", "high", "xhigh", "max"}
-	case "copilot":
-		return []string{"low", "medium", "high", "xhigh", "max"}
-	case "kimi-cli":
-		return []string{"low", "medium", "high", "max"}
-	default:
-		return nil
-	}
-}
-
-func canonicalEngineID(id string) string {
-	switch strings.ToLower(strings.TrimSpace(id)) {
-	case "claude", "claude-code":
-		return "claude-code"
-	case "codex":
-		return "codex"
-	case "pi":
-		return "pi"
-	case "omp", "oh-my-pi":
-		return "omp"
-	case "agy", "antigravity":
-		return "antigravity"
-	case "codebuddy", "cbc":
-		return "codebuddy"
-	case "qoder", "qodercli":
-		return "qoder"
-	case "qodercn", "qoderclicn":
-		return "qodercn"
-	case "copilot":
-		return "copilot"
-	case "opencode":
-		return "opencode"
-	case "kimi", "kimi-cli":
-		return "kimi-cli"
-	case "gemini", "gemini-cli":
-		return "gemini"
-	default:
-		return strings.ToLower(strings.TrimSpace(id))
-	}
-}
-
-// SupportsCLIResume reports whether the built-in terminal CLI for engineID has
-// a verified flag or subcommand to resume an existing session.
-func SupportsCLIResume(engineID string) bool {
-	switch canonicalEngineID(engineID) {
-	case "claude-code", "codex", "pi", "omp", "opencode", "antigravity",
-		"codebuddy", "qoder", "qodercn", "gemini", "copilot", "kimi-cli":
-		return true
-	default:
-		return false
-	}
-}
-
-func appendCLIResumeLeadArgs(engine, sessionID string, args []string) []string {
-	switch engine {
-	case "codex":
-		args = append(args, "resume")
-		if sessionID == "" {
-			args = append(args, "--last")
-		}
-		return args
-	case "gemini":
-		if sessionID == "" {
-			return append(args, "--resume", "latest")
-		}
-		return append(args, "--resume", sessionID)
-	case "omp":
-		if sessionID == "" {
-			return append(args, "--continue")
-		}
-		return append(args, "--resume="+sessionID)
-	case "pi", "opencode", "kimi-cli":
-		if sessionID == "" {
-			return append(args, "--continue")
-		}
-		return append(args, "--session", sessionID)
-	case "claude-code", "antigravity", "codebuddy", "qoder", "qodercn", "copilot":
-		if sessionID == "" {
-			return append(args, "--continue")
-		}
-		return append(args, "--resume", sessionID)
-	default:
-		return args
-	}
-}
-
 // BuildTerminalCLILaunch constructs the verified CLI invocation for eng given
 // model, thinking effort, optional resume state, and optional initial prompt.
 // Unsupported effort levels and resume flags are omitted rather than passed as
@@ -210,8 +106,13 @@ func BuildTerminalCLILaunch(eng EngineInfo, opts CLILaunchOptions) CLILaunchPlan
 	cmd := strings.TrimSpace(eng.TUICommand)
 	args := append([]string(nil), eng.TUIArgs...)
 	if cmd == "" {
-		cmd = strings.TrimSpace(eng.Command)
-		args = append([]string(nil), eng.Args...)
+		if cliPath := strings.TrimSpace(eng.CLIPath); cliPath != "" {
+			cmd = cliPath
+			args = append([]string(nil), eng.TUILaunchArgs...)
+		} else {
+			cmd = strings.TrimSpace(eng.Command)
+			args = append([]string(nil), eng.Args...)
+		}
 	}
 	cmd, args = unwrapCmdWrapper(cmd, args)
 
@@ -236,39 +137,63 @@ func BuildTerminalCLILaunch(eng EngineInfo, opts CLILaunchOptions) CLILaunchPlan
 
 	// Codex ACP reports synthetic bracketed variants like "gpt-6.2-sol[high]".
 	// The real `codex` CLI expects the base model ID plus `-c model_reasoning_effort=...`.
+	// Preserve the bracketed effort when opts.Effort was not explicitly overridden.
 	if engine == "codex" && model != "" {
 		if open := strings.LastIndexByte(model, '['); open > 0 && strings.HasSuffix(model, "]") {
+			if bracketEffort := NormalizeEffortValue(model[open+1 : len(model)-1]); effort == "" && bracketEffort != "" {
+				effort = bracketEffort
+			}
 			model = strings.TrimSpace(model[:open])
 		}
 	}
 
-	if model != "" {
+	// Antigravity encodes thinking effort directly on inline-variant model IDs
+	// (e.g. "gemini-helium-high"). Reconcile any conflicting model suffix and effort
+	// before emitting --model so agy never receives contradictory flags.
+	agyEffortHandledByModel := false
+	if engine == "antigravity" && model != "" && effort != "" {
+		if base, suffixEffort, ok := splitAntigravityEffortSuffix(model); ok {
+			switch effort {
+			case suffixEffort:
+				agyEffortHandledByModel = true
+			case "low", "medium", "high", "xhigh", "max":
+				model = base + "-" + effort
+				agyEffortHandledByModel = true
+			}
+		}
+	}
+
+	// @opencode/cli v2 root `opencode` TUI does not accept --model (only `mini`/`run` do);
+	// omit --model so launching the full interactive TUI never crashes on an unrecognized flag.
+	if model != "" && engine != "opencode" {
 		plan.Args = append(plan.Args, "--model", model)
 	}
 
 	if effort != "" {
 		supported := SupportedCLIEfforts(engine)
 		if slices.Contains(supported, effort) {
-			switch engine {
-			case "pi":
+			switch {
+			case engine == "pi":
 				plan.Args = append(plan.Args, "--thinking", effort)
-			case "omp":
+			case engine == "omp":
 				plan.Args = append(plan.Args, "--thinking="+effort)
-			case "codex":
+			case engine == "codex":
 				val := effort
 				if val == "off" {
 					val = "none"
 				}
 				plan.Args = append(plan.Args, "-c", "model_reasoning_effort="+val)
-			case "claude-code", "codebuddy", "copilot":
-				plan.Args = append(plan.Args, "--effort", effort)
-			case "antigravity":
-				// If model already encodes the exact effort suffix (e.g. "gemini-4-neon-high"),
-				// omit redundant --effort; otherwise pass --effort explicitly.
-				if !strings.HasSuffix(strings.ToLower(model), "-"+effort) {
-					plan.Args = append(plan.Args, "--effort", effort)
+			case manifestEffortFlag(engine) != "":
+				plan.Args = append(plan.Args, manifestEffortFlag(engine), effort)
+			case engine == "antigravity":
+				if !agyEffortHandledByModel {
+					val := effort
+					if val == "off" {
+						val = "none"
+					}
+					plan.Args = append(plan.Args, "--effort", val)
 				}
-			case "qoder", "qodercn":
+			case engine == "qoder", engine == "qodercn":
 				switch effort {
 				case "off":
 					plan.Args = append(plan.Args, "--thinking", "disabled")
@@ -277,7 +202,7 @@ func BuildTerminalCLILaunch(eng EngineInfo, opts CLILaunchOptions) CLILaunchPlan
 				default:
 					plan.Args = append(plan.Args, "--reasoning-effort", effort)
 				}
-			case "kimi-cli":
+			case engine == "kimi-cli":
 				if plan.Env == nil {
 					plan.Env = make(map[string]string, 1)
 				}
@@ -291,11 +216,9 @@ func BuildTerminalCLILaunch(eng EngineInfo, opts CLILaunchOptions) CLILaunchPlan
 	}
 
 	if !opts.Resume && prompt != "" {
-		switch engine {
-		case "antigravity", "qoder", "qodercn", "copilot", "gemini":
-			plan.Args = append(plan.Args, "-i", prompt)
-		case "opencode":
-			plan.Args = append(plan.Args, "--prompt", prompt)
+		switch flag := manifestPromptFlag(engine); {
+		case flag != "":
+			plan.Args = append(plan.Args, flag, prompt)
 		default:
 			if strings.HasPrefix(prompt, "-") {
 				plan.Args = append(plan.Args, "--", prompt)
@@ -319,6 +242,96 @@ func unwrapCmdWrapper(cmd string, args []string) (string, []string) {
 	return cmd, args
 }
 
+func splitAntigravityEffortSuffix(model string) (base, effort string, ok bool) {
+	lower := strings.ToLower(model)
+	for _, suffix := range []string{"-xhigh", "-low", "-medium", "-high", "-max", "-ultra"} {
+		if strings.HasSuffix(lower, suffix) && len(model) > len(suffix) {
+			return model[:len(model)-len(suffix)], suffix[1:], true
+		}
+	}
+	return "", "", false
+}
+
+// HasCLIModelArg reports whether user-configured terminal args already specify
+// a model flag (--model, --model=..., -m, -m=...).
+func HasCLIModelArg(args []string) bool {
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		if a == "--model" || a == "-m" || strings.HasPrefix(a, "--model=") || strings.HasPrefix(a, "-m=") {
+			return true
+		}
+	}
+	return false
+}
+
+// HasCLIEffortArg reports whether user-configured terminal args already specify
+// a thinking/reasoning effort flag.
+func HasCLIEffortArg(args []string) bool {
+	for _, raw := range args {
+		a := strings.TrimSpace(raw)
+		if a == "--effort" || strings.HasPrefix(a, "--effort=") ||
+			a == "--thinking" || strings.HasPrefix(a, "--thinking=") ||
+			a == "--reasoning-effort" || strings.HasPrefix(a, "--reasoning-effort=") ||
+			strings.HasPrefix(a, "model_reasoning_effort=") ||
+			strings.HasPrefix(a, "-c=model_reasoning_effort=") ||
+			strings.HasPrefix(a, "--config=model_reasoning_effort=") {
+			return true
+		}
+	}
+	return false
+}
+
+// WrapShellExitMarker wraps a formatted CLI command line with a dialect-native
+// window-title marker emitted once the CLI exits back to its host shell.
+func WrapShellExitMarker(dialect ShellDialect, cliCmdLine, shellMarker string) string {
+	cliCmdLine = strings.TrimSpace(cliCmdLine)
+	if cliCmdLine == "" || strings.TrimSpace(shellMarker) == "" {
+		return cliCmdLine
+	}
+	switch dialect {
+	case ShellPowerShell:
+		return "try { " + cliCmdLine + " } finally { $Host.UI.RawUI.WindowTitle = '" + shellMarker + "' }"
+	case ShellCMD:
+		return cliCmdLine + " & title " + shellMarker
+	default:
+		return cliCmdLine + "; printf '\\033]2;" + shellMarker + "\\007'"
+	}
+}
+
+// BuildInteractiveShellCLICommand constructs a shell-native startup argv that
+// runs cliCmdLine directly and drops cleanly into an interactive shell after
+// the CLI exits (emitting shellMarker via window title), avoiding visible
+// try/finally command echo, command-history pollution, and prompt-readiness
+// races. For shells that do not support safe argv startup scripts (e.g. cmd.exe
+// or unknown custom shells), it returns the original shellCmd plus a fallback
+// injectLine to type once the prompt appears.
+func BuildInteractiveShellCLICommand(shellCmd []string, cliCmdLine, shellMarker string) (spawnCmd []string, injectLine string) {
+	spawnCmd = append([]string(nil), shellCmd...)
+	cliCmdLine = strings.TrimSpace(cliCmdLine)
+	if cliCmdLine == "" || len(spawnCmd) == 0 {
+		return spawnCmd, ""
+	}
+	dialect := DetectShellDialect(spawnCmd)
+	switch dialect {
+	case ShellPowerShell:
+		script := WrapShellExitMarker(ShellPowerShell, cliCmdLine, shellMarker)
+		spawnCmd = append(spawnCmd, "-NoExit", "-Command", script)
+		return spawnCmd, ""
+	case ShellPOSIX:
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(spawnCmd[0]), filepath.Ext(spawnCmd[0])))
+		if base == "bash" || base == "zsh" || base == "sh" {
+			script := WrapShellExitMarker(ShellPOSIX, cliCmdLine, shellMarker) + `; exec "$@"`
+			cmd := make([]string, 0, len(spawnCmd)+5)
+			cmd = append(cmd, spawnCmd[0], "-l", "-c", script, "_")
+			cmd = append(cmd, spawnCmd...)
+			return cmd, ""
+		}
+		return spawnCmd, WrapShellExitMarker(ShellPOSIX, cliCmdLine, shellMarker)
+	default:
+		return spawnCmd, WrapShellExitMarker(dialect, cliCmdLine, shellMarker)
+	}
+}
+
 // DetectShellDialect classifies a shell executable path for command quoting.
 func DetectShellDialect(shellCmd []string) ShellDialect {
 	if len(shellCmd) == 0 {
@@ -340,9 +353,20 @@ func DetectShellDialect(shellCmd []string) ShellDialect {
 
 func sanitizeShellArg(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || r == '\u0085' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f:
+			// Strip NUL and remaining control/escape bytes so live PTY input cannot inject signals or ANSI sequences.
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // FormatShellCommandLine formats an executable and arguments as a single line
@@ -439,17 +463,84 @@ func isBareSafeToken(s string) bool {
 }
 
 func quotePowerShell(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	s = sanitizeShellArg(s)
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		b.WriteRune(r)
+		// PowerShell treats ASCII ' and Unicode curly single-quote variants as string delimiters.
+		switch r {
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
 }
 
 func quoteCMD(s string) string {
+	s = sanitizeShellArg(s)
 	if isBareSafeToken(s) {
 		return s
 	}
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	if s == "" {
+		return `""`
+	}
+	// cmd.exe does not treat \" as an escape and expands %VAR% even inside double quotes.
+	// Emit literal " outside cmd quotes via \^" (which CommandLineToArgvW/MSVC parses as literal "),
+	// emit literal % outside cmd quotes via ^% (preventing %VAR% expansion), and double preceding
+	// backslashes before any closing " so CommandLineToArgvW preserves them verbatim.
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	inQuote := false
+	slashes := 0
+	openQuote := func() {
+		if !inQuote {
+			b.WriteByte('"')
+			inQuote = true
+		}
+	}
+	flushEscapedSlashes := func() {
+		for range slashes * 2 {
+			b.WriteByte('\\')
+		}
+		slashes = 0
+	}
+	closeQuote := func() {
+		flushEscapedSlashes()
+		if inQuote {
+			b.WriteByte('"')
+			inQuote = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			openQuote()
+			slashes++
+		case '"':
+			closeQuote()
+			b.WriteString(`\^"`)
+		case '%':
+			closeQuote()
+			b.WriteString(`^%`)
+		default:
+			openQuote()
+			for range slashes {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(c)
+		}
+	}
+	closeQuote()
+	return b.String()
 }
 
 func quotePOSIX(s string) string {
+	s = sanitizeShellArg(s)
 	if isBareSafeToken(s) {
 		return s
 	}

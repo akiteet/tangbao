@@ -182,7 +182,9 @@ func TestACPPermissionPersistsMetadataToCodeDB(t *testing.T) {
 }
 
 func TestAddEventObserverGlobalNonBlockingAndDeadlockFree(t *testing.T) {
-	s := NewService(Deps{})
+	s := NewService(Deps{
+		Discover: func(map[string]DetectedAgent) []DetectedAgent { return nil },
+	})
 	t.Cleanup(func() { _ = s.Close() })
 
 	var mu sync.Mutex

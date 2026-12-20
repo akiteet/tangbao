@@ -408,3 +408,137 @@ func TestCodexOAuthStickySessionAndTurnStateHeaders(t *testing.T) {
 		t.Fatalf("re-remembered turn-state evicted prematurely: got %q, want fresh-after-clear", got)
 	}
 }
+
+func TestMessagesThinkingGuardAndHTTP400Fallback(t *testing.T) {
+	t.Run("omits thinking when trailing tool_use lacks valid ThinkingBlocks", func(t *testing.T) {
+		var got map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, terminalFixture("messages"))
+		}))
+		defer server.Close()
+		cfg := Config{Kind: "messages", BaseURL: server.URL, Client: server.Client()}
+		req := dialect.Request{
+			Model: "claude-haiku-5-5",
+			Messages: []dialect.Message{
+				{Role: "user", Content: "search"},
+				{Role: "assistant", ToolCalls: []dialect.ToolCall{{ID: "t1", Name: "web_search", Arguments: json.RawMessage(`{}`)}}},
+				{Role: "tool", ToolCallID: "t1", Content: "result"},
+			},
+		}
+		if err := cfg.Stream(context.Background(), req, "medium", 0, func(dialect.Event) error { return nil }); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if _, present := got["thinking"]; present {
+			t.Fatalf("expected thinking omitted when trailing tool_use lacks ThinkingBlocks, got %+v", got["thinking"])
+		}
+	})
+
+	t.Run("keeps thinking when trailing tool_use has valid ThinkingBlocks", func(t *testing.T) {
+		var got map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, terminalFixture("messages"))
+		}))
+		defer server.Close()
+		cfg := Config{Kind: "messages", BaseURL: server.URL, Client: server.Client()}
+		req := dialect.Request{
+			Model: "claude-haiku-5-5",
+			Messages: []dialect.Message{
+				{Role: "user", Content: "search"},
+				{
+					Role:           "assistant",
+					ThinkingBlocks: []dialect.ThinkingBlock{{Type: "thinking", Thinking: "need search", Signature: "sig_1"}},
+					ToolCalls:      []dialect.ToolCall{{ID: "t1", Name: "web_search", Arguments: json.RawMessage(`{}`)}}},
+				{Role: "tool", ToolCallID: "t1", Content: "result"},
+			},
+		}
+		if err := cfg.Stream(context.Background(), req, "medium", 0, func(dialect.Event) error { return nil }); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if got["thinking"] == nil {
+			t.Fatalf("expected thinking enabled when trailing tool_use carries valid ThinkingBlocks: %+v", got)
+		}
+	})
+
+	t.Run("keeps thinking on new user turn even if earlier completed turn lacked ThinkingBlocks", func(t *testing.T) {
+		var got map[string]any
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&got)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, terminalFixture("messages"))
+		}))
+		defer server.Close()
+		cfg := Config{Kind: "messages", BaseURL: server.URL, Client: server.Client()}
+		req := dialect.Request{
+			Model: "claude-haiku-5-5",
+			Messages: []dialect.Message{
+				{Role: "user", Content: "old turn"},
+				{Role: "assistant", ToolCalls: []dialect.ToolCall{{ID: "t1", Name: "web_search", Arguments: json.RawMessage(`{}`)}}},
+				{Role: "tool", ToolCallID: "t1", Content: "old result"},
+				{Role: "assistant", Content: "old reply"},
+				{Role: "user", Content: "new turn"},
+			},
+		}
+		if err := cfg.Stream(context.Background(), req, "medium", 0, func(dialect.Event) error { return nil }); err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		if got["thinking"] == nil {
+			t.Fatalf("expected thinking enabled on fresh user turn: %+v", got)
+		}
+	})
+
+	t.Run("HTTP 400 thinking rejection strips thinking and replays cleanly while keeping cache_control", func(t *testing.T) {
+		var attempts atomic.Int32
+		var bodies []map[string]any
+		var rawBodies []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			rawBodies = append(rawBodies, string(raw))
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			bodies = append(bodies, m)
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, terminalFixture("messages"))
+		}))
+		defer server.Close()
+		cfg := Config{Kind: "messages", BaseURL: server.URL, Client: server.Client()}
+		req := dialect.Request{
+			Model:  "claude-haiku-5-5",
+			System: "sys",
+			Messages: []dialect.Message{
+				{Role: "user", Content: "search"},
+				{
+					Role:           "assistant",
+					ThinkingBlocks: []dialect.ThinkingBlock{{Type: "thinking", Thinking: "old", Signature: "stale_sig"}},
+					ToolCalls:      []dialect.ToolCall{{ID: "t1", Name: "web_search", Arguments: json.RawMessage(`{}`)}}},
+				{Role: "tool", ToolCallID: "t1", Content: "result"},
+			},
+		}
+		if err := cfg.Stream(context.Background(), req, "medium", 0, func(dialect.Event) error { return nil }); err != nil {
+			t.Fatalf("expected thinking 400 fallback to succeed, got %v", err)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+		if bodies[0]["thinking"] == nil {
+			t.Fatalf("attempt 1 should include thinking: %s", rawBodies[0])
+		}
+		if _, present := bodies[1]["thinking"]; present {
+			t.Fatalf("attempt 2 must omit thinking: %s", rawBodies[1])
+		}
+		if strings.Contains(rawBodies[1], `"stale_sig"`) {
+			t.Fatalf("attempt 2 must strip rejected thinking blocks: %s", rawBodies[1])
+		}
+		if !strings.Contains(rawBodies[1], `"cache_control"`) {
+			t.Fatalf("thinking fallback must preserve cache_control: %s", rawBodies[1])
+		}
+	})
+}

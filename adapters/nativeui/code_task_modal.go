@@ -13,6 +13,7 @@ import (
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
 	"tangbao/internal/git"
+	"tangbao/internal/terminal"
 )
 
 // codeTaskModalState holds transient state for the unified Workspace/Session
@@ -39,7 +40,7 @@ type codeTaskModalState struct {
 func (a *App) installedCLIEngines() []acphost.EngineInfo {
 	out := make([]acphost.EngineInfo, 0, len(a.code.engines))
 	for _, eng := range a.code.engines {
-		if !isRemovedNativeEngine(eng.ID, eng.Kind) && a.isCodeEngineEnabled(eng) && eng.SupportsTerminalCLI() {
+		if a.isCodeEngineEnabled(eng) && eng.SupportsTerminalCLI() {
 			out = append(out, eng)
 		}
 	}
@@ -188,16 +189,35 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 
 	launchChat := func() { launchKind(codedb.ChatTab) }
 	launchTerminal := func() { launchKind(codedb.CLITab) }
+	launchShell := func(spec terminal.ShellOption) {
+		if !canSubmit {
+			return
+		}
+		cp := spec
+		if err := a.launchCodeTaskModalShell(&cp); err != nil {
+			m.errMsg = err.Error()
+		}
+	}
+	launchDefaultShell := func() {
+		if !canSubmit {
+			return
+		}
+		if err := a.launchCodeTaskModalShell(nil); err != nil {
+			m.errMsg = err.Error()
+		}
+	}
 
 	a.renderUnifiedSessionLauncherModal(c, pal, unifiedSessionLauncherModalOpts{
 		open:             &m.open,
 		form:             &m.form,
 		state:            &st,
 		canSubmit:        canSubmit,
-		showShellStrip:   false,
+		showShellStrip:   true,
 		errMsg:           m.errMsg,
 		onLaunchChat:     launchChat,
 		onLaunchTerminal: launchTerminal,
+		onLaunchShell:    launchShell,
+		onLaunchDefault:  launchDefaultShell,
 		onOpenSettings:   openSettings,
 		topStrip: func() {
 			// Compact workspace location strip + optional inline session name
@@ -237,8 +257,8 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 									label string
 								}{
 									{codedb.WorkspaceKindMainDir, "主目录"},
-									{codedb.WorkspaceKindManagedWorktree, "独立 Worktree"},
-									{codedb.WorkspaceKindAdoptedWorktree, "已有 Worktree"},
+									{codedb.WorkspaceKindManagedWorktree, "独立分支工作区"},
+									{codedb.WorkspaceKindAdoptedWorktree, "已有分支工作区"},
 								}
 								for _, opt := range modes {
 									c.Key("wt-mode-" + string(opt.kind))
@@ -276,8 +296,48 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 				})
 				a.handleLauncherInputSubmit(nameIn, &m.form, &st, canSubmit, launchChat, launchTerminal)
 
-				// Conditional inline inputs ONLY when relevant (Managed / Adopted Worktree)
-				if m.worktreesChecked && m.isGitRepo {
+				// Fixed-height workspace detail slot so switching 主目录 / 独立 Worktree / 已有 Worktree
+				// produces zero outer-modal vertical jump.
+				ui.Column(c).FillWidth().Height(58).Shrink(0).Justify(ui.Center).Gap(4).Children(func() {
+					if !m.worktreesChecked {
+						ui.Row(c).
+							FillWidth().
+							Height(30).
+							Padding(0, 10).
+							Radius(cds.RadiusBtnSM).
+							Background(pal.Surface2).
+							AlignItems(ui.Center).
+							Gap(6).
+							Children(func() {
+								cds.IconView(c, "folder", cds.IconSizeXS, pal.TextMuted)
+								ui.Text(c, "正在读取项目工作区信息…").
+									FontSize(cds.TextMicro).
+									TextColor(pal.TextMuted).
+									SingleLine()
+							})
+						return
+					}
+					if !m.isGitRepo {
+						ui.Row(c).
+							FillWidth().
+							Height(30).
+							Padding(0, 10).
+							Radius(cds.RadiusBtnSM).
+							Background(pal.Surface2).
+							AlignItems(ui.Center).
+							Gap(6).
+							Tooltip(m.projectPath).
+							Children(func() {
+								cds.IconView(c, "folder", cds.IconSizeXS, pal.TextMuted)
+								ui.Text(c, "将在主目录创建会话 · "+shortDisplayPath(m.projectPath)).
+									FontSize(cds.TextMicro).
+									TextColor(pal.TextMuted).
+									SingleLine().
+									Grow(1).
+									MinWidth(0)
+							})
+						return
+					}
 					switch m.workspaceMode {
 					case codedb.WorkspaceKindManagedWorktree:
 						ui.Row(c).FillWidth().Gap(cds.Space2).Children(func() {
@@ -319,7 +379,7 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 									ui.Text(c, "分支名").FontSize(cds.TextMicro).TextColor(pal.TextMuted).Shrink(0)
 									branchIn := ui.TextInputBase(c, &m.branchName).
 										Label("分支名").
-										Placeholder("留空使用 detached HEAD").
+										Placeholder("留空则使用分离头指针").
 										PlaceholderColor(pal.TextMuted).
 										Font(cds.FontMono).
 										FontSize(cds.TextCaption).
@@ -332,21 +392,33 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 						})
 
 					case codedb.WorkspaceKindAdoptedWorktree:
-						adoptScroll := ui.Scroll(c).FillWidth().MaxHeight(84).Gap(2)
+						adoptScroll := ui.Scroll(c).FillWidth().FillHeight().MinHeight(0).Gap(2)
 						if adoptScroll.Shortcut(0, ui.KeyEnter) {
 							a.triggerLauncherDefaultLaunch(&st, canSubmit, launchChat, launchTerminal)
 						}
 						adoptScroll.Children(func() {
 							if len(m.worktrees) == 0 {
-								ui.Text(c, "未发现已有 Worktree").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+								ui.Text(c, "未发现已有分支工作区").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
 								return
 							}
 							for _, wt := range m.worktrees {
 								c.Key("adopt-" + wt.Path)
 								selected := sameCodePath(m.adoptedPath, wt.Path)
-								lbl := wt.Path
+								shortPath := shortDisplayPath(wt.Path)
+								lbl := shortPath
+								if lbl == "" {
+									lbl = wt.Path
+								}
 								if wt.Branch != "" {
-									lbl = wt.Branch + " · " + wt.Path
+									if shortPath != "" {
+										lbl = wt.Branch + " · " + shortPath
+									} else {
+										lbl = wt.Branch
+									}
+								}
+								tip := wt.Path
+								if wt.Branch != "" {
+									tip = wt.Branch + "\n" + wt.Path
 								}
 								btn := ui.ButtonBase(c).
 									FillWidth().
@@ -357,7 +429,8 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 									AlignItems(ui.Center).
 									Gap(6).
 									Checked(selected).
-									Label(lbl)
+									Label(lbl).
+									Tooltip(tip)
 								cds.InteractiveCursor(btn)
 								bg := ui.Transparent
 								switch {
@@ -387,8 +460,28 @@ func (a *App) renderCodeTaskModal(c *ui.Context, pal cds.Palette) {
 								}
 							}
 						})
+
+					default:
+						ui.Row(c).
+							FillWidth().
+							Height(30).
+							Padding(0, 10).
+							Radius(cds.RadiusBtnSM).
+							Background(pal.Surface2).
+							AlignItems(ui.Center).
+							Gap(6).
+							Tooltip(m.projectPath).
+							Children(func() {
+								cds.IconView(c, "folder", cds.IconSizeXS, pal.TextMuted)
+								ui.Text(c, "在项目主目录创建会话 · "+shortDisplayPath(m.projectPath)).
+									FontSize(cds.TextMicro).
+									TextColor(pal.TextMuted).
+									SingleLine().
+									Grow(1).
+									MinWidth(0)
+							})
 					}
-				}
+				})
 			})
 		},
 	})
@@ -492,26 +585,61 @@ func (a *App) launchCodeTaskModal(kind codedb.TabKind) error {
 			}
 		}
 		if chosenKind != "" {
-			spec = codeSessionLaunchSpec{
-				Kind:     chosenKind,
-				EngineID: st.selected.ID,
-				Title:    sessionTitle,
-				ModelID:  strings.TrimSpace(m.form.model),
-				Effort:   strings.TrimSpace(m.form.effort),
-				Prompt:   m.form.prompt,
-			}
-			if chosenKind == codedb.ChatTab {
-				spec.EffortID = st.effortID
-			}
+			spec = launcherSpecForTab(&m.form, &st, chosenKind, sessionTitle)
 		}
 	}
 
-	// Fast path: when creating a Chat/CLI session in main workspace or an already-mounted
-	// worktree, attach the new session directly to that existing workspace task.
-	if spec.Kind != "" && spec.EngineID != "" && reusable != nil {
+	return a.resolveModalWorkspaceAndLaunch(mode, reusable, spec.Kind != "" && spec.EngineID != "", func(task *codeTask) error {
+		if spec.Kind != "" && spec.EngineID != "" {
+			return a.launchSessionInTask(task, "", spec)
+		}
+		return nil
+	})
+}
+
+func (a *App) launchCodeTaskModalShell(shellSpec *terminal.ShellOption) error {
+	m := &a.code.taskModal
+	sessionTitle := strings.TrimSpace(m.title)
+	mode := m.workspaceMode
+	if !m.isGitRepo {
+		mode = codedb.WorkspaceKindPlainDir
+	}
+	reusable := a.findReusableTaskForSessionModal(m.projectPath, mode, m.adoptedPath)
+
+	var specCopy *terminal.ShellOption
+	if shellSpec != nil {
+		cp := *shellSpec
+		if sessionTitle != "" {
+			cp.Label = sessionTitle
+		}
+		specCopy = &cp
+	}
+
+	return a.resolveModalWorkspaceAndLaunch(mode, reusable, true, func(task *codeTask) error {
+		var tt *codeWorkspaceTermTab
+		if specCopy != nil {
+			tt = a.createShellTabInPane(task, "", *specCopy)
+		} else {
+			tt = a.addWorkspaceTerminalTabToPane(task, "")
+			if tt != nil && sessionTitle != "" {
+				a.commitRenameWorkspaceTab(task, tt.ID, true, sessionTitle)
+			}
+		}
+		if tt == nil {
+			return fmt.Errorf("创建本地终端失败")
+		}
+		return nil
+	})
+}
+
+func (a *App) resolveModalWorkspaceAndLaunch(mode codedb.WorkspaceKind, reusable *codeTask, canReuseDirectly bool, onTask func(*codeTask) error) error {
+	m := &a.code.taskModal
+	if canReuseDirectly && reusable != nil {
 		a.selectCodeTask(reusable.ID)
-		if err := a.launchSessionInTask(reusable, "", spec); err != nil {
-			return err
+		if onTask != nil {
+			if err := onTask(reusable); err != nil {
+				return err
+			}
 		}
 		m.open = false
 		return nil
@@ -549,9 +677,9 @@ func (a *App) launchCodeTaskModal(kind codedb.TabKind) error {
 					return
 				}
 				created := a.acceptCreatedCodeTask(detail, path, true)
-				if spec.Kind != "" && spec.EngineID != "" {
+				if onTask != nil {
 					if task := a.findTaskByID(created.ID); task != nil {
-						if err := a.launchSessionInTask(task, "", spec); err != nil {
+						if err := onTask(task); err != nil {
 							if sameForm {
 								m.errMsg = err.Error()
 							} else {
@@ -573,9 +701,9 @@ func (a *App) launchCodeTaskModal(kind codedb.TabKind) error {
 	if err != nil {
 		return err
 	}
-	if spec.Kind != "" && spec.EngineID != "" {
+	if onTask != nil {
 		if task := a.findTaskByID(created.ID); task != nil {
-			if err := a.launchSessionInTask(task, "", spec); err != nil {
+			if err := onTask(task); err != nil {
 				return err
 			}
 		}

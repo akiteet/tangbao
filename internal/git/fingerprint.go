@@ -42,7 +42,7 @@ func CaptureCodeFingerprint(ctx context.Context, cwd string) (CodeFingerprint, e
 
 	topOut, err := runGit(ctx, cwd, nil, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
-		if strings.Contains(err.Error(), "not a git repository") {
+		if strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
 			return CodeFingerprint{
 				IsGit:      false,
 				CapturedAt: now,
@@ -51,6 +51,12 @@ func CaptureCodeFingerprint(ctx context.Context, cwd string) (CodeFingerprint, e
 		return CodeFingerprint{}, err
 	}
 	repoTop := filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(topOut))))
+
+	objOut, err := runGit(ctx, repoTop, nil, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return CodeFingerprint{}, err
+	}
+	realObjectsDir := filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(objOut))))
 
 	headCommit := ""
 	if headOut, err := runGit(ctx, repoTop, nil, nil, "rev-parse", "--verify", "HEAD"); err == nil {
@@ -64,7 +70,16 @@ func CaptureCodeFingerprint(ctx context.Context, cwd string) (CodeFingerprint, e
 	defer os.RemoveAll(tmpDir)
 
 	tmpIndex := filepath.Join(tmpDir, "index")
+	tmpObjects := filepath.Join(tmpDir, "objects")
+	if err := os.MkdirAll(tmpObjects, 0o700); err != nil {
+		return CodeFingerprint{}, fmt.Errorf("create temp objects dir: %w", err)
+	}
+
+	// Isolate index and object writes into temp directories so real .git/index
+	// and .git/objects never accumulate dangling blobs or trees.
 	env := withEnv(os.Environ(), "GIT_INDEX_FILE", tmpIndex)
+	env = withEnv(env, "GIT_OBJECT_DIRECTORY", tmpObjects)
+	env = withEnv(env, "GIT_ALTERNATE_OBJECT_DIRECTORIES", joinAlternateObjectDirs(os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"), realObjectsDir))
 
 	if headCommit != "" {
 		if _, err := runGit(ctx, repoTop, env, nil, "read-tree", headCommit); err != nil {
@@ -174,6 +189,14 @@ func withEnv(base []string, key, value string) []string {
 		out = append(out, kv)
 	}
 	return append(out, prefix+value)
+}
+
+func joinAlternateObjectDirs(existing, primary string) string {
+	primary = filepath.Clean(primary)
+	if strings.TrimSpace(existing) == "" {
+		return primary
+	}
+	return primary + string(os.PathListSeparator) + existing
 }
 
 func shortHash(s string, n int) string {

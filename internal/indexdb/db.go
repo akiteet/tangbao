@@ -43,7 +43,14 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	}
 	// The driver applies these settings every time it opens a connection.
 	uri := url.URL{Scheme: "file", Path: uriPath, RawQuery: url.Values{
-		"_pragma": {"cache_size=-2000", "temp_store=FILE", "mmap_size=0"},
+		"_pragma": {
+			"journal_mode=WAL",
+			"busy_timeout=5000",
+			"synchronous=NORMAL",
+			"cache_size=-2000",
+			"temp_store=FILE",
+			"mmap_size=0",
+		},
 	}.Encode()}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
@@ -80,8 +87,31 @@ func (d *DB) write(ctx context.Context, run func(*sql.Tx) error) error {
 }
 
 func migrateSourceScope(ctx context.Context, tx *sql.Tx) error {
+	// One-time boundary migration: legacy databases stored baozi_id and stale
+	// baozis/ paths in the rebuildable search index. Recreate the search tables
+	// cleanly with companion_id while preserving keyed_values untouched.
+	var legacyCol int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('source_entries') WHERE name = 'baozi_id'").Scan(&legacyCol); err != nil {
+		return err
+	}
+	if legacyCol > 0 {
+		for _, stmt := range []string{
+			"DROP TABLE IF EXISTS source_entries",
+			"DROP TABLE IF EXISTS topics_fts",
+			"DROP TABLE IF EXISTS messages_fts",
+			"DROP TABLE IF EXISTS topics_short_fts",
+			"DROP TABLE IF EXISTS messages_short_fts",
+		} {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, schema)
+		return err
+	}
+
 	changed := false
-	for _, column := range []string{"baozi_id", "session_id"} {
+	for _, column := range []string{"companion_id", "session_id"} {
 		var present int
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('source_entries') WHERE name = ?", column).Scan(&present); err != nil {
 			return err
@@ -116,19 +146,19 @@ func migrateSourceScope(ctx context.Context, tx *sql.Tx) error {
 	for _, item := range sources {
 		scope := scopeForPath(item.path, item.kind)
 		if _, err := tx.ExecContext(ctx, `UPDATE source_entries
-SET baozi_id = ?, session_id = ? WHERE kind = ? AND path = ?`, scope.BaoziID, scope.SessionID, item.kind, item.path); err != nil {
+SET companion_id = ?, session_id = ? WHERE kind = ? AND path = ?`, scope.CompanionID, scope.SessionID, item.kind, item.path); err != nil {
 			return err
 		}
 		if item.kind == messagesIndex.kind {
-			// Older rows contain offsets but no Baozi ID. Reuse journal metadata
+			// Older rows contain offsets but no Companion ID. Reuse journal metadata
 			// when the source is available, and keep path scope for offline sources.
 			_, err := sessionlog.Visit(item.path, func(record sessionlog.Record) error {
-				if record.BaoziID == "" || record.BaoziID == scope.BaoziID {
+				if record.CompanionID == "" || record.CompanionID == scope.CompanionID {
 					return nil
 				}
-				_, err := tx.ExecContext(ctx, `UPDATE source_entries SET baozi_id = ?
+				_, err := tx.ExecContext(ctx, `UPDATE source_entries SET companion_id = ?
 WHERE kind = ? AND path = ? AND byte_offset = ? AND msg_id = ?`,
-					record.BaoziID, item.kind, item.path, record.Offset, record.MsgID)
+					record.CompanionID, item.kind, item.path, record.Offset, record.MsgID)
 				return err
 			})
 			if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) {
@@ -156,7 +186,7 @@ CREATE TABLE IF NOT EXISTS source_entries (
     msg_id TEXT NOT NULL,
     role TEXT NOT NULL,
     preview TEXT NOT NULL,
-    baozi_id TEXT NOT NULL DEFAULT '',
+    companion_id TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL DEFAULT '',
     UNIQUE (kind, path, byte_offset)
 ) STRICT;

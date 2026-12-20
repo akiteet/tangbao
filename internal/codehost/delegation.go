@@ -5,14 +5,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"tangbao/internal/codedb"
 	"tangbao/internal/git"
 	"tangbao/internal/winproc"
 )
+
+type subTaskLockKey struct {
+	svc      *Service
+	parentID string
+}
+
+type subTaskLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var subTaskCreateLocks = struct {
+	mu    sync.Mutex
+	locks map[subTaskLockKey]*subTaskLockEntry
+}{
+	locks: make(map[subTaskLockKey]*subTaskLockEntry),
+}
+
+func (s *Service) lockSubTaskCreation(parentTaskID string) func() {
+	key := subTaskLockKey{svc: s, parentID: parentTaskID}
+	subTaskCreateLocks.mu.Lock()
+	entry := subTaskCreateLocks.locks[key]
+	if entry == nil {
+		entry = &subTaskLockEntry{}
+		subTaskCreateLocks.locks[key] = entry
+	}
+	entry.refs++
+	subTaskCreateLocks.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		subTaskCreateLocks.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(subTaskCreateLocks.locks, key)
+		}
+		subTaskCreateLocks.mu.Unlock()
+	}
+}
 
 var (
 	ErrDelegationDisabled        = errors.New("codehost: delegation is disabled for this task")
@@ -119,6 +163,11 @@ func (s *Service) CreateSubTask(ctx context.Context, parentTaskID string, req Cr
 		return TaskDetail{}, ErrNestedDelegationForbidden
 	}
 
+	// Serialize cap check + task creation per parent so concurrent callers
+	// cannot race past MaxConcurrency.
+	unlock := s.lockSubTaskCreation(parent.Task.ID)
+	defer unlock()
+
 	policy := s.GetDelegationPolicy(parent.Task.ID)
 	if !policy.Enabled {
 		return TaskDetail{}, ErrDelegationDisabled
@@ -218,7 +267,10 @@ func (s *Service) PreviewIntegration(ctx context.Context, parentTaskID, subTaskI
 	}
 
 	parentHead, _ := gitRevParseHead(ctx, parent.Workspace.Cwd)
-	parentSafety, _ := git.WorktreeSafetyCheck(ctx, parent.Workspace.Cwd)
+	parentSafety, err := git.WorktreeSafetyCheck(ctx, parent.Workspace.Cwd)
+	if err != nil {
+		return IntegrationPreview{}, fmt.Errorf("codehost: inspect parent workspace safety: %w", err)
+	}
 
 	base := strings.TrimSpace(sub.Workspace.BaseCommit)
 	if base == "" {
@@ -261,7 +313,10 @@ func (s *Service) IntegrateSubTask(ctx context.Context, req IntegrateReq) (Integ
 	}
 
 	parentSafety, err := git.WorktreeSafetyCheck(ctx, parent.Workspace.Cwd)
-	if err == nil && parentSafety.Dirty && !req.AllowDirtyParent {
+	if err != nil {
+		return IntegrationResult{}, fmt.Errorf("codehost: inspect parent workspace safety: %w", err)
+	}
+	if parentSafety.Dirty && !req.AllowDirtyParent {
 		return IntegrationResult{
 			Applied: false,
 			Message: "parent workspace has uncommitted changes",
@@ -311,11 +366,57 @@ func (s *Service) IntegrateSubTask(ctx context.Context, req IntegrateReq) (Integ
 }
 
 func subTaskDiff(ctx context.Context, cwd, base string, selectedFiles []string) ([]string, []byte, error) {
-	// Include untracked files in diff via git add -N? Better: check tracked diff +
-	// if any untracked files exist, generate diff with --no-index or temp index.
-	// Using `git diff <base> -- <files...>` covers all committed and working-tree tracked changes.
-	argsName := []string{"diff", "--name-only", base}
-	argsPatch := []string{"diff", "--binary", base}
+	// Materialize an ephemeral working tree using a temporary GIT_INDEX_FILE
+	// and GIT_OBJECT_DIRECTORY so untracked files created by the sub-task are
+	// included in the patch without ever mutating .git/index or .git/objects.
+	objOut, err := runGitCmdEnv(ctx, cwd, nil, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, nil, err
+	}
+	realObj := filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(objOut))))
+
+	tmpDir, err := os.MkdirTemp("", "tangbao-subtask-diff-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create temp diff dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	tmpIndex := filepath.Join(tmpDir, "index")
+	tmpObj := filepath.Join(tmpDir, "objects")
+	if err := os.MkdirAll(tmpObj, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("create temp objects dir: %w", err)
+	}
+
+	altDirs := realObj
+	if existing := strings.TrimSpace(os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES")); existing != "" {
+		altDirs = realObj + string(os.PathListSeparator) + existing
+	}
+	objEnv := []string{
+		"GIT_OBJECT_DIRECTORY=" + tmpObj,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + altDirs,
+	}
+	indexEnv := append([]string{"GIT_INDEX_FILE=" + tmpIndex}, objEnv...)
+
+	if _, headErr := runGitCmdEnv(ctx, cwd, objEnv, nil, "rev-parse", "--verify", "HEAD"); headErr == nil {
+		if _, err := runGitCmdEnv(ctx, cwd, indexEnv, nil, "read-tree", "HEAD"); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if _, err := runGitCmdEnv(ctx, cwd, indexEnv, nil, "read-tree", "--empty"); err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, err := runGitCmdEnv(ctx, cwd, indexEnv, nil, "add", "-A"); err != nil {
+		return nil, nil, err
+	}
+	treeOut, err := runGitCmdEnv(ctx, cwd, indexEnv, nil, "write-tree")
+	if err != nil {
+		return nil, nil, err
+	}
+	targetTree := strings.TrimSpace(string(treeOut))
+
+	argsName := []string{"diff", "--name-only", "-z", base, targetTree}
+	argsPatch := []string{"diff", "--binary", base, targetTree}
 	if len(selectedFiles) > 0 {
 		argsName = append(argsName, "--")
 		argsName = append(argsName, selectedFiles...)
@@ -323,20 +424,20 @@ func subTaskDiff(ctx context.Context, cwd, base string, selectedFiles []string) 
 		argsPatch = append(argsPatch, selectedFiles...)
 	}
 
-	nameOut, err := runGitCmd(ctx, cwd, nil, argsName...)
+	nameOut, err := runGitCmdEnv(ctx, cwd, objEnv, nil, argsName...)
 	if err != nil {
 		return nil, nil, err
 	}
-	patchOut, err := runGitCmd(ctx, cwd, nil, argsPatch...)
+	patchOut, err := runGitCmdEnv(ctx, cwd, objEnv, nil, argsPatch...)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	var files []string
-	for _, line := range strings.Split(strings.ReplaceAll(string(nameOut), "\r\n", "\n"), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+	for _, raw := range bytes.Split(nameOut, []byte{0}) {
+		name := filepath.ToSlash(strings.TrimSpace(string(raw)))
+		if name != "" {
+			files = append(files, name)
 		}
 	}
 	return files, patchOut, nil
@@ -386,11 +487,25 @@ func gitRevParseHead(ctx context.Context, cwd string) (string, error) {
 }
 
 func runGitCmd(ctx context.Context, cwd string, stdin []byte, args ...string) ([]byte, error) {
+	return runGitCmdEnv(ctx, cwd, nil, stdin, args...)
+}
+
+func runGitCmdEnv(ctx context.Context, cwd string, extraEnv []string, stdin []byte, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
 	winproc.Hide(cmd)
+	env := os.Environ()
+	env = setGitEnvVar(env, "LC_ALL", "C")
+	env = setGitEnvVar(env, "LANG", "C")
+	env = setGitEnvVar(env, "LANGUAGE", "C")
+	for _, kv := range extraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env = setGitEnvVar(env, k, v)
+		}
+	}
+	cmd.Env = env
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -405,4 +520,20 @@ func runGitCmd(ctx context.Context, cwd string, stdin []byte, args ...string) ([
 		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return out, nil
+}
+
+func setGitEnvVar(base []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if runtime.GOOS == "windows" {
+			if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+				continue
+			}
+		} else if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+value)
 }

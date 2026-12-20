@@ -18,8 +18,8 @@ func validEnvelope() Envelope {
 		RunID:        "run-001",
 		Lane:         LaneDeep,
 		ReplyToMsgID: "msg-000",
-		BaoziID:      "baozi-tangbao",
-		Mentions:     []string{"baozi-helper"},
+		CompanionID:      "companion-tangbao",
+		Mentions:     []string{"companion-helper"},
 		Seq:          1,
 	}
 }
@@ -233,7 +233,7 @@ func TestAllEventsJSONRoundTripAndEnvelopeKeys(t *testing.T) {
 			env:      validEnvelope(),
 			wantType: EventMemoryChanged,
 			payload: MemoryChanged{
-				Scope:   MemoryScopeBaozi,
+				Scope:   MemoryScopeCompanion,
 				Key:     "preferences/style",
 				Op:      MemoryOpUpdated,
 				Summary: "prefer concise answers",
@@ -317,7 +317,7 @@ func TestAllEventsJSONRoundTripAndEnvelopeKeys(t *testing.T) {
 		"runId",
 		"lane",
 		"replyToMsgId",
-		"baoziId",
+		"companionId",
 		"mentions",
 		"seq",
 		"payload",
@@ -397,7 +397,7 @@ func TestEnvelopeRequiredFieldsAndNormalization(t *testing.T) {
 		{"invalid_session_kind", func(e *Envelope) { e.SessionKind = SessionKind("group") }},
 		{"missing_run_id", func(e *Envelope) { e.RunID = "" }},
 		{"invalid_lane", func(e *Envelope) { e.Lane = Lane("fast") }},
-		{"missing_baozi_id", func(e *Envelope) { e.BaoziID = "" }},
+		{"missing_companion_id", func(e *Envelope) { e.CompanionID = "" }},
 		{"blank_mention_entry", func(e *Envelope) { e.Mentions = []string{"b1", "  "} }},
 		{"zero_seq", func(e *Envelope) { e.Seq = 0 }},
 	}
@@ -557,7 +557,7 @@ func TestEnumValidationCoverage(t *testing.T) {
 			t.Fatalf("MemoryOp %q should be valid: %v", op, err)
 		}
 	}
-	for _, sc := range []MemoryScope{MemoryScopeSession, MemoryScopeBaozi, MemoryScopeWorkspace, MemoryScopeGlobal} {
+	for _, sc := range []MemoryScope{MemoryScopeSession, MemoryScopeCompanion, MemoryScopeWorkspace, MemoryScopeGlobal} {
 		if err := sc.Validate(); err != nil {
 			t.Fatalf("MemoryScope %q should be valid: %v", sc, err)
 		}
@@ -591,11 +591,11 @@ func TestWireEdgeCasesAndTypeMismatch(t *testing.T) {
 
 	badWires := []string{
 		`{}`,
-		`{"type":"unknown","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","baoziId":"b","mentions":[],"seq":1,"payload":{}}`,
-		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","baoziId":"b","mentions":[],"seq":1,"payload":null}`,
-		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","baoziId":"b","mentions":[],"seq":1,"payload":"hello"}`,
-		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","baoziId":"b","mentions":[],"seq":1,"payload":{}}`,
-		`{"type":"text_delta","sessionId":"","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","baoziId":"b","mentions":[],"seq":1,"payload":{"text":"hi"}}`,
+		`{"type":"unknown","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","companionId":"b","mentions":[],"seq":1,"payload":{}}`,
+		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","companionId":"b","mentions":[],"seq":1,"payload":null}`,
+		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","companionId":"b","mentions":[],"seq":1,"payload":"hello"}`,
+		`{"type":"text_delta","sessionId":"s","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","companionId":"b","mentions":[],"seq":1,"payload":{}}`,
+		`{"type":"text_delta","sessionId":"","sessionKind":"main","runId":"r","lane":"deep","replyToMsgId":"","companionId":"b","mentions":[],"seq":1,"payload":{"text":"hi"}}`,
 	}
 	for i, raw := range badWires {
 		var ev Event

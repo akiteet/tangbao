@@ -14,7 +14,7 @@ type Envelope struct {
 	RunID        string      `json:"runId"`
 	Lane         Lane        `json:"lane"`
 	ReplyToMsgID string      `json:"replyToMsgId"`
-	BaoziID      string      `json:"baoziId"`
+	CompanionID      string      `json:"companionId"`
 	Mentions     []string    `json:"mentions"`
 	Seq          uint64      `json:"seq"`
 }
@@ -35,8 +35,8 @@ func (e Envelope) Validate() error {
 	if err := e.Lane.Validate(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(e.BaoziID) == "" {
-		return errors.New("baoziId is required")
+	if strings.TrimSpace(e.CompanionID) == "" {
+		return errors.New("companionId is required")
 	}
 	for i, mention := range e.Mentions {
 		if strings.TrimSpace(mention) == "" {

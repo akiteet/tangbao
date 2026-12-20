@@ -44,9 +44,102 @@ type EngineInfo struct {
 	SupportsTUI             bool     `json:"supportsTui,omitempty"`
 	TUICommand              string   `json:"tuiCommand,omitempty"`
 	TUIArgs                 []string `json:"tuiArgs,omitempty"`
+	TUILaunchArgs           []string `json:"tuiLaunchArgs,omitempty"`
 	DefaultTUICommand       string   `json:"defaultTuiCommand,omitempty"`
 	DefaultTUIArgs          []string `json:"defaultTuiArgs,omitempty"`
 	ChatUIUnsupportedReason string   `json:"chatUiUnsupportedReason,omitempty"`
+
+	// Explicit two-layer model: Agent CLI (the coding agent itself) vs ACP Driver
+	// (either built into the CLI or an external protocol adapter such as pi-acp).
+	CLIInstalled    bool   `json:"cliInstalled,omitempty"`
+	CLIPath         string `json:"cliPath,omitempty"`
+	CLIVersion      string `json:"cliVersion,omitempty"`
+	ACPMode         string `json:"acpMode,omitempty"` // "builtin" | "adapter"
+	ACPInstalled    bool   `json:"acpInstalled,omitempty"`
+	ACPPath         string `json:"acpPath,omitempty"`
+	ACPVersion      string `json:"acpVersion,omitempty"`
+	AdapterOrphaned bool   `json:"adapterOrphaned,omitempty"`
+}
+
+const (
+	ACPModeBuiltin = "builtin"
+	ACPModeAdapter = "adapter"
+)
+
+// EngineLayerState classifies an engine's explicit two-layer installation state
+// (Agent CLI vs ACP Driver).
+type EngineLayerState string
+
+const (
+	EngineLayerMissing     EngineLayerState = "missing"
+	EngineLayerCLIOnly     EngineLayerState = "cli-only"
+	EngineLayerAdapterOnly EngineLayerState = "adapter-only"
+	EngineLayerReady       EngineLayerState = "ready"
+)
+
+// LayerState returns the explicit two-layer installation state for this engine.
+func (e EngineInfo) LayerState() EngineLayerState {
+	cliReady := e.CLIInstalled || e.SupportsTUI
+	acpReady := e.ACPInstalled || e.SupportsACP || (e.Available && e.Kind == "acp")
+	switch {
+	case cliReady && (e.SupportsACP || (acpReady && !e.AdapterOrphaned)):
+		return EngineLayerReady
+	case !cliReady && (e.AdapterOrphaned || acpReady):
+		if e.Custom && e.Available && e.Kind == "acp" {
+			return EngineLayerReady
+		}
+		if e.AdapterOrphaned || e.ACPMode == ACPModeAdapter {
+			return EngineLayerAdapterOnly
+		}
+		if e.Available && e.Kind == "acp" {
+			return EngineLayerReady
+		}
+		return EngineLayerAdapterOnly
+	case cliReady:
+		return EngineLayerCLIOnly
+	default:
+		return EngineLayerMissing
+	}
+}
+
+// AgentCLIInfo describes the underlying coding agent CLI layer.
+type AgentCLIInfo struct {
+	Installed   bool   `json:"installed"`
+	Path        string `json:"path,omitempty"`
+	Version     string `json:"version,omitempty"`
+	SupportsTUI bool   `json:"supportsTui"`
+}
+
+// ACPDriverInfo describes the ACP protocol driver layer (built-in or external adapter).
+type ACPDriverInfo struct {
+	Mode            string `json:"mode,omitempty"` // "builtin" | "adapter"
+	Installed       bool   `json:"installed"`
+	Path            string `json:"path,omitempty"`
+	Version         string `json:"version,omitempty"`
+	SupportsACP     bool   `json:"supportsAcp"`
+	AdapterOrphaned bool   `json:"adapterOrphaned,omitempty"`
+}
+
+// AgentCLI returns a structured view of the underlying Agent CLI layer.
+func (e EngineInfo) AgentCLI() AgentCLIInfo {
+	return AgentCLIInfo{
+		Installed:   e.CLIInstalled,
+		Path:        e.CLIPath,
+		Version:     e.CLIVersion,
+		SupportsTUI: e.SupportsTUI,
+	}
+}
+
+// ACPDriver returns a structured view of the ACP protocol driver layer.
+func (e EngineInfo) ACPDriver() ACPDriverInfo {
+	return ACPDriverInfo{
+		Mode:            e.ACPMode,
+		Installed:       e.ACPInstalled,
+		Path:            e.ACPPath,
+		Version:         e.ACPVersion,
+		SupportsACP:     e.SupportsACP,
+		AdapterOrphaned: e.AdapterOrphaned,
+	}
 }
 
 // SupportsChatUI reports whether the engine can host an interactive ACP Chat UI tab.
@@ -107,6 +200,15 @@ type DetectedAgent struct {
 	TUIArgs                 []string
 	TUILaunchArgs           []string
 	ChatUIUnsupportedReason string
+
+	CLIInstalled    bool
+	CLIPath         string
+	CLIVersion      string
+	ACPMode         string // "builtin" | "adapter"
+	ACPInstalled    bool
+	ACPPath         string
+	ACPVersion      string
+	AdapterOrphaned bool
 }
 
 type ACPConfigOption = events.ACPConfigOption

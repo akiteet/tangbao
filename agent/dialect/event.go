@@ -84,6 +84,9 @@ const (
 	KindText Kind = iota
 	// KindReasoning is thinking/reasoning text.
 	KindReasoning
+	// KindThinkingBlock carries one complete provider thinking block (with
+	// signature or redacted payload) for unmodified replay.
+	KindThinkingBlock
 	// KindToolCallStart opens a tool call; ToolCallID and ToolName are set.
 	KindToolCallStart
 	// KindToolArgs carries one raw JSON argument fragment; concatenate in order.
@@ -102,6 +105,8 @@ func (k Kind) String() string {
 		return "text"
 	case KindReasoning:
 		return "reasoning"
+	case KindThinkingBlock:
+		return "thinking_block"
 	case KindToolCallStart:
 		return "tool_call_start"
 	case KindToolArgs:
@@ -130,6 +135,29 @@ type Usage struct {
 	InputIncludesCache bool
 }
 
+// ThinkingBlock preserves a structured provider reasoning block (such as
+// Anthropic extended thinking with signature or redacted_thinking) for
+// unmodified replay across tool-use turns and resumed sessions.
+type ThinkingBlock struct {
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+}
+
+// Valid reports whether the block carries the required fields for unmodified
+// Anthropic Messages replay.
+func (b ThinkingBlock) Valid() bool {
+	switch b.Type {
+	case "thinking":
+		return b.Signature != ""
+	case "redacted_thinking":
+		return b.Data != ""
+	default:
+		return false
+	}
+}
+
 // Event is one normalized stream fragment.
 type Event struct {
 	Kind          Kind
@@ -137,6 +165,8 @@ type Event struct {
 	RawStopReason string
 	// Text is set for KindText and KindReasoning.
 	Text string
+	// ThinkingBlock is set for KindThinkingBlock.
+	ThinkingBlock *ThinkingBlock
 	// ToolCallID and ToolName identify the call for tool events.
 	ToolCallID string
 	ToolName   string
@@ -160,12 +190,13 @@ type Request struct {
 // Message is one conversation entry. Assistant messages carry complete tool
 // calls; tool results use Role "tool" with ToolCallID set.
 type Message struct {
-	Role       string
-	Content    string
-	Images     []string
-	ToolCallID string
-	ToolCalls  []ToolCall
-	Ephemeral  bool
+	Role           string
+	Content        string
+	Images         []string
+	ToolCallID     string
+	ToolCalls      []ToolCall
+	ThinkingBlocks []ThinkingBlock
+	Ephemeral      bool
 }
 
 // ToolCall is one complete tool invocation.
@@ -244,15 +275,23 @@ func ReadSSE(r io.Reader) EventStream {
 	return func(handle func(string) error) (int, error) { return parseSSE(r, handle) }
 }
 
-// parseSSE reads SSE lines without a size limit and calls handle with each
-// event's joined data. Lines that are not data fields (comments, event names,
-// ids) are ignored; handle returning errSkipEvent counts as one skipped event.
+const (
+	// maxSSELineBytes bounds a single SSE line before newline framing to prevent OOM.
+	maxSSELineBytes = 8 << 20
+	// maxSSEEventBytes bounds accumulated data bytes for one SSE event.
+	maxSSEEventBytes = 16 << 20
+)
+
+// parseSSE reads bounded SSE lines and calls handle with each event's joined
+// data. Lines that are not data fields (comments, event names, ids) are
+// ignored; handle returning errSkipEvent counts as one skipped event.
 func parseSSE(r io.Reader, handle func(data string) error) (int, error) {
 	if r == nil {
 		return 0, errors.New("dialect: nil reader")
 	}
-	reader := bufio.NewReader(r)
+	reader := bufio.NewReaderSize(r, 64*1024)
 	var data []string
+	eventBytes := 0
 	skipped := 0
 	dispatch := func() error {
 		if len(data) == 0 {
@@ -260,6 +299,7 @@ func parseSSE(r io.Reader, handle func(data string) error) (int, error) {
 		}
 		payload := strings.Join(data, "\n")
 		data = data[:0]
+		eventBytes = 0
 		err := handle(payload)
 		if errors.Is(err, errSkipEvent) {
 			skipped++
@@ -267,28 +307,44 @@ func parseSSE(r io.Reader, handle func(data string) error) (int, error) {
 		}
 		return err
 	}
+	var lineBuf []byte
 	for {
-		lineBytes, err := reader.ReadBytes('\n')
-		if err != nil && err != io.EOF {
-			return skipped, fmt.Errorf("dialect: read stream: %w", err)
+		var eof bool
+		var err error
+		lineBuf, eof, err = readBoundedSSELine(reader, lineBuf[:0], maxSSELineBytes)
+		if err != nil {
+			return skipped, err
 		}
-		line := strings.TrimSuffix(strings.TrimSuffix(string(lineBytes), "\n"), "\r")
-		if line == "" {
-			if err := dispatch(); err != nil {
-				return skipped, err
+		if len(lineBuf) > 0 {
+			line := strings.TrimSuffix(strings.TrimSuffix(string(lineBuf), "\n"), "\r")
+			if line == "" {
+				if err := dispatch(); err != nil {
+					return skipped, err
+				}
+			} else if strings.HasPrefix(line, "data:") {
+				value := strings.TrimPrefix(line, "data:")
+				value = strings.TrimPrefix(value, " ")
+				sep := 0
+				if len(data) > 0 {
+					sep = 1
+				}
+				if eventBytes+sep+len(value) > maxSSEEventBytes {
+					return skipped, fmt.Errorf("dialect: SSE event exceeds %d bytes", maxSSEEventBytes)
+				}
+				eventBytes += sep + len(value)
+				data = append(data, value)
+			} else {
+				// Comments and other SSE fields (event, id, retry) are valid and
+				// carry nothing; a line with no field name at all is malformed.
+				if !strings.HasPrefix(line, ":") && !strings.Contains(line, ":") {
+					skipped++
+				}
 			}
-		} else if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(line, "data:")
-			value = strings.TrimPrefix(value, " ")
-			data = append(data, value)
-		} else {
-			// Comments and other SSE fields (event, id, retry) are valid and
-			// carry nothing; a line with no field name at all is malformed.
-			if !strings.HasPrefix(line, ":") && !strings.Contains(line, ":") {
-				skipped++
+			if cap(lineBuf) > 1<<20 {
+				lineBuf = nil
 			}
 		}
-		if err == io.EOF {
+		if eof {
 			break
 		}
 	}
@@ -296,6 +352,26 @@ func parseSSE(r io.Reader, handle func(data string) error) (int, error) {
 		return skipped, err
 	}
 	return skipped, nil
+}
+
+func readBoundedSSELine(reader *bufio.Reader, buf []byte, maxBytes int) ([]byte, bool, error) {
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return nil, false, fmt.Errorf("dialect: SSE line exceeds %d bytes", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, true, nil
+		}
+		return nil, false, fmt.Errorf("dialect: read stream: %w", err)
+	}
 }
 
 // validateRequest rejects bodies that no provider would accept.

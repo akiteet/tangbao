@@ -101,6 +101,13 @@ func SplitHandlePill(c *ui.Context, pal Palette, vertical bool) ui.Element {
 // without a hard 1px full-height border line. The drag handle highlights with a subtle
 // brand pill only while hovered or dragged. Returns true when *pct changed via drag.
 func FloatingSplit(c *ui.Context, pal Palette, pct *float32, vertical bool, first, second func()) bool {
+	return FloatingSplitWithCommit(c, pal, pct, vertical, first, second, nil)
+}
+
+// FloatingSplitWithCommit behaves like FloatingSplit and invokes onCommit once
+// when a drag that modified *pct ends (pointer released), allowing callers to
+// persist split ratios without writing to disk on every drag pixel.
+func FloatingSplitWithCommit(c *ui.Context, pal Palette, pct *float32, vertical bool, first, second func(), onCommit func(float32)) bool {
 	container := ui.Row(c)
 	if vertical {
 		container = ui.Column(c)
@@ -147,6 +154,8 @@ func FloatingSplit(c *ui.Context, pal Palette, pct *float32, vertical bool, firs
 		} else {
 			gutter.FillHeight().Width(SplitGap).Cursor(ui.CursorResizeEW)
 		}
+		wasHeld := ui.Local(gutter, "splitWasHeld", func() bool { return false })
+		dragDirty := ui.Local(gutter, "splitDragDirty", func() bool { return false })
 		dx, dy, held := gutter.Dragged()
 		hovered := gutter.Hovered()
 		if held || hovered {
@@ -166,7 +175,19 @@ func FloatingSplit(c *ui.Context, pal Palette, pct *float32, vertical bool, firs
 				if nextPct != *pct {
 					*pct = nextPct
 					changed = true
+					*dragDirty = true
 					container.SetChanged()
+				}
+			}
+		}
+		if held {
+			*wasHeld = true
+		} else if *wasHeld {
+			*wasHeld = false
+			if *dragDirty {
+				*dragDirty = false
+				if onCommit != nil && pct != nil {
+					onCommit(*pct)
 				}
 			}
 		}
@@ -220,18 +241,54 @@ func StatusDotAnimated(c *ui.Context, pal Palette, status StatusKind) ui.Element
 	return StatusIndicator(c, pal, status)
 }
 
-// Badge builds a compact pill badge with a single closed border.
+// OpticalTextOffset returns the vertical offset (in DIPs) that aligns a
+// single-line UI label's visual cap/ideograph center with its flex line box
+// center. On Windows, DirectWrite reports top-heavy OS/2 winAscent metrics
+// (e.g. Segoe UI Ascent=1.079em, CapHeight=0.700em, Descent=0.251em), leaving
+// extra headroom above glyphs compared to below the baseline.
+func OpticalTextOffset(fontSize float32) float32 {
+	if fontSize <= 0 {
+		return 0
+	}
+	m := (ui.Font{Family: FontSans, Size: fontSize}).Metrics()
+	if m.Ascent <= 0 {
+		return 0
+	}
+	capH := fontSize * PrimaryCapHeightRatio()
+	dy := (m.Descent - (m.Ascent - capH)) / 2
+	limit := fontSize * 0.12
+	if dy < -limit {
+		return -limit
+	}
+	if dy > limit {
+		return limit
+	}
+	return dy
+}
+
+func centeredLabel(c *ui.Context, label string, fontSize float32, weight int, fg ui.Color) ui.Element {
+	return ui.Text(c, label).
+		FontSize(fontSize).
+		FontWeight(UIWeight(weight)).
+		TextColor(fg).
+		SingleLine().
+		Top(OpticalTextOffset(fontSize))
+}
+
+// Badge builds a compact 22px pill badge with a single closed border and
+// optically centered single-line label.
 func Badge(c *ui.Context, pal Palette, label string, tone Tone) ui.Element {
 	bg, border, fg := toneColors(pal, tone)
 	return ui.Row(c).
+		Height(22).
 		Shrink(0).
-		AlignItems(ui.Center).
-		Padding(2, 8).
+		Center().
+		Padding(0, 8).
 		Radius(RadiusPill).
 		Background(bg).
 		Border(1, border).
 		Children(func() {
-			ui.Text(c, label).FontSize(TextCaption).FontWeight(500).TextColor(fg).SingleLine()
+			centeredLabel(c, label, TextMicro, WeightMedium, fg)
 		})
 }
 
@@ -259,7 +316,7 @@ func ButtonSized(c *ui.Context, pal Palette, label string, variant ButtonVariant
 	b.FocusRing(true)
 	b.Children(func() {
 		wrap := ui.Box(c).Center().Children(func() {
-			ui.Text(c, label).FontSize(fontSize).FontWeight(500).TextColor(fg).SingleLine()
+			centeredLabel(c, label, fontSize, WeightMedium, fg)
 		})
 		ApplyPressVisual(c, wrap, pressed)
 	})
@@ -295,7 +352,7 @@ func LabeledIconButton(c *ui.Context, pal Palette, icon, text string, variant Bu
 			if icon != "" {
 				IconView(c, icon, iconSz, fg)
 			}
-			ui.Text(c, text).FontSize(fontSize).FontWeight(500).TextColor(fg).SingleLine()
+			centeredLabel(c, text, fontSize, WeightMedium, fg)
 		})
 		ApplyPressVisual(c, wrap, pressed)
 	})
@@ -376,7 +433,7 @@ func HelpTipButtonWithTitle(c *ui.Context, pal Palette, title, text string) ui.E
 			if head != "" {
 				ui.Text(c, head).
 					FontSize(TextCaption).
-					FontWeight(600).
+					FontWeight(UIWeight(WeightSemibold)).
 					TextColor(pal.TextPrimary).
 					FillWidth().
 					MinWidth(0)
@@ -384,7 +441,7 @@ func HelpTipButtonWithTitle(c *ui.Context, pal Palette, title, text string) ui.E
 			if body != "" {
 				ui.Text(c, body).
 					FontSize(TextCaption).
-					LineHeight(1.45).
+					LineHeight(LineHeightUI).
 					TextColor(pal.TextSecondary).
 					FillWidth().
 					MinWidth(0)
@@ -484,13 +541,13 @@ func SegmentedOption(c *ui.Context, pal Palette, label string, selected, disable
 	bg := ui.Transparent
 	border := ui.Transparent
 	fg := pal.TextSecondary
-	weight := 500
+	weight := WeightMedium
 	switch {
 	case selected:
 		bg = pal.SheetBg
 		border = pal.Border
 		fg = pal.TextPrimary
-		weight = 600
+		weight = WeightSemibold
 	case !disabled && btn.Pressed():
 		bg = pal.SurfacePressed
 		fg = pal.TextPrimary
@@ -507,11 +564,7 @@ func SegmentedOption(c *ui.Context, pal Palette, label string, selected, disable
 		btn.Shadow(0, 1, 2, 0, pal.ShadowSM)
 	}
 	btn.Children(func() {
-		ui.Text(c, label).
-			FontSize(TextCaption).
-			FontWeight(weight).
-			TextColor(fg).
-			SingleLine()
+		centeredLabel(c, label, TextCaption, weight, fg)
 	})
 	return btn
 }
@@ -529,13 +582,13 @@ func ChoiceButton(c *ui.Context, pal Palette, label string, selected, disabled b
 	bg := pal.Surface0
 	border := pal.Border
 	fg := pal.TextSecondary
-	weight := 500
+	weight := WeightMedium
 	switch {
 	case selected:
 		bg = pal.SheetBg
 		border = pal.BorderStrong
 		fg = pal.TextPrimary
-		weight = 600
+		weight = WeightSemibold
 	case !disabled && btn.Pressed():
 		bg = pal.SurfacePressed
 		border = pal.BorderStrong
@@ -554,11 +607,7 @@ func ChoiceButton(c *ui.Context, pal Palette, label string, selected, disabled b
 		btn.Shadow(0, 1, 2, 0, pal.ShadowSM)
 	}
 	btn.Children(func() {
-		ui.Text(c, label).
-			FontSize(TextCaption).
-			FontWeight(weight).
-			TextColor(fg).
-			SingleLine()
+		centeredLabel(c, label, TextCaption, weight, fg)
 	})
 	return btn
 }

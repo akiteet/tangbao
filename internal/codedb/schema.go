@@ -37,6 +37,10 @@ ALTER TABLE task_sessions DROP COLUMN ui_mode;
 `},
 	{version: 6, name: "chat_history_prefix", sql: "ALTER TABLE task_sessions ADD COLUMN history_prefix TEXT NOT NULL DEFAULT '';"},
 	{version: 7, name: "task_final_summary", sql: "ALTER TABLE tasks ADD COLUMN final_summary_json TEXT NOT NULL DEFAULT '';"},
+	{version: 8, name: "project_display_badge", sql: `
+ALTER TABLE projects ADD COLUMN badge_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN badge_color TEXT NOT NULL DEFAULT '';
+`},
 }
 
 const schemaMigrationsTable = `

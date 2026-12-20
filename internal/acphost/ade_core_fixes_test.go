@@ -462,46 +462,39 @@ func TestApproveFSPermissiveModesAndReadOnly(t *testing.T) {
 	}
 }
 
-func TestDetectAgentsGeminiBuiltin(t *testing.T) {
-	if !IsBuiltinEngineID("gemini") {
-		t.Fatal("IsBuiltinEngineID(\"gemini\") = false, want true")
+func TestGeminiCLIRemovedAndLegacyOverrideDegradesGracefully(t *testing.T) {
+	if IsBuiltinEngineID("gemini") {
+		t.Fatal("IsBuiltinEngineID(\"gemini\") = true, want false")
 	}
-	for _, tc := range []struct {
-		name     string
-		binName  string
-		binPath  string
-		wantArgs []string
-	}{
-		{"primary gemini binary", "gemini", "/usr/local/bin/gemini", []string{"--acp"}},
-		{"fallback gemini-cli binary", "gemini-cli", "/usr/local/bin/gemini-cli", []string{"--acp"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			find := func(name string) string {
-				if name == tc.binName {
-					return tc.binPath
-				}
-				return ""
-			}
-			got := DetectAgents(find, nil)
-			var found *DetectedAgent
-			for i := range got {
-				if got[i].ID == "gemini" {
-					found = &got[i]
-					break
-				}
-			}
-			if found == nil {
-				t.Fatal("gemini engine not returned by DetectAgents")
-			}
-			if !found.Available || found.Kind != "acp" || found.Label != "Gemini CLI" {
-				t.Fatalf("unexpected gemini DetectedAgent: %+v", *found)
-			}
-			if found.Command != tc.binPath || len(found.Args) != len(tc.wantArgs) || found.Args[0] != tc.wantArgs[0] {
-				t.Fatalf("command/args = %q %#v, want %q %#v", found.Command, found.Args, tc.binPath, tc.wantArgs)
-			}
-			if !found.SupportsACP || !found.SupportsTUI || found.InstallHint == "" {
-				t.Fatalf("capabilities/hint = %+v", *found)
-			}
-		})
+	if IsBuiltinEngineID("gemini-cli") {
+		t.Fatal("IsBuiltinEngineID(\"gemini-cli\") = true, want false")
+	}
+	find := func(name string) string {
+		if name == "gemini" || name == "gemini-cli" {
+			return "/usr/local/bin/" + name
+		}
+		return ""
+	}
+	for _, a := range DetectAgents(find, nil) {
+		if a.ID == "gemini" || a.ID == "gemini-cli" {
+			t.Fatalf("removed engine returned by DetectAgents: %+v", a)
+		}
+	}
+	dataDir := t.TempDir()
+	legacy := `[{"id":"gemini","command":"/usr/local/bin/gemini","args":["--acp"]},{"id":"gemini-cli","disabled":true}]`
+	if err := os.WriteFile(filepath.Join(dataDir, BuiltinOverridesFilename), []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Deps{
+		DataDir:  dataDir,
+		Discover: func(map[string]DetectedAgent) []DetectedAgent { return nil },
+	})
+	t.Cleanup(func() { _ = svc.Close() })
+	ovs, err := svc.ListBuiltinOverrides()
+	if err != nil {
+		t.Fatalf("ListBuiltinOverrides with legacy gemini entry failed: %v", err)
+	}
+	if len(ovs) != 0 {
+		t.Fatalf("expected legacy gemini overrides ignored, got %+v", ovs)
 	}
 }

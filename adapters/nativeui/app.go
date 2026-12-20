@@ -1,6 +1,7 @@
 package nativeui
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -14,7 +15,12 @@ import (
 	"tangbao/internal/events"
 )
 
-const notifyDuration = 3 * time.Second
+const (
+	notifyDuration        = 3 * time.Second
+	eventCoalesceInterval = 8 * time.Millisecond
+	settingSaveDebounce   = 250 * time.Millisecond
+	codeHostRPCTimeout    = 5 * time.Second
+)
 
 // App owns the native UI shell state machine, runtime dependencies, event bus
 // marshaling, theme persistence, and view state roots for Tangbao.
@@ -33,8 +39,10 @@ type App struct {
 	shortcutsOpen      bool
 	botComposerHandle  ui.Handle
 	codeComposerHandle ui.Handle
-	themeMode          int
-	lastDark           bool
+	themeMode           int
+	lastDark            bool
+	lastDarkValid       bool
+	lastSyncedTermTheme terminalThemeStamp
 	chatWidth          cds.ChatWidth
 	accentHex          string
 	accentColor        ui.Color
@@ -48,13 +56,29 @@ type App struct {
 	settingsVision settingsVisionState
 	topbarSettings map[string]any
 
-	mu              sync.RWMutex
-	started         bool
-	closed          bool
-	eventHandlers   []func(events.Event) bool
-	commandHandlers []func(id string) bool
-	closers         []func()
-	pendingToasts   []string
+	mu                  sync.RWMutex
+	started             bool
+	closed              bool
+	cachedThemeValid    bool
+	cachedThemeDark     bool
+	cachedThemeAccent   string
+	cachedPalette       cds.Palette
+	cachedUITheme       *ui.Theme
+	eventHandlers       []func(events.Event) bool
+	commandHandlers     []func(id string) bool
+	closers             []func()
+	pendingToasts       []string
+	eventQueue          []events.Event
+	eventTimer          *time.Timer
+	eventFlushScheduled bool
+	eventCoalesceWindow time.Duration
+	dispatchUI          func(func())
+
+	settingWriteMu        sync.Mutex
+	settingMu             sync.Mutex
+	pendingSettings       map[string]any
+	settingTimer          *time.Timer
+	settingDebounceWindow time.Duration
 }
 
 // NewApp constructs the native UI App bound to the host-provided Deps.
@@ -74,28 +98,43 @@ func NewApp(deps Deps) *App {
 
 // SetThemeObserver registers a callback for the persisted window theme.
 func (a *App) SetThemeObserver(fn func(string)) {
+	a.mu.Lock()
 	a.themeObserver = fn
+	a.mu.Unlock()
 }
 
 // AddSettingsCloseHook registers a callback invoked when settings closes.
 func (a *App) AddSettingsCloseHook(fn func()) {
-	if fn != nil {
+	if fn == nil {
+		return
+	}
+	a.mu.Lock()
+	if !a.closed {
 		a.settingsCloseHooks = append(a.settingsCloseHooks, fn)
 	}
+	a.mu.Unlock()
 }
 
 // SetSettingsOpen updates the settings modal and runs close hooks once per transition.
 func (a *App) SetSettingsOpen(open bool) {
+	a.mu.Lock()
 	wasOpen := a.settingsOpen
 	a.settingsOpen = open
-	if !wasOpen && open {
-		a.invalidateSkillCaches()
-	}
 	if !open {
 		a.accentCustomOpen = false
 	}
-	if wasOpen && !open {
-		for _, hook := range a.settingsCloseHooks {
+	var hooks []func()
+	if wasOpen && !open && len(a.settingsCloseHooks) > 0 {
+		hooks = make([]func(), len(a.settingsCloseHooks))
+		copy(hooks, a.settingsCloseHooks)
+	}
+	a.mu.Unlock()
+
+	if !wasOpen && open {
+		a.invalidateSkillCaches()
+	}
+	for _, hook := range hooks {
+		if hook != nil {
 			hook()
 		}
 	}
@@ -107,6 +146,13 @@ func (a *App) AttachWindow(win *mygo.Window) {
 	a.mu.Lock()
 	a.win = win
 	a.mu.Unlock()
+}
+
+func (a *App) hasAttachedWindow() bool {
+	a.mu.RLock()
+	has := a.win != nil || a.dispatchUI != nil
+	a.mu.RUnlock()
+	return has
 }
 
 // Start initializes the event bus sink and loads initial shell settings such
@@ -128,7 +174,9 @@ func (a *App) Start() {
 }
 
 func (a *App) loadShellSettings(applyThemeSource bool) {
+	a.mu.RLock()
 	mode := a.themeMode
+	a.mu.RUnlock()
 	accentHex := ""
 	chatWidth := cds.ChatWidthMedium
 	sidebarWidth := float32(0)
@@ -136,8 +184,7 @@ func (a *App) loadShellSettings(applyThemeSource bool) {
 	codeRightPct := float32(0)
 	zoomFactor := float32(1.0)
 	showProcess := false
-	var baoziOrder []string
-	var groupOrder []string
+	var companionOrder []string
 	if a.deps.LoadSettings != nil {
 		if cfg, err := a.deps.LoadSettings(); err == nil && cfg != nil {
 			a.readTopbarSettings(cfg)
@@ -146,8 +193,7 @@ func (a *App) loadShellSettings(applyThemeSource bool) {
 			sidebarWidth = parseSidebarWidth(cfg["native.ui.sidebarWidth"])
 			botRightPct = parseSplitPercent(cfg["native.ui.botRightPercent"], 15, 65)
 			codeRightPct = parseSplitPercent(cfg["native.ui.codeRightPercent"], 15, 70)
-			baoziOrder = parseStringListSetting(cfg["native.ui.baoziOrder"])
-			groupOrder = parseStringListSetting(cfg["native.ui.groupOrder"])
+			companionOrder = parseStringListSetting(cfg["native.ui.companionOrder"])
 			if rawShow, ok := cfg["bot.showProcess"].(bool); ok {
 				showProcess = rawShow
 			}
@@ -167,8 +213,15 @@ func (a *App) loadShellSettings(applyThemeSource bool) {
 		}
 	}
 	a.runOnUI(func() {
+		a.mu.Lock()
 		a.themeMode = mode
 		a.chatWidth = chatWidth
+		if zoomFactor > 0 {
+			a.zoomFactor = clampUIZoom(zoomFactor)
+		}
+		obs := a.themeObserver
+		a.mu.Unlock()
+
 		a.bot.showProcess = showProcess
 		if sidebarWidth > 0 {
 			a.sidebarWidth = sidebarWidth
@@ -180,25 +233,19 @@ func (a *App) loadShellSettings(applyThemeSource bool) {
 		if codeRightPct > 0 {
 			a.code.splitPercent = 100 - codeRightPct
 		}
-		if len(baoziOrder) > 0 {
-			a.bot.baoziOrder = baoziOrder
-			a.applyBaoziOrder()
-		}
-		if len(groupOrder) > 0 {
-			a.bot.groupOrder = groupOrder
-			a.applyGroupOrder()
+		if len(companionOrder) > 0 {
+			a.bot.companionOrder = companionOrder
+			a.applyCompanionOrder()
 		}
 		if accentHex != "" {
 			a.applyAccentHex(accentHex, false)
 		}
-		if zoomFactor > 0 {
-			a.zoomFactor = clampUIZoom(zoomFactor)
-		}
+		themeVal := themeSettingValue(mode)
 		if applyThemeSource {
-			mygo.Theme.SetSource(mygo.ThemeSource(themeSettingValue(a.themeMode)))
+			mygo.Theme.SetSource(mygo.ThemeSource(themeVal))
 		}
-		if a.themeObserver != nil {
-			a.themeObserver(themeSettingValue(mode))
+		if obs != nil {
+			obs(themeVal)
 		}
 	})
 }
@@ -247,15 +294,20 @@ func parseUIZoom(v any) (float32, bool) {
 }
 
 func (a *App) uiZoom() float32 {
-	if a.zoomFactor <= 0 {
+	a.mu.RLock()
+	z := a.zoomFactor
+	a.mu.RUnlock()
+	if z <= 0 {
 		return 1.0
 	}
-	return a.zoomFactor
+	return z
 }
 
 func (a *App) setUIZoom(z float32) {
 	clamped := clampUIZoom(z)
+	a.mu.Lock()
 	a.zoomFactor = clamped
+	a.mu.Unlock()
 	_ = a.settingsSave("uiZoom", clamped)
 	a.runOnUI(func() {})
 }
@@ -352,16 +404,25 @@ func (a *App) Close() {
 		return
 	}
 	a.closed = true
+	if a.eventTimer != nil {
+		a.eventTimer.Stop()
+		a.eventTimer = nil
+	}
+	a.eventQueue = nil
+	a.eventFlushScheduled = false
 	closers := a.closers
 	a.closers = nil
 	a.eventHandlers = nil
 	a.commandHandlers = nil
+	a.settingsCloseHooks = nil
 	a.pendingToasts = nil
 	a.mu.Unlock()
 
 	if a.deps.Events != nil {
 		a.deps.Events.SetSink(nil)
 	}
+
+	a.FlushSettings()
 
 	for i := len(closers) - 1; i >= 0; i-- {
 		if closers[i] != nil {
@@ -450,9 +511,22 @@ func (a *App) runOnUI(fn func()) {
 	}
 	a.mu.RLock()
 	win := a.win
+	dispatchUI := a.dispatchUI
 	closed := a.closed
 	a.mu.RUnlock()
 	if closed {
+		return
+	}
+	if dispatchUI != nil {
+		dispatchUI(func() {
+			a.mu.RLock()
+			isClosed := a.closed
+			a.mu.RUnlock()
+			if isClosed {
+				return
+			}
+			fn()
+		})
 		return
 	}
 	if win != nil {
@@ -470,10 +544,112 @@ func (a *App) runOnUI(fn func()) {
 	fn()
 }
 
+// runCodeHostAsync executes a CodeHost RPC with a bounded timeout.
+// When a live window is attached, work runs on a background goroutine and
+// onDone is marshaled back onto the UI thread via runOnUI.
+// In headless tests (no attached window), work and onDone execute synchronously
+// with the same bounded timeout for deterministic test behavior.
+func (a *App) runCodeHostAsync(timeout time.Duration, work func(ctx context.Context) error, onDone func(err error)) {
+	if work == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = codeHostRPCTimeout
+	}
+	if !a.hasAttachedWindow() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := work(ctx)
+		cancel()
+		if onDone != nil {
+			onDone(err)
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := work(ctx)
+		cancel()
+		if onDone != nil {
+			a.runOnUI(func() {
+				onDone(err)
+			})
+		}
+	}()
+}
+
+func isImmediateUIEvent(ev events.Event) bool {
+	switch ev.Payload.(type) {
+	case events.RunStarted, events.RunFinished, events.ApprovalRequested, events.ApprovalResolved:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *App) onEvent(ev events.Event) {
-	a.runOnUI(func() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	hasLiveUI := a.win != nil || a.dispatchUI != nil
+	if !hasLiveUI {
+		a.mu.Unlock()
 		a.dispatchEvent(ev)
-	})
+		return
+	}
+	a.eventQueue = append(a.eventQueue, ev)
+	if isImmediateUIEvent(ev) {
+		if a.eventTimer != nil {
+			a.eventTimer.Stop()
+			a.eventTimer = nil
+		}
+		if !a.eventFlushScheduled {
+			a.eventFlushScheduled = true
+			a.mu.Unlock()
+			a.runOnUI(a.flushQueuedEvents)
+			return
+		}
+		a.mu.Unlock()
+		return
+	}
+	if a.eventTimer == nil && !a.eventFlushScheduled {
+		interval := a.eventCoalesceWindow
+		if interval <= 0 {
+			interval = eventCoalesceInterval
+		}
+		a.eventTimer = time.AfterFunc(interval, a.onEventFlushTimer)
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) onEventFlushTimer() {
+	a.mu.Lock()
+	a.eventTimer = nil
+	if a.closed || len(a.eventQueue) == 0 || a.eventFlushScheduled {
+		a.mu.Unlock()
+		return
+	}
+	a.eventFlushScheduled = true
+	a.mu.Unlock()
+	a.runOnUI(a.flushQueuedEvents)
+}
+
+func (a *App) flushQueuedEvents() {
+	a.mu.Lock()
+	a.eventFlushScheduled = false
+	if a.closed || len(a.eventQueue) == 0 {
+		a.eventQueue = nil
+		a.mu.Unlock()
+		return
+	}
+	batch := a.eventQueue
+	a.eventQueue = nil
+	a.mu.Unlock()
+
+	for _, ev := range batch {
+		a.dispatchEvent(ev)
+	}
 }
 
 func (a *App) dispatchEvent(ev events.Event) {
@@ -494,24 +670,61 @@ func (a *App) dispatchEvent(ev events.Event) {
 }
 
 func (a *App) setThemeMode(mode int) {
+	var normalized int
 	switch cds.ThemeMode(mode) {
 	case cds.ThemeLight:
-		a.themeMode = int(cds.ThemeLight)
+		normalized = int(cds.ThemeLight)
 	case cds.ThemeDark:
-		a.themeMode = int(cds.ThemeDark)
+		normalized = int(cds.ThemeDark)
 	default:
-		a.themeMode = int(cds.ThemeAuto)
+		normalized = int(cds.ThemeAuto)
 	}
+	a.mu.Lock()
+	a.themeMode = normalized
+	obs := a.themeObserver
+	win := a.win
+	a.mu.Unlock()
+
+	val := themeSettingValue(normalized)
 	if a.deps.SaveSetting != nil {
-		if err := a.deps.SaveSetting("theme", themeSettingValue(a.themeMode)); err != nil {
+		if err := a.deps.SaveSetting("theme", val); err != nil {
 			a.Notify("保存主题设置失败")
 			return
 		}
 	}
-	mygo.Theme.SetSource(mygo.ThemeSource(themeSettingValue(a.themeMode)))
-	if a.themeObserver != nil {
-		a.themeObserver(themeSettingValue(a.themeMode))
+	mygo.Theme.SetSource(mygo.ThemeSource(val))
+	if obs != nil {
+		obs(val)
 	}
+	if win != nil {
+		win.Invalidate()
+	}
+}
+
+// syncAllTerminalThemes propagates light/dark and accent theme changes to every
+// live embedded terminal (including hidden docks, inactive workspace tabs, and
+// terminals in the non-active workspace) with O(1) cost on steady-state frames.
+func (a *App) syncAllTerminalThemes(pal cds.Palette) {
+	if a.lastSyncedTermTheme.synced &&
+		a.lastSyncedTermTheme.dark == pal.Dark &&
+		a.lastSyncedTermTheme.bg == pal.SheetBg &&
+		a.lastSyncedTermTheme.brand == pal.Brand {
+		return
+	}
+	if a.bot.term != nil {
+		syncTerminalTheme(a.bot.term, pal, &a.bot.termTheme)
+	}
+	if a.code.term != nil {
+		syncTerminalTheme(a.code.term, pal, &a.code.termTheme)
+	}
+	for _, tabs := range a.code.termTabsByTask {
+		for _, tt := range tabs {
+			if tt != nil && tt.term != nil {
+				syncTerminalTheme(tt.term, pal, &tt.termTheme)
+			}
+		}
+	}
+	a.lastSyncedTermTheme = newTerminalThemeStamp(pal)
 }
 
 func parseThemeMode(raw any) int {
@@ -543,21 +756,132 @@ func themeSettingValue(mode int) string {
 }
 
 func (a *App) accentColorValue() ui.Color {
-	if a.accentColor.A == 0 {
+	a.mu.RLock()
+	col := a.accentColor
+	a.mu.RUnlock()
+	if col.A == 0 {
 		return cds.ClayEmphasized
 	}
-	return a.accentColor
+	return col
 }
 
 func (a *App) accentColorHex() string {
-	if a.accentHex != "" {
-		return a.accentHex
+	a.mu.RLock()
+	hex := a.accentHex
+	a.mu.RUnlock()
+	if hex != "" {
+		return hex
 	}
 	return cds.DefaultAccentHex
 }
 
+// saveSettingDebounced persists a setting through deps.SaveSetting, coalescing
+// bursts on a background debounce timer when a live window is attached so high-
+// frequency UI interactions (such as splitter drags) never block the UI thread.
+func (a *App) saveSettingDebounced(key string, value any) {
+	if a.deps.SaveSetting == nil {
+		return
+	}
+	a.settingMu.Lock()
+	delay := a.settingDebounceWindow
+	useAsync := a.hasAttachedWindow() || delay > 0
+	if !useAsync {
+		a.settingMu.Unlock()
+		_ = a.deps.SaveSetting(key, value)
+		return
+	}
+	if a.pendingSettings == nil {
+		a.pendingSettings = make(map[string]any)
+	}
+	a.pendingSettings[key] = value
+	if delay <= 0 {
+		delay = settingSaveDebounce
+	}
+	if a.settingTimer == nil {
+		a.settingTimer = time.AfterFunc(delay, a.FlushSettings)
+	} else {
+		a.settingTimer.Reset(delay)
+	}
+	a.settingMu.Unlock()
+}
+
+// FlushSettings synchronously flushes any pending debounced setting writes.
+// Called deterministically from App.Close so no settings are lost on exit.
+func (a *App) FlushSettings() {
+	a.settingWriteMu.Lock()
+	defer a.settingWriteMu.Unlock()
+
+	a.settingMu.Lock()
+	if a.settingTimer != nil {
+		a.settingTimer.Stop()
+		a.settingTimer = nil
+	}
+	if len(a.pendingSettings) == 0 {
+		a.settingMu.Unlock()
+		return
+	}
+	batch := a.pendingSettings
+	a.pendingSettings = nil
+	a.settingMu.Unlock()
+
+	saveFn := a.deps.SaveSetting
+	if saveFn == nil {
+		return
+	}
+	for k, v := range batch {
+		_ = saveFn(k, v)
+	}
+}
+
 func (a *App) resolvePalette(c *ui.Context) (cds.Palette, cds.Motion, bool) {
-	return cds.ResolveWithAccent(c, cds.ThemeMode(a.themeMode), a.accentColorValue())
+	pal, _, motion, dark := a.resolvePaletteAndTheme(c)
+	return pal, motion, dark
+}
+
+func (a *App) resolvePaletteAndTheme(c *ui.Context) (cds.Palette, *ui.Theme, cds.Motion, bool) {
+	a.mu.RLock()
+	mode := cds.ThemeMode(a.themeMode)
+	col := a.accentColor
+	hex := a.accentHex
+	if hex == "" {
+		hex = cds.DefaultAccentHex
+	}
+	dark := false
+	switch mode {
+	case cds.ThemeLight:
+		dark = false
+	case cds.ThemeDark:
+		dark = true
+	default:
+		if c != nil {
+			dark = c.Theme().Dark
+		}
+	}
+	if a.cachedThemeValid && a.cachedThemeDark == dark && a.cachedThemeAccent == hex && a.cachedUITheme != nil {
+		pal := a.cachedPalette
+		th := a.cachedUITheme
+		a.mu.RUnlock()
+		return pal, th, cds.EffectiveMotion(c), dark
+	}
+	a.mu.RUnlock()
+
+	if col.A == 0 {
+		col = cds.ClayEmphasized
+	}
+	pal := cds.LightPaletteWithAccent(col)
+	if dark {
+		pal = cds.DarkPaletteWithAccent(col)
+	}
+	th := cds.ThemeWithAccent(dark, col)
+
+	a.mu.Lock()
+	a.cachedThemeValid = true
+	a.cachedThemeDark = dark
+	a.cachedThemeAccent = hex
+	a.cachedPalette = pal
+	a.cachedUITheme = th
+	a.mu.Unlock()
+	return pal, th, cds.EffectiveMotion(c), dark
 }
 
 func (a *App) applyAccentHex(raw string, persist bool) error {
@@ -571,12 +895,19 @@ func (a *App) applyAccentHex(raw string, persist bool) error {
 			return err
 		}
 	}
+	a.mu.Lock()
 	a.accentColor = col
 	a.accentHex = norm
+	a.mu.Unlock()
 	return nil
 }
 
-func (a *App) chatWidthMode() cds.ChatWidth { return a.chatWidth }
+func (a *App) chatWidthMode() cds.ChatWidth {
+	a.mu.RLock()
+	w := a.chatWidth
+	a.mu.RUnlock()
+	return w
+}
 
 func (a *App) chatColumn(c *ui.Context, body func()) ui.Element {
 	return cds.ChatColumn(c, a.chatWidthMode(), body)
@@ -584,7 +915,7 @@ func (a *App) chatColumn(c *ui.Context, body func()) ui.Element {
 
 func (a *App) chatPadX(padX float32) float32 {
 	minPad := cds.Space6
-	if a.chatWidth == cds.ChatWidthWide {
+	if a.chatWidthMode() == cds.ChatWidthWide {
 		minPad = cds.Space8
 	}
 	if padX < minPad {
@@ -594,7 +925,9 @@ func (a *App) chatPadX(padX float32) float32 {
 }
 
 func (a *App) setChatWidth(width cds.ChatWidth) {
+	a.mu.Lock()
 	a.chatWidth = width
+	a.mu.Unlock()
 	if a.deps.SaveSetting != nil {
 		if err := a.deps.SaveSetting("chatWidth", width.String()); err != nil {
 			a.Notify("保存对话宽度失败")

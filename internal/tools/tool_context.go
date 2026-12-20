@@ -33,33 +33,45 @@ type TurnToolState struct {
 	RememberPermission  func(ToolApprovalPayload) error
 	PreparingPermission func()
 	failed              bool
+	generatedImages     int
 }
 
 // FileSnapshot is the pre-write content captured by a native session's tools.
 type FileSnapshot struct {
-	Path string `json:"path"`
+	Path    string `json:"path"`
 	Content string `json:"content"`
-	Exists bool `json:"exists"`
-	Binary bool `json:"binary,omitempty"`
+	Exists  bool   `json:"exists"`
+	Binary  bool   `json:"binary,omitempty"`
 }
 
 // FileSnapshots belongs to one native tool registry and is never persisted.
 type FileSnapshots struct {
-	mu sync.Mutex
+	mu    sync.Mutex
 	files map[string]FileSnapshot
 }
 
 func (s *FileSnapshots) Mutate(path, displayPath string, mutate func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.files[path]; ok { return mutate() }
+	if _, ok := s.files[path]; ok {
+		return mutate()
+	}
 	data, err := os.ReadFile(path)
 	exists := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) { return err }
-	if err := mutate(); err != nil { return err }
-	if s.files == nil { s.files = make(map[string]FileSnapshot) }
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := mutate(); err != nil {
+		return err
+	}
+	if s.files == nil {
+		s.files = make(map[string]FileSnapshot)
+	}
 	snapshot := FileSnapshot{Path: displayPath, Content: string(data), Exists: exists}
-	if !utf8.Valid(data) || bytes.ContainsRune(data, 0) { snapshot.Binary = true; snapshot.Content = base64.StdEncoding.EncodeToString(data) }
+	if !utf8.Valid(data) || bytes.ContainsRune(data, 0) {
+		snapshot.Binary = true
+		snapshot.Content = base64.StdEncoding.EncodeToString(data)
+	}
 	s.files[path] = snapshot
 	return nil
 }
@@ -68,7 +80,9 @@ func (s *FileSnapshots) List() []FileSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	result := make([]FileSnapshot, 0, len(s.files))
-	for _, snapshot := range s.files { result = append(result, snapshot) }
+	for _, snapshot := range s.files {
+		result = append(result, snapshot)
+	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Path < result[j].Path })
 	return result
 }
@@ -105,10 +119,11 @@ type TodoItem struct {
 }
 
 type ToolApprovalPayload struct {
-	Tool    string `json:"tool"`
-	Path    string `json:"path,omitempty"`
-	Command string `json:"command,omitempty"`
+	Tool        string `json:"tool"`
+	Path        string `json:"path,omitempty"`
+	Command     string `json:"command,omitempty"`
 	Destination string `json:"destination,omitempty"`
+	Recursive   bool   `json:"recursive,omitempty"`
 }
 
 func WithToolState(ctx context.Context, state *TurnToolState) context.Context {
@@ -128,7 +143,21 @@ func EmitWidget(ctx context.Context, ref events.WidgetRef) {
 }
 
 func (s *TurnToolState) ResetFailure() { s.mu.Lock(); s.failed = false; s.mu.Unlock() }
-func (s *TurnToolState) Failed() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.failed }
+func (s *TurnToolState) Failed() bool  { s.mu.RLock(); defer s.mu.RUnlock(); return s.failed }
+
+// RecordImageGeneration enforces a per-turn/session cap on paid image generation calls.
+func (s *TurnToolState) RecordImageGeneration(limit int) error {
+	if s == nil || limit <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generatedImages >= limit {
+		return errors.New("image generation limit reached for this turn")
+	}
+	s.generatedImages++
+	return nil
+}
 
 func (s *TurnToolState) SetApprovalCancel(cancel context.CancelCauseFunc) {
 	if s == nil {

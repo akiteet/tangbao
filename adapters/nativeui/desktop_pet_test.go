@@ -20,7 +20,7 @@ func assertFinitePoint(t *testing.T, label string, pt petPoint) {
 }
 
 func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
-	for _, st := range allBaoziStates {
+	for _, st := range allCompanionStates {
 		p0 := sampleDesktopPetPose(st, 0.25, false, 0)
 		p1 := sampleDesktopPetPose(st, 0.85, false, 0)
 		if p0 == p1 {
@@ -42,13 +42,13 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// NaN/Inf time inputs must safely produce finite poses.
-	nanPose := sampleDesktopPetPose(BaoziStateIdle, math.NaN(), false, 0)
+	nanPose := sampleDesktopPetPose(CompanionStateIdle, math.NaN(), false, 0)
 	assertFinitePoint(t, "nan-head", nanPose.head)
 
 	// Idle must be calm and grounded: ZERO vertical hop/lift and ZERO foot-tapping lift across a full 15s cycle.
 	for i := 0; i <= 150; i++ {
 		tSec := float64(i) * 0.1
-		p := sampleDesktopPetPose(BaoziStateIdle, tSec, false, 0)
+		p := sampleDesktopPetPose(CompanionStateIdle, tSec, false, 0)
 		if p.lift != 0 {
 			t.Fatalf("idle pose at t=%.1fs unexpectedly lifted off ground: lift=%v", tSec, p.lift)
 		}
@@ -58,8 +58,8 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// Natural blink triggers around t=4.21s and stays zero during rest (t=1.0s).
-	restIdle := sampleDesktopPetPose(BaoziStateIdle, 1.0, false, 0)
-	blinkIdle := sampleDesktopPetPose(BaoziStateIdle, 4.21, false, 0)
+	restIdle := sampleDesktopPetPose(CompanionStateIdle, 1.0, false, 0)
+	blinkIdle := sampleDesktopPetPose(CompanionStateIdle, 4.21, false, 0)
 	if restIdle.blink != 0 {
 		t.Fatalf("expected blink=0 during rest, got %v", restIdle.blink)
 	}
@@ -76,12 +76,12 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// Distinct state cues and poses.
-	idle := staticDesktopPetPose(BaoziStateIdle, false, 0)
-	work := sampleDesktopPetPose(BaoziStateWorking, 0.2, false, 0)
-	think := sampleDesktopPetPose(BaoziStateThinking, 0.2, false, 0)
-	search := sampleDesktopPetPose(BaoziStateSearching, 0.5, false, 0)
-	happyApex := sampleDesktopPetPose(BaoziStateHappy, 0.21, false, 0) // sin(2pi*1.2*0.21) ~ 1
-	sleep := sampleDesktopPetPose(BaoziStateSleeping, 0.5, false, 0)
+	idle := staticDesktopPetPose(CompanionStateIdle, false, 0)
+	work := sampleDesktopPetPose(CompanionStateWorking, 0.2, false, 0)
+	think := sampleDesktopPetPose(CompanionStateThinking, 0.2, false, 0)
+	search := sampleDesktopPetPose(CompanionStateSearching, 0.5, false, 0)
+	happyApex := sampleDesktopPetPose(CompanionStateHappy, 0.21, false, 0) // sin(2pi*1.2*0.21) ~ 1
+	sleep := sampleDesktopPetPose(CompanionStateSleeping, 0.5, false, 0)
 
 	if work.cue != petTap {
 		t.Fatalf("expected working pose to emit petTap cue, got %v", work.cue)
@@ -103,13 +103,13 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// Pending approval switches idle pet into attentive alert pose.
-	alert := sampleDesktopPetPose(BaoziStateIdle, 0.2, false, 2)
+	alert := sampleDesktopPetPose(CompanionStateIdle, 0.2, false, 2)
 	if !alert.alert || alert.cue != petWave {
 		t.Fatalf("expected pendingCount > 0 to set alert wave pose, got alert=%v cue=%v", alert.alert, alert.cue)
 	}
 
 	// Hover perks up the pet and triggers greeting wave.
-	hovered := sampleDesktopPetPose(BaoziStateIdle, 0.2, true, 0)
+	hovered := sampleDesktopPetPose(CompanionStateIdle, 0.2, true, 0)
 	if hovered.hip.y >= idle.hip.y {
 		t.Fatalf("expected hovered pet to stand perkier than idle: hovered=%v idle=%v", hovered.hip.y, idle.hip.y)
 	}
@@ -118,9 +118,9 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// Click squash-and-stretch responds immediately and settles after 0.35s.
-	noClick := composeDesktopPetPose(BaoziStateIdle, 1.0, false, 0, -1, true)
-	clicked := composeDesktopPetPose(BaoziStateIdle, 1.0, false, 0, 0.05, true)
-	settledClick := composeDesktopPetPose(BaoziStateIdle, 1.0, false, 0, 0.40, true)
+	noClick := composeDesktopPetPose(CompanionStateIdle, 1.0, false, 0, -1, true)
+	clicked := composeDesktopPetPose(CompanionStateIdle, 1.0, false, 0, 0.05, true)
+	settledClick := composeDesktopPetPose(CompanionStateIdle, 1.0, false, 0, 0.40, true)
 	if clicked.headSY == noClick.headSY {
 		t.Fatalf("expected click feedback to apply squash-and-stretch, got clicked=%v base=%v", clicked.headSY, noClick.headSY)
 	}
@@ -129,7 +129,7 @@ func TestDesktopPetPoseChoreographyAllStates(t *testing.T) {
 	}
 
 	// Static pose for ReduceMotion omits dynamic motion cues.
-	still := staticDesktopPetPose(BaoziStateWorking, false, 0)
+	still := staticDesktopPetPose(CompanionStateWorking, false, 0)
 	if still.cue != petNoCue {
 		t.Fatalf("expected static ReduceMotion pose to suppress motion cue, got %v", still.cue)
 	}
@@ -140,31 +140,31 @@ func TestDesktopPetDoneCelebrationSettlesToCalmIdle(t *testing.T) {
 	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	// Opening an already-completed historical conversation starts calmly in Idle (no endless bounce).
-	if got := state.resolveMascotState(BaoziStateDone, 0, 0, t0); got != BaoziStateIdle {
+	if got := state.resolveMascotState(CompanionStateDone, 0, 0, t0); got != CompanionStateIdle {
 		t.Fatalf("expected initial historical Done state to stay calm Idle, got %q", got)
 	}
 
 	// Active ADE work switches mascot to Working.
-	if got := state.resolveMascotState(BaoziStateIdle, 1, 0, t0.Add(time.Second)); got != BaoziStateWorking {
+	if got := state.resolveMascotState(CompanionStateIdle, 1, 0, t0.Add(time.Second)); got != CompanionStateWorking {
 		t.Fatalf("expected active ADE task to show Working, got %q", got)
 	}
 
 	// Pending approval overrides to Confused/alert.
-	if got := state.resolveMascotState(BaoziStateIdle, 1, 1, t0.Add(2*time.Second)); got != BaoziStateConfused {
+	if got := state.resolveMascotState(CompanionStateIdle, 1, 1, t0.Add(2*time.Second)); got != CompanionStateConfused {
 		t.Fatalf("expected pending approval to show Confused, got %q", got)
 	}
 
 	// When work finishes, mascot celebrates briefly (~3.5s) in Happy state...
 	finishAt := t0.Add(3 * time.Second)
-	if got := state.resolveMascotState(BaoziStateDone, 0, 0, finishAt); got != BaoziStateHappy {
+	if got := state.resolveMascotState(CompanionStateDone, 0, 0, finishAt); got != CompanionStateHappy {
 		t.Fatalf("expected brief Happy celebration right after completion, got %q", got)
 	}
-	if got := state.resolveMascotState(BaoziStateDone, 0, 0, finishAt.Add(2*time.Second)); got != BaoziStateHappy {
+	if got := state.resolveMascotState(CompanionStateDone, 0, 0, finishAt.Add(2*time.Second)); got != CompanionStateHappy {
 		t.Fatalf("expected Happy celebration still active at +2s, got %q", got)
 	}
 
 	// ...then automatically settles back into calm Idle after 3.5s!
-	if got := state.resolveMascotState(BaoziStateDone, 0, 0, finishAt.Add(3600*time.Millisecond)); got != BaoziStateIdle {
+	if got := state.resolveMascotState(CompanionStateDone, 0, 0, finishAt.Add(3600*time.Millisecond)); got != CompanionStateIdle {
 		t.Fatalf("expected mascot to settle back to calm Idle after celebration window, got %q", got)
 	}
 }
@@ -182,8 +182,8 @@ func TestDesktopPetRendersLightDarkAnimatedAndReduceMotion(t *testing.T) {
 			tt := ui.NewTester(func(c *ui.Context) {
 				ui.Box(c).Fill().Background(tc.pal.CanvasBg).Center().Children(func() {
 					btn := renderDesktopPetMascot(c, tc.pal, desktopPetOptions{
-						Avatar:       tangma.BaoziAvatar{Glyph: "bun", Color: "薄荷青"},
-						State:        BaoziStateWorking,
+						Avatar:       tangma.CompanionAvatar{Glyph: "bun", Color: "薄荷青"},
+						State:        CompanionStateWorking,
 						Slug:         "tangbao",
 						Name:         "糖包",
 						Label:        "测试桌宠",
@@ -244,7 +244,7 @@ func TestDesktopPetRendersLightDarkAnimatedAndReduceMotion(t *testing.T) {
 
 func TestADEWorkspaceHasNoDesktopPetAndSidebarFooterSettingsOnly(t *testing.T) {
 	dir := t.TempDir()
-	setupTestBotBaozi(t, dir)
+	setupTestBotCompanion(t, dir)
 	app, tt := newTestAppInDir(t, dir)
 	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
 	tt.Frame()

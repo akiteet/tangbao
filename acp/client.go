@@ -58,8 +58,9 @@ type pendingCall struct {
 }
 
 const (
-	notificationQueueLimit = 1024
-	stderrLimit            = 64 * 1024
+	notificationQueueLimit  = 1024
+	maxMergedTextChunkBytes = 256 * 1024
+	stderrLimit             = 64 * 1024
 	// Control requests and individual writes are bounded; prompts may stream indefinitely.
 	requestTimeout      = 30 * time.Second
 	writeTimeout        = 30 * time.Second
@@ -67,48 +68,49 @@ const (
 )
 
 type queuedNotification struct {
-	sequence uint64
+	sequence     uint64
 	notification Notification
-	sessionID string
-	kind string
-	toolCallID string
+	sessionID    string
+	kind         string
+	toolCallID   string
 }
 
 // Client communicates with an ACP adapter over its standard input and output.
 type Client struct {
-	appServerStdio bool
-	cmd        *exec.Cmd
-	tree       *processTreeHandle
-	stdin      io.WriteCloser
-	writeOnce  sync.Once
-	writeGate  chan struct{}
-	pendingMu  sync.Mutex
-	pending    map[string]pendingCall
-	seq        atomic.Uint64
-	notify     chan Notification
-	handlerMu  sync.RWMutex
-	handler    Handler
-	notificationHandler func(Notification)
-	notificationOnce sync.Once
-	notificationMu sync.Mutex
-	notificationQueue []queuedNotification
-	notificationHead int
-	notificationCount int
-	notificationSequence uint64
+	appServerStdio        bool
+	cmd                   *exec.Cmd
+	tree                  *processTreeHandle
+	stdin                 io.WriteCloser
+	writeOnce             sync.Once
+	writeGate             chan struct{}
+	pendingMu             sync.Mutex
+	pending               map[string]pendingCall
+	seq                   atomic.Uint64
+	notify                chan Notification
+	handlerMu             sync.RWMutex
+	handler               Handler
+	notificationHandler   func(Notification)
+	notificationOnce      sync.Once
+	notificationMu        sync.Mutex
+	notificationQueue     []queuedNotification
+	notificationHead      int
+	notificationCount     int
+	notificationSequence  uint64
 	notificationCompleted uint64
-	notificationProgress chan struct{}
-	notificationWake chan struct{}
-	notificationDone chan struct{}
-	droppedNotifications atomic.Uint64
-	requestsMu sync.Mutex
-	requests   map[string]map[uint64]context.CancelFunc
-	requestSeq atomic.Uint64
-	malformed  atomic.Int64
-	stderr     lockedBuffer
-	done       chan struct{}
-	closeOnce  sync.Once
-	failed     chan struct{}
-	failOnce   sync.Once
+	notificationProgress  chan struct{}
+	notificationWake      chan struct{}
+	notificationSpace     chan struct{}
+	notificationDone      chan struct{}
+	droppedNotifications  atomic.Uint64
+	requestsMu            sync.Mutex
+	requests              map[string]map[uint64]context.CancelFunc
+	requestSeq            atomic.Uint64
+	malformed             atomic.Int64
+	stderr                lockedBuffer
+	done                  chan struct{}
+	closeOnce             sync.Once
+	failed                chan struct{}
+	failOnce              sync.Once
 }
 
 func withoutNestedSessionEnv(environ []string) []string {
@@ -152,10 +154,11 @@ func newClient(command string, args []string, env []string, opts NewOptions) (*C
 	}
 	c := &Client{appServerStdio: opts.AppServerStdio, cmd: cmd, stdin: stdin, pending: make(map[string]pendingCall), requests: make(map[string]map[uint64]context.CancelFunc), notify: make(chan Notification, 64), done: make(chan struct{}), failed: make(chan struct{}), handler: opts.Handler, notificationHandler: opts.NotificationHandler}
 	cmd.Stderr = &c.stderr
-	if err := cmd.Start(); err != nil {
+	tree, err := startProcessTree(cmd)
+	if err != nil {
 		return nil, err
 	}
-	c.tree = attachProcessTree(cmd)
+	c.tree = tree
 	c.startNotifications()
 	go c.readLoop(stdout)
 	go func() {
@@ -178,7 +181,7 @@ type NewOptions struct {
 	// Handler and NotificationHandler are installed before the process starts.
 	// Notifications run serially, off the protocol reader. The callback must
 	// return to let its worker exit; Close cannot interrupt arbitrary user code.
-	Handler Handler
+	Handler             Handler
 	NotificationHandler func(Notification)
 }
 
@@ -222,7 +225,7 @@ func (w *lockedBuffer) String() string {
 	var text strings.Builder
 	text.Grow(w.size)
 	first := min(w.size, stderrLimit-w.head)
-	text.Write(w.data[w.head:w.head+first])
+	text.Write(w.data[w.head : w.head+first])
 	text.Write(w.data[:w.size-first])
 	return text.String()
 }
@@ -237,12 +240,18 @@ func (c *Client) DroppedNotifications() uint64 { return c.droppedNotifications.L
 // Done reports the channel closed when the adapter process has exited.
 func (c *Client) Done() <-chan struct{} { return c.done }
 func (c *Client) ProcessCount() int {
-	select { case <-c.done: return 0; default: return processTreeCount(c.cmd) }
+	select {
+	case <-c.done:
+		return 0
+	default:
+		return processTreeCount(c.cmd)
+	}
 }
+
 // Failed closes when the transport can no longer carry requests.
 func (c *Client) Failed() <-chan struct{} { return c.failed }
-func (c *Client) invalidate() { c.failOnce.Do(func() { close(c.failed) }) }
-func (c *Client) Stderr() string { return c.stderr.String() }
+func (c *Client) invalidate()             { c.failOnce.Do(func() { close(c.failed) }) }
+func (c *Client) Stderr() string          { return c.stderr.String() }
 func (c *Client) SetHandler(handler Handler) {
 	c.handlerMu.Lock()
 	c.handler = handler
@@ -254,6 +263,7 @@ func (c *Client) startNotifications() {
 	c.notificationOnce.Do(func() {
 		c.notificationQueue = make([]queuedNotification, notificationQueueLimit)
 		c.notificationWake = make(chan struct{}, 1)
+		c.notificationSpace = make(chan struct{}, 1)
 		c.notificationProgress = make(chan struct{})
 		c.notificationDone = make(chan struct{})
 		go c.notificationLoop()
@@ -293,7 +303,14 @@ func (c *Client) notificationLoop() {
 		c.notificationQueue[c.notificationHead] = queuedNotification{}
 		c.notificationHead = (c.notificationHead + 1) % notificationQueueLimit
 		c.notificationCount--
+		space := c.notificationSpace
 		c.notificationMu.Unlock()
+		if space != nil {
+			select {
+			case space <- struct{}{}:
+			default:
+			}
+		}
 		c.handlerMu.RLock()
 		handler := c.notificationHandler
 		c.handlerMu.RUnlock()
@@ -362,12 +379,13 @@ func (c *Client) waitPromptNotifications() error {
 }
 
 func (c *Client) enqueueNotification(notification Notification) bool {
+	c.startNotifications()
 	queued := queuedNotification{notification: notification}
 	if notification.Method == "session/update" {
 		var body struct {
 			SessionID string `json:"sessionId"`
-			Update struct {
-				Kind string `json:"sessionUpdate"`
+			Update    struct {
+				Kind       string `json:"sessionUpdate"`
 				ToolCallID string `json:"toolCallId"`
 			} `json:"update"`
 		}
@@ -378,59 +396,162 @@ func (c *Client) enqueueNotification(notification Notification) bool {
 		}
 	}
 	c.notificationMu.Lock()
-	defer c.notificationMu.Unlock()
-	select {
-	case <-c.failed:
-		return false
-	case <-c.done:
-		return false
-	default:
-	}
-	if c.notificationCount == notificationQueueLimit {
-		if queued.kind == "agent_message_chunk" {
-			c.droppedNotifications.Add(1)
-			return true
+	for {
+		select {
+		case <-c.failed:
+			c.notificationMu.Unlock()
+			return false
+		case <-c.done:
+			c.notificationMu.Unlock()
+			return false
+		default:
 		}
-		// Only merge adjacent patches: moving an update past another event
-		// would reorder that session's tool state and visible output.
-		tail := (c.notificationHead + c.notificationCount - 1) % notificationQueueLimit
-		if mergeToolNotification(&c.notificationQueue[tail], queued) {
-			c.notificationSequence++
-			c.notificationQueue[tail].sequence = c.notificationSequence
-			return true
-		}
-		// Reserve space for control/tool events by evicting a text chunk.
-		removed := false
-		for i := 0; i < c.notificationCount; i++ {
-			index := (c.notificationHead + i) % notificationQueueLimit
-			if c.notificationQueue[index].kind != "agent_message_chunk" {
+		if c.notificationCount == notificationQueueLimit {
+			// Coalesce adjacent same-session text chunks or tool patches without
+			// reordering across other events or dropping any characters.
+			tail := (c.notificationHead + c.notificationCount - 1) % notificationQueueLimit
+			if mergeTextNotification(&c.notificationQueue[tail], queued, maxMergedTextChunkBytes) ||
+				mergeToolNotification(&c.notificationQueue[tail], queued) {
+				c.notificationSequence++
+				c.notificationQueue[tail].sequence = c.notificationSequence
+				c.notificationMu.Unlock()
+				select {
+				case c.notificationWake <- struct{}{}:
+				default:
+				}
+				return true
+			}
+			// Compact adjacent coalesceable updates already in the queue to free
+			// slots losslessly before applying backpressure.
+			if !c.compactNotificationQueueLocked() {
+				space := c.notificationSpace
+				c.notificationMu.Unlock()
+				select {
+				case <-space:
+				case <-c.failed:
+					return false
+				case <-c.done:
+					return false
+				}
+				c.notificationMu.Lock()
 				continue
 			}
-			for j := i; j < c.notificationCount-1; j++ {
-				c.notificationQueue[(c.notificationHead+j)%notificationQueueLimit] = c.notificationQueue[(c.notificationHead+j+1)%notificationQueueLimit]
-			}
-			c.notificationCount--
-			c.droppedNotifications.Add(1)
-			removed = true
-			break
 		}
-		if !removed {
-			// A finite queue cannot retain unbounded distinct tool events while
-			// its consumer is stuck. Fail visibly rather than silently lose state.
-			_, _ = c.stderr.Write([]byte("\nACP notification queue overflow: non-droppable update\n"))
-			c.invalidate()
-			return false
+		c.notificationSequence++
+		queued.sequence = c.notificationSequence
+		tail := (c.notificationHead + c.notificationCount) % notificationQueueLimit
+		c.notificationQueue[tail] = queued
+		c.notificationCount++
+		c.notificationMu.Unlock()
+		select {
+		case c.notificationWake <- struct{}{}:
+		default:
+		}
+		return true
+	}
+}
+
+func (c *Client) compactNotificationQueueLocked() bool {
+	if c.notificationCount < 2 {
+		return false
+	}
+	write := 0
+	mergedAny := false
+	for read := 1; read < c.notificationCount; read++ {
+		dstIdx := (c.notificationHead + write) % notificationQueueLimit
+		srcIdx := (c.notificationHead + read) % notificationQueueLimit
+		if mergeTextNotification(&c.notificationQueue[dstIdx], c.notificationQueue[srcIdx], maxMergedTextChunkBytes) ||
+			mergeToolNotification(&c.notificationQueue[dstIdx], c.notificationQueue[srcIdx]) {
+			c.notificationQueue[dstIdx].sequence = c.notificationQueue[srcIdx].sequence
+			mergedAny = true
+			continue
+		}
+		write++
+		if write != read {
+			nextDst := (c.notificationHead + write) % notificationQueueLimit
+			c.notificationQueue[nextDst] = c.notificationQueue[srcIdx]
 		}
 	}
-	c.notificationSequence++
-	queued.sequence = c.notificationSequence
-	tail := (c.notificationHead + c.notificationCount) % notificationQueueLimit
-	c.notificationQueue[tail] = queued
-	c.notificationCount++
-	select {
-	case c.notificationWake <- struct{}{}:
-	default:
+	if !mergedAny {
+		return false
 	}
+	newCount := write + 1
+	for i := newCount; i < c.notificationCount; i++ {
+		c.notificationQueue[(c.notificationHead+i)%notificationQueueLimit] = queuedNotification{}
+	}
+	c.notificationCount = newCount
+	return true
+}
+
+func isTextChunkKind(kind string) bool {
+	return kind == "agent_message_chunk" || kind == "agent_thought_chunk" || kind == "user_message_chunk"
+}
+
+func extractChunkText(update map[string]json.RawMessage) (string, bool, map[string]json.RawMessage, bool) {
+	if rawContent, exists := update["content"]; exists {
+		var content map[string]json.RawMessage
+		if json.Unmarshal(rawContent, &content) != nil {
+			return "", false, nil, false
+		}
+		var typ, text string
+		if json.Unmarshal(content["type"], &typ) != nil || typ != "text" {
+			return "", false, nil, false
+		}
+		if json.Unmarshal(content["text"], &text) != nil {
+			return "", false, nil, false
+		}
+		return text, true, content, true
+	}
+	if rawText, exists := update["text"]; exists {
+		var text string
+		if json.Unmarshal(rawText, &text) != nil {
+			return "", false, nil, false
+		}
+		return text, false, nil, true
+	}
+	return "", false, nil, false
+}
+
+func mergeTextNotification(previous *queuedNotification, next queuedNotification, maxBytes int) bool {
+	if previous.notification.Method != "session/update" || next.notification.Method != "session/update" ||
+		!isTextChunkKind(next.kind) || previous.kind != next.kind || previous.sessionID != next.sessionID {
+		return false
+	}
+	var prevParams, nextParams map[string]json.RawMessage
+	var prevUpdate, nextUpdate map[string]json.RawMessage
+	if json.Unmarshal(previous.notification.Params, &prevParams) != nil ||
+		json.Unmarshal(next.notification.Params, &nextParams) != nil ||
+		json.Unmarshal(prevParams["update"], &prevUpdate) != nil ||
+		json.Unmarshal(nextParams["update"], &nextUpdate) != nil {
+		return false
+	}
+	var prevMsgID, nextMsgID string
+	_ = json.Unmarshal(prevUpdate["messageId"], &prevMsgID)
+	_ = json.Unmarshal(nextUpdate["messageId"], &nextMsgID)
+	if prevMsgID != nextMsgID {
+		return false
+	}
+	prevText, prevHasContent, prevContent, ok1 := extractChunkText(prevUpdate)
+	nextText, _, _, ok2 := extractChunkText(nextUpdate)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if maxBytes > 0 && len(prevText)+len(nextText) > maxBytes {
+		return false
+	}
+	combined := prevText + nextText
+	if prevHasContent {
+		prevContent["text"], _ = json.Marshal(combined)
+		prevUpdate["content"], _ = json.Marshal(prevContent)
+	} else {
+		prevUpdate["text"], _ = json.Marshal(combined)
+	}
+	prevParams["update"], _ = json.Marshal(prevUpdate)
+	merged, err := json.Marshal(prevParams)
+	if err != nil {
+		return false
+	}
+	previous.notification.Params = merged
 	return true
 }
 
@@ -591,7 +712,9 @@ func (c *Client) handleRequest(ctx context.Context, cancel context.CancelFunc, s
 func (c *Client) write(ctx context.Context, value any) error {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	if err := ctx.Err(); err != nil { return err }
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -617,8 +740,12 @@ func (c *Client) write(ctx context.Context, value any) error {
 	result := make(chan error, 1)
 	go func() {
 		n, err := c.stdin.Write(data)
-		if err == nil && n != len(data) { err = io.ErrShortWrite }
-		if err != nil { c.invalidate() }
+		if err == nil && n != len(data) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			c.invalidate()
+		}
 		<-c.writeGate
 		result <- err
 	}()
@@ -643,7 +770,9 @@ func (c *Client) request(ctx context.Context, method string, params any, result 
 		ctx, cancel = context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
 	}
-	if err := ctx.Err(); err != nil { return err }
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	id := fmt.Sprint(c.seq.Add(1))
 	idJSON, _ := json.Marshal(id)
 	p := &pendingCall{result: make(chan Message, 1)}
@@ -782,11 +911,14 @@ func (c *Client) Cancel(ctx context.Context, sessionID string) error {
 	c.cancelRequests(sessionID)
 	return c.write(ctx, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": sessionID}})
 }
+
 // CloseSession cancels a session without terminating the shared adapter.
 // ACP does not define a general session disposal method, so the caller must
 // also release its local session mapping.
 func (c *Client) CloseSession(sessionID string) error {
-	if sessionID == "" { return nil }
+	if sessionID == "" {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), closeSessionTimeout)
 	defer cancel()
 	return c.Cancel(ctx, sessionID)

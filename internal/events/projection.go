@@ -102,7 +102,7 @@ func (s TaskSnapshot) Route(event Event) Event {
 	event.SessionID = s.TabID
 	if event.SessionKind == "" { event.SessionKind = SessionKindMain }
 	if event.Lane == "" { event.Lane = LaneDeep }
-	if event.BaoziID == "" { event.BaoziID = s.EngineID() }
+	if event.CompanionID == "" { event.CompanionID = s.EngineID() }
 	if event.RunID == "" { event.RunID = s.runID }
 	if event.RunID == "" { event.RunID = "session-" + strconv.FormatUint(s.StreamID, 10) }
 	return event

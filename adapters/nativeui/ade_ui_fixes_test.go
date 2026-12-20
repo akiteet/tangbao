@@ -19,6 +19,7 @@ import (
 	"tangbao/internal/approval"
 	"tangbao/internal/codedb"
 	"tangbao/internal/events"
+	"tangbao/internal/git"
 )
 
 // TestADEUIACPHelper is a subprocess ACP agent used by ADE UI tests to verify
@@ -480,5 +481,360 @@ func TestADESlashCompletionSetsCaretToEnd(t *testing.T) {
 				t.Fatalf("draft after typing = %q, want %q (caret was not at end)", sess.draft, "/review auth.go")
 			}
 		})
+	}
+}
+
+func TestADEHideSingleMainDirHeaderAndFilterTerminalRawPaths(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	projDir := filepath.Join(t.TempDir(), "DemoProj")
+	_ = os.MkdirAll(projDir, 0o755)
+	app.code.projects = []ProjectInfo{{Path: projDir, Name: "DemoProj"}}
+	app.code.activeProject = projDir
+
+	mainTask := codeTask{
+		ID:              "ws-single-main",
+		Title:           "主工作区",
+		ProjectPath:     projDir,
+		WorkspaceCwd:    projDir,
+		WorkspaceKind:   codedb.WorkspaceKindMainDir,
+		GitBranch:       "main",
+		EngineID:        "codex",
+		TabID:           "sess-1",
+		ActiveSessionID: "sess-1",
+		Sessions: []codedb.TaskSession{
+			{ID: "sess-1", TaskID: "ws-single-main", Title: "主对话", EngineID: "codex", Kind: codedb.ChatTab},
+		},
+	}
+	rawPathTitle := `C:\Program Files\WindowsApps\Microsoft.PowerShell_7.4.6.0_x64__8wekyb3d8bbwe\pwsh.exe`
+	shellTab := &codeWorkspaceTermTab{
+		ID:        "term-shell-1",
+		Title:     "本地终端",
+		liveTitle: rawPathTitle,
+		Dir:       projDir,
+		Kind:      codedb.ShellTab,
+		state:     codeTermReady,
+	}
+	app.code.tasks = []codeTask{mainTask}
+	app.code.activeTaskID = mainTask.ID
+	app.code.termTabsByTask[mainTask.ID] = []*codeWorkspaceTermTab{shellTab}
+
+	// 1. Single MainDir workspace on default branch omits redundant "主目录" header in sidebar,
+	//    and filters WindowsApps raw exe path from both sidebar and workspace tab bar.
+	sideView := ui.NewTester(func(c *ui.Context) {
+		ui.Box(c).Size(280, 720).Children(func() {
+			app.codeSidebar(c)
+		})
+	}, 300, 720)
+	sideView.Frame()
+	if _, ok := sideView.Find("工作区 主目录"); ok {
+		t.Fatalf("single MainDir workspace on default branch must hide redundant 主目录 header; texts=%v", sideView.Texts())
+	}
+	has(t, sideView, "主对话")
+	if _, ok := sideView.Find("本地终端"); ok {
+		t.Fatalf("left sidebar must list AI sessions only and hide plain Shell tabs; texts=%v", sideView.Texts())
+	}
+	for _, txt := range sideView.Texts() {
+		if strings.Contains(txt, "WindowsApps") || strings.Contains(txt, "pwsh.exe") {
+			t.Fatalf("sidebar leaked raw terminal exe path %q", txt)
+		}
+	}
+
+	tabView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.reconcilePaneTree(&app.code.tasks[0])
+		leaves := collectPaneLeaves(app.code.tasks[0].paneRoot)
+		app.renderWorkspacePaneTabBar(c, pal, &app.code.tasks[0], leaves[0], false, true)
+	}, 960, 120)
+	tabView.Frame()
+	has(t, tabView, "本地终端")
+	for _, txt := range tabView.Texts() {
+		if strings.Contains(txt, "WindowsApps") || strings.Contains(txt, "pwsh.exe") {
+			t.Fatalf("tab bar leaked raw terminal exe path %q", txt)
+		}
+	}
+
+	// 2. Non-default branch on single MainDir keeps its workspace header visible.
+	app.code.tasks[0].GitBranch = "feat/hotfix"
+	sideView.Frame()
+	findRect(t, sideView, "工作区 主目录 · feat/hotfix")
+
+	// 3. Single ManagedWorktree workspace keeps its branch header visible.
+	app.code.tasks[0].WorkspaceKind = codedb.WorkspaceKindManagedWorktree
+	app.code.tasks[0].GitBranch = "feat/wt"
+	sideView.Frame()
+	findRect(t, sideView, "工作区 feat/wt")
+
+	// 4. Shared terminalDisplayTitle normalization & restoreTerminalTab fallback.
+	if got := terminalDisplayTitle(&codeWorkspaceTermTab{
+		Title:     "本地终端",
+		liveTitle: `Administrator: C:\WINDOWS\system32\cmd.exe`,
+		Kind:      codedb.ShellTab,
+	}); got != "本地终端" {
+		t.Fatalf("cmd.exe liveTitle should normalize to 本地终端, got %q", got)
+	}
+	if got := terminalDisplayTitle(&codeWorkspaceTermTab{
+		Title:     "本地终端",
+		liveTitle: "/usr/bin/zsh",
+		Kind:      codedb.ShellTab,
+	}); got != "本地终端" {
+		t.Fatalf("/usr/bin/zsh liveTitle should normalize to 本地终端, got %q", got)
+	}
+	if got := terminalDisplayTitle(&codeWorkspaceTermTab{
+		Title:     "本地终端",
+		liveTitle: "npm test",
+		Kind:      codedb.ShellTab,
+	}); got != "npm test" {
+		t.Fatalf("clean short OSC title should surface as npm test, got %q", got)
+	}
+	if got := terminalDisplayTitle(&codeWorkspaceTermTab{
+		Title:     "构建日志",
+		liveTitle: "npm test",
+		Kind:      codedb.ShellTab,
+	}); got != "构建日志" {
+		t.Fatalf("user-renamed terminal title must be preserved, got %q", got)
+	}
+
+	restoredDefault := app.restoreTerminalTab(&app.code.tasks[0], codedb.TaskSession{
+		ID:     "restored-shell-empty",
+		TaskID: mainTask.ID,
+		Kind:   codedb.ShellTab,
+	})
+	if restoredDefault.Title != "本地终端" {
+		t.Fatalf("restored empty ShellTab title = %q, want 本地终端", restoredDefault.Title)
+	}
+	restoredPwsh := app.restoreTerminalTab(&app.code.tasks[0], codedb.TaskSession{
+		ID:       "restored-shell-pwsh",
+		TaskID:   mainTask.ID,
+		Kind:     codedb.ShellTab,
+		EngineID: "pwsh",
+	})
+	if restoredPwsh.Title != "PowerShell 7" {
+		t.Fatalf("restored pwsh ShellTab title = %q, want PowerShell 7", restoredPwsh.Title)
+	}
+}
+
+func TestADEUnifiedLauncherStableHeightAndShortPaths(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+
+	projRoot := filepath.Join(t.TempDir(), "deep", "nested", "workspace", "TangbaoRepo")
+	wtPath := filepath.Join(t.TempDir(), "deep", "worktrees", "feat-auth")
+	_ = os.MkdirAll(projRoot, 0o755)
+	_ = os.MkdirAll(wtPath, 0o755)
+
+	// Configure engines with 0, 2, and 12 models + ChatUIBlockedReason engine.
+	var twelveModels []events.ACPModel
+	for i := 1; i <= 12; i++ {
+		twelveModels = append(twelveModels, events.ACPModel{
+			ModelID: fmt.Sprintf("model-%02d", i),
+			Name:    fmt.Sprintf("Model %02d", i),
+		})
+	}
+	app.code.engines = []acphost.EngineInfo{
+		{ID: "empty-eng", Label: "EmptyEngine", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+		{ID: "small-eng", Label: "SmallEngine", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+		{ID: "large-eng", Label: "LargeEngine", Kind: "acp", Available: true, SupportsACP: true, SupportsTUI: true},
+		{ID: "qodercn", Label: "QoderCN", Kind: "acp", Available: true, SupportsACP: false, SupportsTUI: true},
+	}
+	app.code.capabilities.entries = map[string]*codeCapabilityEntry{
+		"small-eng\x00acp": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: []events.ACPModel{
+						{ModelID: "sm-1", Name: "Small 1"},
+						{ModelID: "sm-2", Name: "Small 2"},
+					},
+					Options: []events.ACPConfigOption{{
+						ID:       "thought_level",
+						Category: "thought_level",
+						Type:     "select",
+						Options:  []byte(`[{"value":"low","name":"Low"},{"value":"high","name":"High"}]`),
+					}},
+				},
+			},
+		},
+		"large-eng\x00acp": {
+			latest: &codeCapabilityResult{
+				choices: acphost.CapabilityChoices{
+					Models: twelveModels,
+					Options: []events.ACPConfigOption{{
+						ID:       "thought_level",
+						Category: "thought_level",
+						Type:     "select",
+						Options:  []byte(`[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"max","name":"Max"}]`),
+					}},
+				},
+			},
+		},
+	}
+
+	task := codeTask{
+		ID:            "ws-height-test",
+		Title:         "HeightWS",
+		ProjectPath:   projRoot,
+		WorkspaceCwd:  projRoot,
+		WorkspaceKind: codedb.WorkspaceKindMainDir,
+		EngineID:      "empty-eng",
+	}
+	app.code.tasks = []codeTask{task}
+	app.code.activeTaskID = task.ID
+	app.code.activeProject = projRoot
+
+	// 1. Tab launcher height stays locked across 0 / 2 / 12 models and ChatUIBlockedReason.
+	app.openLauncherForPane(&app.code.tasks[0], "")
+	tabModalView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.renderTabLauncherModal(c, pal)
+	}, 1280, 800)
+
+	var baseLauncherRect, baseBtnRect ui.Rect
+	for i, engID := range []string{"empty-eng", "small-eng", "large-eng", "qodercn"} {
+		app.code.launchForm.engine = engID
+		tabModalView.Frame()
+		rect := findRect(t, tabModalView, "新建会话启动器")
+		btn := findRect(t, tabModalView, "启动终端")
+		if i == 0 {
+			baseLauncherRect = rect
+			baseBtnRect = btn
+		} else {
+			if d := rect.H - baseLauncherRect.H; d < -0.5 || d > 0.5 {
+				t.Fatalf("tab launcher height jumped for %s: got %.1f, want %.1f", engID, rect.H, baseLauncherRect.H)
+			}
+			if d := rect.Y - baseLauncherRect.Y; d < -0.5 || d > 0.5 {
+				t.Fatalf("tab launcher Y jumped for %s: got %.1f, want %.1f", engID, rect.Y, baseLauncherRect.Y)
+			}
+			if d := btn.Y - baseBtnRect.Y; d < -0.5 || d > 0.5 {
+				t.Fatalf("launch button Y jumped for %s: got %.1f, want %.1f", engID, btn.Y, baseBtnRect.Y)
+			}
+		}
+	}
+	app.closeTabLauncher()
+
+	// 2. Task modal height stays locked across worktree modes (主目录 / 独立 Worktree / 已有 Worktree) and engines.
+	app.code.taskModal = codeTaskModalState{
+		open:             true,
+		projectPath:      projRoot,
+		workspaceMode:    codedb.WorkspaceKindMainDir,
+		startCommit:      "HEAD",
+		adoptedPath:      wtPath,
+		isGitRepo:        true,
+		worktreesChecked: true,
+		worktrees: []git.WorktreeInfo{
+			{Path: projRoot, Branch: "main", IsMain: true},
+			{Path: wtPath, Branch: "feat/auth"},
+		},
+		form: tabLaunchForm{engine: "empty-eng"},
+	}
+	taskModalView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.renderCodeTaskModal(c, pal)
+	}, 1280, 800)
+
+	var wsBaseRect ui.Rect
+	modes := []codedb.WorkspaceKind{
+		codedb.WorkspaceKindMainDir,
+		codedb.WorkspaceKindManagedWorktree,
+		codedb.WorkspaceKindAdoptedWorktree,
+	}
+	for mi, mode := range modes {
+		for ei, engID := range []string{"empty-eng", "large-eng", "qodercn"} {
+			app.code.taskModal.workspaceMode = mode
+			app.code.taskModal.form.engine = engID
+			taskModalView.Frame()
+			rect := findRect(t, taskModalView, "新建会话启动器")
+			if mi == 0 && ei == 0 {
+				wsBaseRect = rect
+			} else {
+				if d := rect.H - wsBaseRect.H; d < -0.5 || d > 0.5 {
+					t.Fatalf("task modal launcher H jumped (%s/%s): got %.1f, want %.1f", mode, engID, rect.H, wsBaseRect.H)
+				}
+				if d := rect.Y - wsBaseRect.Y; d < -0.5 || d > 0.5 {
+					t.Fatalf("task modal launcher Y jumped (%s/%s): got %.1f, want %.1f", mode, engID, rect.Y, wsBaseRect.Y)
+				}
+			}
+			if mode == codedb.WorkspaceKindAdoptedWorktree {
+				has(t, taskModalView, "feat/auth · worktrees/feat-auth")
+				if taskModalView.HasText(wtPath) {
+					t.Fatalf("adopted worktree picker leaked full raw path %q; texts=%v", wtPath, taskModalView.Texts())
+				}
+			}
+		}
+	}
+
+	// 3. Empty-state recent projects uses shortDisplayPath instead of overflowing full raw path.
+	app.code.activeProject = ""
+	app.code.activeTaskID = ""
+	app.code.tasks = nil
+	app.code.projectRecords = []codedb.Project{{
+		ID:       "proj-recent-1",
+		Name:     "TangbaoRepo",
+		RootPath: projRoot,
+	}}
+	chatEmptyView := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.codeConversationPaneForSession(c, pal, nil, nil, true)
+	}, 960, 480)
+	chatEmptyView.Frame()
+	has(t, chatEmptyView, "TangbaoRepo · workspace/TangbaoRepo")
+	if chatEmptyView.HasText(projRoot) {
+		t.Fatalf("recent projects leaked raw full path %q; texts=%v", projRoot, chatEmptyView.Texts())
+	}
+}
+
+func TestADECompactInsetTabBarMetrics(t *testing.T) {
+	app, _ := newTestApp(t)
+	app.initCodeMaps()
+	app.code.initOnce.Do(func() {})
+	app.code.engines = []acphost.EngineInfo{
+		{ID: "codex", Label: "Codex", Kind: "acp", Available: true},
+		{ID: "claude-code", Label: "Claude Code", Kind: "acp", Available: true},
+		{ID: "long-eng", Label: "Very Long Custom Engine Name", Kind: "acp", Available: true},
+	}
+	task := codeTask{
+		ID:              "ws-tab-metrics",
+		ProjectPath:     t.TempDir(),
+		WorkspaceKind:   codedb.WorkspaceKindPlainDir,
+		TabID:           "s1",
+		ActiveSessionID: "s1",
+		Sessions: []codedb.TaskSession{
+			{ID: "s1", TaskID: "ws-tab-metrics", EngineID: "codex"},
+			{ID: "s2", TaskID: "ws-tab-metrics", EngineID: "claude-code"},
+			{ID: "s3", TaskID: "ws-tab-metrics", EngineID: "long-eng"},
+		},
+	}
+	app.code.tasks = []codeTask{task}
+	app.code.activeTaskID = task.ID
+	app.reconcilePaneTree(&app.code.tasks[0])
+	leaves := collectPaneLeaves(app.code.tasks[0].paneRoot)
+
+	view := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
+		app.renderWorkspacePaneTabBar(c, pal, &app.code.tasks[0], leaves[0], false, true)
+	}, 1200, 120)
+	view.Frame()
+
+	bar := findRect(t, view, "工作区标签栏")
+	if bar.H != cds.WorkspaceTabHeight {
+		t.Fatalf("tab bar height = %.1f, want cds.WorkspaceTabHeight (%.1f)", bar.H, cds.WorkspaceTabHeight)
+	}
+	shortTab := findRect(t, view, "标签：Codex")
+	shortClose := findRect(t, view, "关闭 Codex")
+	longTab := findRect(t, view, "标签：Very Long Custom Engine Name")
+	longClose := findRect(t, view, "关闭 Very Long Custom Engine Name")
+	for _, pair := range [][2]ui.Rect{{shortTab, shortClose}, {longTab, longClose}} {
+		btnR, closeR := pair[0], pair[1]
+		chipW := (closeR.X + closeR.W - btnR.X) + 18
+		if btnR.H < 24 || btnR.H > 26 {
+			t.Fatalf("inset tab chip height = %.1f, want [24, 26]", btnR.H)
+		}
+		if chipW < 95 || chipW > 169 {
+			t.Fatalf("inset tab chip width = %.1f outside [96, 168] (btn=%+v close=%+v)", chipW, btnR, closeR)
+		}
+	}
+	if longTab.W <= shortTab.W+10 {
+		t.Fatalf("expected adaptive long tab (%.1f) wider than short tab (%.1f)", longTab.W, shortTab.W)
 	}
 }

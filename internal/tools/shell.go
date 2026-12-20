@@ -12,15 +12,24 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"tangbao/internal/terminal"
+	"time"
 )
 
-var resolveTerminalShell = terminal.ResolveShell
+var resolveTerminalShell = terminal.ResolveAgentShell
 var bashBackgroundAfter = 15 * time.Second
+
 const maxOneShotOutput = terminal.MaxOneShotOutput
 
-func init() { cleanOldBashLogs() }
+var cleanBashLogsOnce = new(sync.Once)
+
+func bashShellArgs(shell, command string) []string {
+	spec := terminal.ShellSpecForPath(shell)
+	if args, err := terminal.BuildAgentCommandArgs(spec, command, true); err == nil {
+		return args
+	}
+	return []string{"-c", command}
+}
 
 func cleanOldBashLogs() {
 	paths, _ := filepath.Glob(filepath.Join(os.TempDir(), "tangma-bash-*.log"))
@@ -39,7 +48,12 @@ func removeBashOutputAfterTTL(output *bashOutput) {
 // bashTool runs a bounded, cancellable shell command without a terminal session.
 type bashTool struct{ goToolRoot }
 
-func (t bashTool) Close() error { if t.commands != nil { return t.commands.Close() }; return nil }
+func (t bashTool) Close() error {
+	if t.commands != nil {
+		return t.commands.Close()
+	}
+	return nil
+}
 
 func (bashTool) Name() string { return "bash" }
 func (bashTool) Description() string {
@@ -72,27 +86,56 @@ func (t bashTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{Tool: "bash", Command: req.Command})); !ok {
 		return msg, err
 	}
+	cleanBashLogsOnce.Do(func() { cleanOldBashLogs() })
 	release, err := t.workspace.Writes.acquire(ctx, t.root)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	var releaseSync sync.Once
 	releaseOnce := func() { releaseSync.Do(func() { release() }) }
 	transferred := false
 	defer func() {
-		if !transferred { releaseOnce() }
+		if !transferred {
+			releaseOnce()
+		}
 	}()
-	resolveShell := t.shell
-	if resolveShell == nil { resolveShell = resolveTerminalShell }
-	shell, _, err := resolveShell()
-	if err != nil {
-		return "", err
+	var spec terminal.ShellSpec
+	if t.shell == nil {
+		spec, err = terminal.ResolveAgentToolShell(terminal.DefaultShellPreference())
+		if err != nil {
+			return "", err
+		}
+	} else {
+		var shellPath string
+		var shellArgs []string
+		shellPath, shellArgs, err = t.shell()
+		if err != nil {
+			return "", err
+		}
+		spec = terminal.ShellSpecForPath(shellPath)
+		if len(shellArgs) > 0 {
+			spec.Args = shellArgs
+		}
 	}
-	args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "& { " + req.Command + " }; if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"}
-	if strings.EqualFold(filepath.Base(shell), "cmd.exe") {
-		args = []string{"/Q", "/C", req.Command}
+	shell := spec.Path
+	args, argErr := terminal.BuildAgentCommandArgs(spec, req.Command, true)
+	if argErr != nil {
+		// Safety net: if an injected/custom shell has an unrecognized dialect,
+		// fall back to a verified system shell rather than breaking agent tools.
+		if fbSpec, fbErr := terminal.ResolveAgentToolShell(""); fbErr == nil {
+			spec = fbSpec
+			shell = fbSpec.Path
+			args, _ = terminal.BuildAgentCommandArgs(fbSpec, req.Command, true)
+		} else {
+			args = bashShellArgs(shell, req.Command)
+		}
 	}
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	cmd := exec.CommandContext(runCtx, shell, args...)
 	cmd.Dir = t.root
+	if terminal.NeedsChereInvoking(spec) {
+		cmd.Env = append(os.Environ(), "CHERE_INVOKING=1")
+	}
 	cmd.Stdin = strings.NewReader("")
 	configureBashCommand(cmd)
 	cmd.Cancel = func() error { return killBashTree(cmd) }
@@ -111,10 +154,18 @@ func (t bashTool) Run(ctx context.Context, input json.RawMessage) (string, error
 	commands := t.commands
 	if commands != nil {
 		commands.mu.Lock()
-		if commands.closed { commands.mu.Unlock(); cancel(); file.Close(); os.Remove(file.Name()); return "", errors.New("bash registry closed") }
+		if commands.closed {
+			commands.mu.Unlock()
+			cancel()
+			file.Close()
+			os.Remove(file.Name())
+			return "", errors.New("bash registry closed")
+		}
 	}
 	if err := cmd.Start(); err != nil {
-		if commands != nil { commands.mu.Unlock() }
+		if commands != nil {
+			commands.mu.Unlock()
+		}
 		cancel()
 		file.Close()
 		os.Remove(file.Name())
@@ -170,37 +221,51 @@ func (t bashTool) Run(ctx context.Context, input json.RawMessage) (string, error
 		t.commands.expire(id, process)
 		return "已取消，输出如下：\n" + output.String(), ctx.Err()
 	case <-timer.C:
-		releaseOnce()
 		if t.commands == nil {
 			cancel()
 			<-process.done
+			releaseOnce()
 			removeBashOutputAfterTTL(output)
 			return output.String(), errors.New("background command registry unavailable")
 		}
+		// Release the foreground mutation lock once a command detaches to the
+		// background so subsequent write/edit/bash calls do not deadlock for up to
+		// 600s while a dev server or watcher runs. bash_output/bash_kill do not
+		// acquire WorkspaceWrites.
+		releaseOnce()
 		t.commands.expire(id, process)
 		return fmt.Sprintf("命令仍在后台运行，ID=%s，当前输出：\n%s", id, output.String()), nil
 	}
 }
 
 type bashCommands struct {
-	mu    sync.Mutex
-	next  uint64
-	items map[string]*bashProcess
-	closed bool
+	mu        sync.Mutex
+	next      uint64
+	items     map[string]*bashProcess
+	closed    bool
 	closeDone chan struct{}
-	closeErr error
+	closeErr  error
 }
 
 // Close prevents admission, terminates every tracked command, and waits for cleanup.
 func (c *bashCommands) Close() error {
 	c.mu.Lock()
-	if c.closed { done := c.closeDone; c.mu.Unlock(); <-done; return c.closeErr }
+	if c.closed {
+		done := c.closeDone
+		c.mu.Unlock()
+		<-done
+		return c.closeErr
+	}
 	c.closed = true
 	c.closeDone = make(chan struct{})
 	items := make([]*bashProcess, 0, len(c.items))
-	for _, p := range c.items { items = append(items, p) }
+	for _, p := range c.items {
+		items = append(items, p)
+	}
 	c.mu.Unlock()
-	for _, p := range items { p.cancel() }
+	for _, p := range items {
+		p.cancel()
+	}
 	var err error
 	for _, p := range items {
 		<-p.done
@@ -208,8 +273,12 @@ func (c *bashCommands) Close() error {
 		waitErr := p.err
 		p.mu.Unlock()
 		var exitErr *exec.ExitError
-		if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, context.Canceled) && !errors.Is(waitErr, context.DeadlineExceeded) { err = errors.Join(err, waitErr) }
-		if e := os.Remove(p.output.path); e != nil && !errors.Is(e, os.ErrNotExist) { err = errors.Join(err, e) }
+		if waitErr != nil && !errors.As(waitErr, &exitErr) && !errors.Is(waitErr, context.Canceled) && !errors.Is(waitErr, context.DeadlineExceeded) {
+			err = errors.Join(err, waitErr)
+		}
+		if e := os.Remove(p.output.path); e != nil && !errors.Is(e, os.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
 	}
 	c.mu.Lock()
 	c.items = nil
@@ -220,10 +289,16 @@ func (c *bashCommands) Close() error {
 }
 
 func (c *bashCommands) expire(id string, p *bashProcess) {
-	if c == nil { removeBashOutputAfterTTL(p.output); return }
+	if c == nil {
+		removeBashOutputAfterTTL(p.output)
+		return
+	}
 	time.AfterFunc(10*time.Minute, func() {
 		c.mu.Lock()
-		if c.closed || c.items[id] != p { c.mu.Unlock(); return }
+		if c.closed || c.items[id] != p {
+			c.mu.Unlock()
+			return
+		}
 		// Keep the item visible to Close until the process and file are gone.
 		p.cancel()
 		<-p.done
@@ -234,7 +309,7 @@ func (c *bashCommands) expire(id string, p *bashProcess) {
 }
 
 type bashProcess struct {
-	cmd *exec.Cmd
+	cmd      *exec.Cmd
 	mu       sync.Mutex
 	output   *bashOutput
 	cancel   context.CancelFunc
@@ -394,4 +469,3 @@ func (b *bashOutput) page(offset int64) (string, int64, error) {
 	}
 	return string(data[:n]), b.size, nil
 }
-

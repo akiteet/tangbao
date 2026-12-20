@@ -88,6 +88,34 @@ func TopBar(c *ui.Context, pal Palette, left, right func()) ui.Element {
 	return row
 }
 
+// TopBarFullWidth renders the 45px window-draggable shell top bar spanning the
+// full window width directly on pal.CanvasBg without extra left padding so the
+// far-left SidebarRailWidth slot aligns pixel-for-pixel above the sidebar rail.
+func TopBarFullWidth(c *ui.Context, pal Palette, left, right func()) ui.Element {
+	bar := c.TitleBar()
+	leftPad := bar.Left
+	rightPad := bar.Right + Space3
+
+	row := ui.Row(c).
+		FillWidth().
+		Height(HeaderHeight).
+		Shrink(0).
+		Padding(0, rightPad, 0, leftPad).
+		AlignItems(ui.Center).
+		Background(ui.Transparent).
+		DragWindow()
+
+	row.Children(func() {
+		if left != nil {
+			ui.Row(c).AlignItems(ui.Center).MinWidth(0).Grow(1).Clip().Children(left)
+		}
+		if right != nil {
+			ui.Row(c).AlignItems(ui.Center).Gap(Space2).Shrink(0).Children(right)
+		}
+	})
+	return row
+}
+
 // WindowControls renders window actions without owning window state.
 func WindowControls(c *ui.Context, pal Palette, maximized bool, onMin, onMax, onClose func()) ui.Element {
 	return ui.Row(c).AlignItems(ui.Center).Gap(2).Shrink(0).Children(func() {
@@ -128,7 +156,7 @@ func ChipWithIcon(c *ui.Context, pal Palette, icon, text string, tone Tone) ui.E
 		MaxWidth(260).
 		Shrink(0).
 		Clip().
-		AlignItems(ui.Center).
+		Center().
 		Padding(0, 8).
 		Gap(Space1).
 		Radius(RadiusPill).
@@ -138,7 +166,7 @@ func ChipWithIcon(c *ui.Context, pal Palette, icon, text string, tone Tone) ui.E
 			if icon != "" && Icon(icon) != nil {
 				IconView(c, icon, IconSizeXS, fg)
 			}
-			ui.Text(c, text).FontSize(TextCaption).FontWeight(500).TextColor(fg).SingleLine().MinWidth(0).Shrink(1)
+			centeredLabel(c, text, TextCaption, WeightMedium, fg).MinWidth(0).Shrink(1)
 		})
 }
 
@@ -274,7 +302,7 @@ func TopbarStatsBar(c *ui.Context, pal Palette, stats ContextStats, toggles Topb
 		Shrink(0).
 		Radius(RadiusPill).
 		Padding(0, 8).
-		AlignItems(ui.Center).
+		Center().
 		Gap(5)
 
 	bg, border, fg := toneColors(pal, ToneNeutral)
@@ -298,37 +326,31 @@ func TopbarStatsBar(c *ui.Context, pal Palette, stats ContextStats, toggles Topb
 			} else if pct >= 60 {
 				barColor = pal.Warning
 			}
-			ui.Box(c).
+			clampedPct := minInt(100, maxInt(0, pct))
+			bar := ui.Box(c).
 				Width(24).
 				Height(4).
-				Radius(2).
-				Background(pal.TextMuted.Alpha(0.22)).
-				Clip().
 				Shrink(0).
 				Role(ui.RoleMeter).
-				Range(0, 100, float64(minInt(100, maxInt(0, pct)))).
-				Children(func() {
-					if pct > 0 {
-						fill := ui.Box(c).
-							WidthPercent(float32(minInt(100, pct))).
-							FillHeight().
-							Radius(2).
-							Background(barColor)
-						if c != nil && !c.Preferences().ReduceMotion {
-							animPct := fill.Animate("gauge-pct", float32(minInt(100, pct)), 220*time.Millisecond)
-							if animPct > 0 {
-								fill.WidthPercent(animPct)
-							}
-						}
-					}
-				})
+				Range(0, 100, float64(clampedPct))
+			fillPct := float32(clampedPct)
+			if c != nil && !c.Preferences().ReduceMotion {
+				fillPct = bar.Animate("gauge-pct", fillPct, 220*time.Millisecond)
+			}
+			trackBg := pal.TextMuted.Alpha(0.22)
+			bar.Draw(func(p *ui.Painter, r ui.Rect) {
+				rad := r.H / 2
+				p.Fill(r, trackBg, rad)
+				if fillPct > 0 {
+					w := r.W * min(max(fillPct, 0), 100) / 100
+					p.Clip(r, rad, func() {
+						p.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, barColor, rad)
+					})
+				}
+			})
 		}
-		ui.Text(c, title).
-			TextColor(fg).
-			FontSize(TextMicro).
-			FontWeight(500).
-			FontFeatures("tnum").
-			SingleLine()
+		centeredLabel(c, title, TextMicro, WeightMedium, fg).
+			FontFeatures("tnum")
 	})
 
 	renderDetails := func(panel ui.Element) {
@@ -345,7 +367,7 @@ func TopbarStatsBar(c *ui.Context, pal Palette, stats ContextStats, toggles Topb
 		row := func(name, value string) {
 			ui.Row(c).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(Space3).Children(func() {
 				ui.Text(c, name).TextColor(pal.TextSecondary).FontSize(TextCaption).SingleLine().Shrink(0)
-				ui.Text(c, value).TextColor(pal.TextPrimary).FontSize(TextCaption).FontWeight(500).FontFeatures("tnum").SingleLine().Shrink(0)
+				ui.Text(c, value).TextColor(pal.TextPrimary).FontSize(TextCaption).FontWeight(UIWeight(WeightMedium)).FontFeatures("tnum").SingleLine().Shrink(0)
 			})
 		}
 		row("已用 / 窗口", window)
@@ -433,33 +455,26 @@ func ContextMeterWithDetail(c *ui.Context, pal Palette, used, total int, detail 
 		Tooltip(tip).
 		Children(func() {
 			IconView(c, "context", IconSizeXS, pal.TextMuted)
-			track := ui.Row(c).
+			track := ui.Box(c).
 				Width(76).
 				Height(12).
-				Radius(6).
-				Background(pal.SurfaceHover).
-				Border(1, pal.Border).
-				AlignItems(ui.Stretch).
-				Clip().
 				Shrink(0).
 				Role(ui.RoleMeter).
 				Range(0, float64(maxInt(hi, 1)), float64(minInt(clampedUsed, maxInt(hi, 1)))).
 				Label("上下文用量")
-			track.Children(func() {
+			track.Draw(func(p *ui.Painter, r ui.Rect) {
+				rad := r.H / 2
+				p.Fill(r, pal.SurfaceHover, rad)
 				if frac > 0 {
-					ui.Box(c).
-						FillHeight().
-						WidthPercent(frac * 100).
-						Background(barColor).
-						Radius(5)
+					fillW := r.W * frac
+					p.Clip(r, rad, func() {
+						p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, barColor, rad)
+					})
 				}
+				p.Stroke(r, pal.Border, rad, 1)
 			})
-			ui.Text(c, fmt.Sprintf("%d%%", pct)).
-				FontSize(TextCaption).
-				FontWeight(500).
-				FontFeatures("tnum").
-				TextColor(textColor).
-				SingleLine()
+			centeredLabel(c, fmt.Sprintf("%d%%", pct), TextCaption, WeightMedium, textColor).
+				FontFeatures("tnum")
 		})
 }
 
@@ -520,7 +535,7 @@ func RunStatusCapsule(c *ui.Context, pal Palette, phase RunPhase, detail string)
 	return ui.Row(c).
 		Height(ButtonHeightXS).
 		Shrink(0).
-		AlignItems(ui.Center).
+		Center().
 		Padding(0, 10).
 		Gap(6).
 		Radius(RadiusPill).
@@ -534,11 +549,7 @@ func RunStatusCapsule(c *ui.Context, pal Palette, phase RunPhase, detail string)
 			} else {
 				Spinner(c, pal, IconSizeXS, fg)
 			}
-			ui.Text(c, label).
-				FontSize(TextCaption).
-				FontWeight(500).
-				TextColor(fg).
-				SingleLine()
+			centeredLabel(c, label, TextCaption, WeightMedium, fg)
 		})
 }
 

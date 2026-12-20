@@ -81,8 +81,8 @@ func TestFilterEffortOptionsForModel(t *testing.T) {
 }
 
 func TestBuiltinEngineDefaultsNormalizedAcrossAllStates(t *testing.T) {
-	if len(builtinEngineSpecs) != 12 {
-		t.Fatalf("expected 12 built-in engines, got %d", len(builtinEngineSpecs))
+	if len(builtinEngineSpecs) != 11 {
+		t.Fatalf("expected 11 built-in engines, got %d", len(builtinEngineSpecs))
 	}
 
 	// 1. Uninstalled state: EVERY built-in engine still reports canonical non-empty

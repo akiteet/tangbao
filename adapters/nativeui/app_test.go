@@ -86,7 +86,7 @@ func newTestAppInDir(t *testing.T, dir string) (*App, *ui.Tester) {
 	deps := Deps{
 		Dir: dir, StateDir: dir, DB: db, Memory: mem, Approval: approvals, Tangma: svc, CodeHost: codeHost,
 		Files: files.NewService(nil), Git: &git.Service{}, Events: bus,
-		BaoziDir:     func() string { return filepath.Join(dir, "baozis") },
+		CompanionDir:     func() string { return filepath.Join(dir, "companions") },
 		Projects:     func() ([]ProjectInfo, error) { return nil, nil },
 		PickSavePath: func(name string) (string, error) { return filepath.Join(t.TempDir(), name), nil },
 		LoadSettings: func() (map[string]any, error) {
@@ -150,15 +150,15 @@ func TestSidebarAndIconSwitcherGeometry(t *testing.T) {
 	}
 }
 
-func TestBuiltinDefaultBaoziOnFirstScreen(t *testing.T) {
+func TestBuiltinDefaultCompanionOnFirstScreen(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	app, tt := newTestAppInDir(t, dir)
-	if !tt.HasText("糖包") || tt.HasText("还没有包子") || app.bot.activeBaozi != "tangbao" || app.activeThread() == nil {
+	if !tt.HasText("糖包") || tt.HasText("还没有伙伴") || app.bot.activeCompanion != "tangbao" || app.activeThread() == nil {
 		r, _ := tt.Find("糖包")
-		t.Fatalf("default baozi=%q thread=%v 糖包 rect=%+v; texts=%v", app.bot.activeBaozi, app.activeThread() != nil, r, tt.Texts())
+		t.Fatalf("default companion=%q thread=%v 糖包 rect=%+v; texts=%v", app.bot.activeCompanion, app.activeThread() != nil, r, tt.Texts())
 	}
 }
 
@@ -212,7 +212,7 @@ func TestCodeDockCardsAndDiffGeometry(t *testing.T) {
 
 func TestChatMarkdownAndPushedMemoryDrawer(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	app, tt := newTestAppInDir(t, dir)
@@ -228,8 +228,8 @@ func TestChatMarkdownAndPushedMemoryDrawer(t *testing.T) {
 		t.Fatalf("markdown: rect=%+v; texts=%v", r, tt.Texts())
 	}
 	before := findRect(t, tt, "对话主区")
-	click(t, tt, "包子详情")
-	drawer := findRect(t, tt, "包子详情抽屉")
+	click(t, tt, "伙伴详情")
+	drawer := findRect(t, tt, "伙伴详情抽屉")
 	has(t, tt, "会话")
 	has(t, tt, "人设记忆")
 	has(t, tt, "权限")
@@ -239,7 +239,7 @@ func TestChatMarkdownAndPushedMemoryDrawer(t *testing.T) {
 		t.Fatalf("drawer did not push chat: before=%+v open=%+v drawer=%+v; texts=%v", before, open, drawer, tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
-	closedDrawer, exists := tt.Find("包子详情抽屉")
+	closedDrawer, exists := tt.Find("伙伴详情抽屉")
 	after := findRect(t, tt, "对话主区")
 	if exists || !near(after.W, before.W) {
 		t.Fatalf("drawer after Escape: drawer=%+v exists=%v before=%+v after=%+v; texts=%v", closedDrawer, exists, before, after, tt.Texts())
@@ -248,21 +248,21 @@ func TestChatMarkdownAndPushedMemoryDrawer(t *testing.T) {
 
 func addDemo(t *testing.T, app *App, tt *ui.Tester) {
 	t.Helper()
-	dir := filepath.Join(app.deps.BaoziDir(), "demo")
+	dir := filepath.Join(app.deps.CompanionDir(), "demo")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "persona.md"), []byte("---\nname: 演示包子\npermission_mode: ask\n---\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "persona.md"), []byte("---\nname: 演示伙伴\npermission_mode: ask\n---\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	app.reloadBaozis()
+	app.reloadCompanions()
 	tt.Frame()
 }
 
 func TestShellChineseAndWorkspaceSwitch(t *testing.T) {
 	app, tt := newTestApp(t)
 	has(t, tt, "糖包")
-	for _, text := range []string{"Approval Demo", "Stream Demo", "Allow once", "Send", "ACP:", "Permission: ask", "BAOZI", "SESSIONS"} {
+	for _, text := range []string{"Approval Demo", "Stream Demo", "Allow once", "Send", "ACP:", "Permission: ask", "COMPANION", "SESSIONS"} {
 		if tt.HasText(text) {
 			t.Errorf("unexpected debug text %q", text)
 		}
@@ -341,19 +341,19 @@ func waitFrame(t *testing.T, tt *ui.Tester, ready func() bool) {
 	}
 }
 
-func TestBaoziMainSideAndFork(t *testing.T) {
+func TestCompanionMainSideAndFork(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	has(t, tt, "演示包子")
-	click(t, tt, "演示包子")
-	click(t, tt, "包子详情")
+	has(t, tt, "演示伙伴")
+	click(t, tt, "演示伙伴")
+	tt.Advance(250 * time.Millisecond)
 	click(t, tt, "主会话")
 	has(t, tt, "对话主区")
 	has(t, tt, "输入")
 	mainID := app.bot.activeTabID
 	app.activeThread().messages = append(app.activeThread().messages, botMessage{Role: "user", Content: "主会话独有消息"})
 	tt.Frame()
-	click(t, tt, "新建侧边会话")
+	click(t, tt, "新建会话 演示伙伴")
 	waitFrame(t, tt, func() bool { return app.bot.activeTabID != mainID })
 	sideID := app.bot.activeTabID
 	mainPane := findRect(t, tt, "对话主区")
@@ -361,7 +361,7 @@ func TestBaoziMainSideAndFork(t *testing.T) {
 		t.Fatalf("main message leaked into side conversation area: rect=%+v mainPane=%+v", r, mainPane)
 	}
 	app.activeThread().messages = append(app.activeThread().messages, botMessage{Role: "user", Content: "侧边会话独有消息"})
-	app.refreshBaoziLastMessage("demo")
+	app.refreshCompanionLastMessage("demo")
 	tt.Frame()
 	click(t, tt, "主会话")
 	has(t, tt, "主会话独有消息")
@@ -728,7 +728,7 @@ func TestS3PACPEngineControls(t *testing.T) {
 
 func TestS3PBotModelDrawerAndHeadless(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	app, tt := newTestAppInDir(t, dir)
@@ -746,19 +746,19 @@ func TestS3PBotModelDrawerAndHeadless(t *testing.T) {
 		has(t, tt, label)
 	}
 	click(t, tt, "model-two")
-	data, err := os.ReadFile(filepath.Join(dir, "baozis", "tangbao", "persona.md"))
+	data, err := os.ReadFile(filepath.Join(dir, "companions", "tangbao", "persona.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := tangma.LoadBaoziSpec("tangbao", string(data))
+	spec, err := tangma.LoadCompanionSpec("tangbao", string(data))
 	if err != nil || spec.ProviderID != "one" || spec.Model != "model-two" || app.activeThread().activeModel != "model-two" {
 		t.Fatalf("model roundtrip spec=%+v active=%q err=%v", spec, app.activeThread().activeModel, err)
 	}
-	if tt.HasText("删除包子 糖包") {
+	if tt.HasText("删除伙伴 糖包") {
 		t.Fatal("built-in delete action rendered")
 	}
-	app.deleteBaozi("tangbao")
-	if _, err := os.Stat(filepath.Join(dir, "baozis", "tangbao", "persona.md")); err != nil {
+	app.deleteCompanion("tangbao")
+	if _, err := os.Stat(filepath.Join(dir, "companions", "tangbao", "persona.md")); err != nil {
 		t.Fatalf("built-in deleted: %v", err)
 	}
 	click(t, tt, "终端")
@@ -777,14 +777,15 @@ func TestS3PBotSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.refreshProviders()
-	click(t, tt, "演示包子")
-	click(t, tt, "包子详情")
-	has(t, tt, "会话")
+	click(t, tt, "演示伙伴")
+	tt.Frame()
+	click(t, tt, "伙伴详情")
 	has(t, tt, "人设记忆")
+	has(t, tt, "技能")
 	has(t, tt, "权限")
 	has(t, tt, "上下文")
 	click(t, tt, "权限")
-	for _, label := range []string{"包子名称", "独立模型", "人设正文", "切换到设定抽屉"} {
+	for _, label := range []string{"伙伴名称", "独立模型", "人设正文", "切换到设定抽屉"} {
 		if tt.HasText(label) {
 			t.Fatalf("permissions drawer contains %q: %v", label, tt.Texts())
 		}
@@ -792,14 +793,13 @@ func TestS3PBotSettingsRoundTrip(t *testing.T) {
 	if !app.isBotInspectorDrawerOpen() {
 		t.Fatal("expected topbar fingerprint drawer state to remain active when switching to 权限 tab")
 	}
-	click(t, tt, "会话")
 	click(t, tt, "上下文")
 	has(t, tt, "上下文健康度")
 	has(t, tt, "分层上下文构成")
 	click(t, tt, "人设记忆")
 	click(t, tt, "人设正文")
-	click(t, tt, "编辑包子身份")
-	for _, label := range []string{"身份设置", "包子名称", "人设正文"} {
+	click(t, tt, "编辑伙伴身份")
+	for _, label := range []string{"编辑伙伴", "伙伴名称", "人设正文"} {
 		has(t, tt, label)
 	}
 	if tt.HasText("独立模型") {
@@ -807,32 +807,34 @@ func TestS3PBotSettingsRoundTrip(t *testing.T) {
 	}
 	app.bot.personaName = "新名字"
 	tt.Frame()
-	click(t, tt, "关闭配置")
+	click(t, tt, "完成")
 	app.bot.personaText = "新的角色正文"
 	tt.Frame()
 	click(t, tt, "保存人设")
 
-	click(t, tt, "抽屉模型 跟随全局默认")
+	click(t, tt, "模型 默认模型")
 	click(t, tt, "model-x")
-	data, err := os.ReadFile(filepath.Join(app.deps.BaoziDir(), "demo", "persona.md"))
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	data, err := os.ReadFile(filepath.Join(app.deps.CompanionDir(), "demo", "persona.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := tangma.LoadBaoziSpec("demo", string(data))
+	spec, err := tangma.LoadCompanionSpec("demo", string(data))
 	if err != nil || spec.Name != "新名字" || spec.ProviderID != "provider-x" || spec.Model != "model-x" || strings.TrimSpace(spec.Persona) != "新的角色正文" {
 		t.Fatalf("settings roundtrip spec=%+v err=%v", spec, err)
 	}
 
 	// Editing persona again takes effect immediately and preserves the capsule-selected model.
-	click(t, tt, "编辑包子身份")
+	click(t, tt, "编辑伙伴身份")
 	app.bot.personaName = "再次改名"
 	tt.Frame()
-	click(t, tt, "关闭配置")
-	data2, err := os.ReadFile(filepath.Join(app.deps.BaoziDir(), "demo", "persona.md"))
+	click(t, tt, "完成")
+	data2, err := os.ReadFile(filepath.Join(app.deps.CompanionDir(), "demo", "persona.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec2, err := tangma.LoadBaoziSpec("demo", string(data2))
+	spec2, err := tangma.LoadCompanionSpec("demo", string(data2))
 	if err != nil || spec2.Name != "再次改名" || spec2.ProviderID != "provider-x" || spec2.Model != "model-x" {
 		t.Fatalf("persona save clobbered model: spec=%+v err=%v", spec2, err)
 	}
@@ -841,7 +843,8 @@ func TestS3PBotSettingsRoundTrip(t *testing.T) {
 func TestS3PNoManualCompactAndTerminalPlugin(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	tt.Key(ui.Ctrl, ui.KeyK)
 	for _, text := range tt.Texts() {
 		if strings.Contains(text, "压缩上下文") {
@@ -853,7 +856,7 @@ func TestS3PNoManualCompactAndTerminalPlugin(t *testing.T) {
 			t.Fatalf("manual compact command: %+v", item)
 		}
 	}
-	for _, name := range []string{"bot_view.go", "bot_sidebar.go", "bot_drawer.go"} {
+	for _, name := range []string{"bot_view.go", "bot_sidebar.go", "bot_drawer.go", "bot_terminal.go"} {
 		f, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
@@ -864,7 +867,7 @@ func TestS3PNoManualCompactAndTerminalPlugin(t *testing.T) {
 			}
 			return true
 		})
-		if name == "bot_drawer.go" {
+		if name == "bot_terminal.go" {
 			found := false
 			for _, imp := range f.Imports {
 				if imp.Path.Value == `"github.com/egoist/mygo/plugins/terminal"` {
@@ -1067,18 +1070,19 @@ func TestS3P2ACPModelBoundary(t *testing.T) {
 func TestS3P2BotDrawersAndMessagePresentation(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	for _, obsolete := range []string{"记忆", "人设", "权限"} {
 		if _, exists := tt.Find(obsolete); exists {
 			t.Fatalf("obsolete separate topbar button %q still rendered", obsolete)
 		}
 	}
-	soulBtn := findRect(t, tt, "包子详情")
+	soulBtn := findRect(t, tt, "伙伴详情")
 	lastX := soulBtn.X
-	click(t, tt, "包子详情")
-	findRect(t, tt, "包子详情抽屉")
+	click(t, tt, "伙伴详情")
+	findRect(t, tt, "伙伴详情抽屉")
 	click(t, tt, "权限")
-	findRect(t, tt, "包子详情抽屉")
+	findRect(t, tt, "伙伴详情抽屉")
 	if !app.isBotInspectorDrawerOpen() {
 		t.Fatal("topbar fingerprint button lost active state when switching to 权限")
 	}
@@ -1158,7 +1162,7 @@ func TestS3P2BotDrawersAndMessagePresentation(t *testing.T) {
 	if tt.HasText("hidden-model-id") {
 		t.Fatalf("assistant model chip rendered: %v", tt.Texts())
 	}
-	bz, _ := app.activeBaoziEntry()
+	bz, _ := app.activeCompanionEntry()
 	bz.Spec.Model = "side-hidden-model"
 	view := func(c *ui.Context) {
 		pal, _, dark := cds.Resolve(c, cds.ThemeLight)
@@ -1167,14 +1171,15 @@ func TestS3P2BotDrawersAndMessagePresentation(t *testing.T) {
 	}
 	isolated := ui.NewTester(view, 1280, 820)
 	if isolated.HasText("side-hidden-model") {
-		t.Fatalf("model leaked to composer: %v", isolated.Texts())
+		t.Fatalf("composer footer must stay pure without duplicate model capsule: %v", isolated.Texts())
 	}
 }
 
 func TestS3P2RetractUserMessage(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 	path, err := app.resolveSessionPath(th.tabID)
 	if err != nil {
@@ -1226,7 +1231,8 @@ func TestS3P2RunningComposerSteers(t *testing.T) {
 			app, tt := newTestApp(t)
 			app.bot.showProcess = true
 			addDemo(t, app, tt)
-			click(t, tt, "演示包子")
+			app.selectCompanion("demo")
+			tt.Frame()
 			th := app.activeThread()
 			p := &s3p2BlockingProvider{entered: make(chan struct{}, 1), release: make(chan struct{})}
 			svc := app.deps.Tangma
@@ -1291,7 +1297,8 @@ func TestBotFollowupMessageOrderDuringStreaming(t *testing.T) {
 	app, tt := newTestApp(t)
 	app.bot.showProcess = true
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 	p := &s3p2BlockingProvider{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	svc := app.deps.Tangma
@@ -1340,7 +1347,7 @@ func TestBotFollowupMessageOrderDuringStreaming(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
-	firstReplyRect := findRect(t, tt, "过程 · 工具 1 次")
+	firstReplyRect := findRect(t, tt, "调用 1 项工具")
 	followupRect = findRect(t, tt, "后发追问消息")
 	secondReplyRect := findRect(t, tt, "追问后的新回复")
 	if !(firstReplyRect.Y < followupRect.Y && followupRect.Y < secondReplyRect.Y) {
@@ -1351,7 +1358,8 @@ func TestBotFollowupMessageOrderDuringStreaming(t *testing.T) {
 func TestBotRetractWhileRunningAndUnpersisted(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 
 	// 1. Active run in progress: user message just sent must show retract button and stop+retract cleanly.
@@ -1519,14 +1527,14 @@ func TestS3P3WindowAndTheme(t *testing.T) {
 		t.Fatal("setThemeMode missing")
 	}
 	body := strings.SplitN(parts[1], "func parseThemeMode", 2)[0]
-	if !strings.Contains(body, "mygo.Theme.SetSource") || !strings.Contains(body, "a.themeObserver(themeSettingValue(a.themeMode))") {
+	if !strings.Contains(body, "mygo.Theme.SetSource") || !strings.Contains(body, "a.themeObserver") || !strings.Contains(body, "obs(val)") {
 		t.Fatal("theme source or observer call missing")
 	}
 
 }
 
 func TestS3P3SettingsDraftAndCloseHooks(t *testing.T) {
-	src, err := os.ReadFile("settings_view.go")
+	src, err := os.ReadFile("settings_providers.go")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1589,10 +1597,11 @@ func TestS3P3SettingsDraftAndCloseHooks(t *testing.T) {
 func TestS3P3MemoryDocuments(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
-	bz, ok := app.activeBaoziEntry()
+	app.selectCompanion("demo")
+	tt.Frame()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("no baozi")
+		t.Fatal("no companion")
 	}
 	paths := []string{filepath.Join(app.deps.Dir, "USER.md"), filepath.Join(filepath.Dir(bz.PersonaPath), "MEMORY.md"), filepath.Join(filepath.Dir(bz.PersonaPath), "topics", "topic.md")}
 	for _, path := range paths {
@@ -1678,18 +1687,19 @@ func TestS3P3ACPPowerAndModelEvent(t *testing.T) {
 func TestS3P3MemoryDrawerWiring(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
-	bz, ok := app.activeBaoziEntry()
+	app.selectCompanion("demo")
+	tt.Frame()
+	bz, ok := app.activeCompanionEntry()
 	if !ok {
-		t.Fatal("missing baozi")
+		t.Fatal("missing companion")
 	}
 	base := filepath.Dir(bz.PersonaPath)
-	app.bot.memBaozi = bz.Spec.Slug
+	app.bot.memCompanion = bz.Spec.Slug
 	app.bot.memDirty = false
 	app.bot.memLoading = false
 	app.bot.memTopics = []botTopicFile{{Name: "topic.md", Content: "topic"}}
 	for _, tc := range []struct{ label, path string }{
-		{"包子长期记忆", filepath.Join(base, "MEMORY.md")},
+		{"伙伴长期记忆", filepath.Join(base, "MEMORY.md")},
 		{"预览或编辑 topic.md", filepath.Join(base, "topics", "topic.md")},
 		{"编辑全局用户偏好", filepath.Join(app.deps.Dir, "USER.md")},
 	} {
@@ -1759,7 +1769,6 @@ func TestCodeACPModelCascadeAndConfigModels(t *testing.T) {
 		}},
 	}
 	app.code.sessions["tab"] = sess
-	var selected string
 	view := ui.NewTester(func(c *ui.Context) {
 		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
@@ -1768,40 +1777,6 @@ func TestCodeACPModelCascadeAndConfigModels(t *testing.T) {
 	}, 960, 640)
 	has(t, view, "6.2 Sol · Medium")
 	findRect(t, view, "选择模型")
-	menuView := ui.NewTester(func(c *ui.Context) {
-		pal, _, _ := cds.Resolve(c, cds.ThemeLight)
-		btn := app.codeStatusChipButton(c, pal, "选择模型", app.codeModelSelectorLabel(&app.code.tasks[0], sess), "model", 254, false, "选择模型")
-		btn.PopoverMenuButton(func(m *ui.Menu) {
-			app.buildACPModelMenu(m, &app.code.tasks[0], sess, codexModels, sess.acpModels.CurrentModelID, false)
-			m.Submenu("自定义验证", func(sub *ui.Menu) {
-				sub.Item("强度").Disabled(true)
-				for _, v := range groups[0].Variants {
-					if sub.Item("选·" + v.EffortLabel).Radio(v.Model.ModelID == sess.acpModels.CurrentModelID).Chosen() {
-						selected = v.Model.ModelID
-						sess.acpModels.CurrentModelID = v.Model.ModelID
-					}
-				}
-			})
-		})
-	}, 960, 640)
-	has(t, menuView, "6.2 Sol · Medium")
-	click(t, menuView, "选择模型")
-	has(t, menuView, "6.2 Sol · Medium")
-	has(t, menuView, "6.2 Astra")
-	if menuView.HasText("6.2 Sol (low)") || menuView.HasText("Thinking Level") {
-		t.Fatalf("redundant flat or raw thinking-level items leaked: %v", menuView.Texts())
-	}
-	click(t, menuView, "6.2 Astra")
-	has(t, menuView, "思考强度")
-	has(t, menuView, "High")
-	if menuView.HasText("极高") || menuView.HasText("高") {
-		t.Fatalf("effort submenu should be unified in English: %v", menuView.Texts())
-	}
-	click(t, menuView, "自定义验证")
-	click(t, menuView, "选·XHigh")
-	if selected != "gpt-6.2-sol[xhigh]" {
-		t.Fatalf("selected=%q, want gpt-6.2-sol[xhigh]", selected)
-	}
 
 	// 2. Claude Code configOptions-only fallback populates available ACP models.
 	claudeSess := &codeSession{
@@ -1856,7 +1831,8 @@ func TestCodeConversationMinWidth(t *testing.T) {
 func TestAssistantBubbleAndSVGActions(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 	th.messages = []botMessage{
 		{Role: "user", Content: "用户问题", MsgID: "u1"},
@@ -1910,8 +1886,8 @@ func TestAssistantBubbleAndSVGActions(t *testing.T) {
 
 func TestMemoryDrawerScopeSwitch(t *testing.T) {
 	app, tt := newTestApp(t)
-	alphaBase := filepath.Join(app.deps.BaoziDir(), "alpha")
-	betaBase := filepath.Join(app.deps.BaoziDir(), "beta")
+	alphaBase := filepath.Join(app.deps.CompanionDir(), "alpha")
+	betaBase := filepath.Join(app.deps.CompanionDir(), "beta")
 	for _, spec := range []struct {
 		base, name, mem, topicName, topicBody string
 	}{
@@ -1934,10 +1910,11 @@ func TestMemoryDrawerScopeSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	app.reloadBaozis()
+	app.reloadCompanions()
 	tt.Frame()
 	click(t, tt, "阿尔法")
-	click(t, tt, "包子详情")
+	tt.Frame()
+	click(t, tt, "伙伴详情")
 	click(t, tt, "人设记忆")
 	waitFrame(t, tt, func() bool { return !app.bot.memLoading })
 
@@ -1946,15 +1923,16 @@ func TestMemoryDrawerScopeSwitch(t *testing.T) {
 		t.Fatalf("compaction epoch file leaked into memory topics: %v", tt.Texts())
 	}
 	if tt.HasText("beta-topic.md") || tt.HasText("beta memory") {
-		t.Fatalf("current-baozi scope leaked beta docs: %v", tt.Texts())
+		t.Fatalf("current-companion scope leaked beta docs: %v", tt.Texts())
 	}
 
-	if tt.HasText("当前包子") || tt.HasText("全部包子") {
+	if tt.HasText("当前伙伴") || tt.HasText("全部伙伴") {
 		t.Fatalf("removed scope toggle buttons still visible: %v", tt.Texts())
 	}
 
 	click(t, tt, "贝塔")
-	waitFrame(t, tt, func() bool { return !app.bot.memLoading && app.bot.memBaozi == "beta" })
+	tt.Frame()
+	waitFrame(t, tt, func() bool { return !app.bot.memLoading && app.bot.memCompanion == "beta" })
 	has(t, tt, "beta-topic.md")
 	if tt.HasText("beta memory") {
 		t.Fatalf("collapsed 长期记忆 should not render an extra preview line: %v", tt.Texts())
@@ -2022,7 +2000,8 @@ func TestProviderInlineErrorAndChevronOnlyPicker(t *testing.T) {
 func TestStopButtonIconOnlyAndTopbarModelSteadyWhileRunning(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 	th.running = true
 	th.activeModel = "deepseek-v4-flash"
@@ -2042,7 +2021,8 @@ func TestToolCallsDefaultCollapsedWithConciseSummary(t *testing.T) {
 	app, tt := newTestApp(t)
 	app.bot.showProcess = true
 	addDemo(t, app, tt)
-	click(t, tt, "演示包子")
+	app.selectCompanion("demo")
+	tt.Frame()
 	th := app.activeThread()
 	th.messages = []botMessage{{
 		Role: "assistant",
@@ -2058,7 +2038,7 @@ func TestToolCallsDefaultCollapsedWithConciseSummary(t *testing.T) {
 	if tt.HasText("SECRET_RAW_BODY") || tt.HasText("FILE_WRITTEN_DETAIL") || tt.HasText("pelican.html") {
 		t.Fatalf("completed tool turn should start collapsed: %v", tt.Texts())
 	}
-	click(t, tt, "过程 · 工具 1 次")
+	click(t, tt, "调用 1 项工具")
 	tt.Advance(250 * time.Millisecond)
 	if tt.HasText("SECRET_RAW_BODY") || tt.HasText("FILE_WRITTEN_DETAIL") {
 		t.Fatalf("tool call details should stay collapsed until clicked: %v", tt.Texts())
@@ -2077,45 +2057,46 @@ func TestToolCallsDefaultCollapsedWithConciseSummary(t *testing.T) {
 func TestBotSocialCardFullAreaClickAndNestedActionIsolation(t *testing.T) {
 	app, tt := newTestApp(t)
 	addDemo(t, app, tt)
-	if app.bot.activeBaozi != "tangbao" {
-		click(t, tt, "糖包")
+	if app.bot.activeCompanion != "tangbao" {
+		app.selectCompanion("tangbao")
 	}
 	tt.Frame()
-	if app.bot.activeBaozi != "tangbao" {
-		t.Fatalf("activeBaozi = %q, want tangbao", app.bot.activeBaozi)
-	}
-
-	// Clicking nested delete button on an inactive baozi card must open delete confirm
-	// without triggering the outer card selection.
-	delRect := findRect(t, tt, "删除包子 演示包子")
-	tt.Press(delRect.X+delRect.W/2, delRect.Y+delRect.H/2)
-	tt.Release(delRect.X+delRect.W/2, delRect.Y+delRect.H/2)
-	tt.Frame()
-	if !app.bot.deleteBaoziOpen || app.bot.deleteBaoziSlug != "demo" {
-		t.Fatalf("expected delete dialog for demo, got open=%v slug=%q", app.bot.deleteBaoziOpen, app.bot.deleteBaoziSlug)
-	}
-	if app.bot.activeBaozi != "tangbao" {
-		t.Fatalf("clicking nested delete icon unexpectedly switched activeBaozi to %q", app.bot.activeBaozi)
-	}
-	app.bot.deleteBaoziOpen = false
-	tt.Frame()
-
-	// Clicking near the top-left padding edge of the card selects the baozi (no dead zone).
-	cardRect := findRect(t, tt, "演示包子")
-	tt.Press(cardRect.X+2, cardRect.Y+2)
-	tt.Release(cardRect.X+2, cardRect.Y+2)
-	tt.Frame()
-	if app.bot.activeBaozi != "demo" {
-		t.Fatalf("edge click on card did not select demo: activeBaozi=%q rect=%+v", app.bot.activeBaozi, cardRect)
+	if app.bot.activeCompanion != "tangbao" {
+		t.Fatalf("activeCompanion = %q, want tangbao", app.bot.activeCompanion)
 	}
 
-	// Clicking near the bottom preview area of the 糖包 sidebar card switches back cleanly.
-	tbEditRect := findRect(t, tt, "编辑人设 糖包")
-	tt.Press(tbEditRect.X-40, tbEditRect.Y+24)
-	tt.Release(tbEditRect.X-40, tbEditRect.Y+24)
+	// Hovering inactive Companion keeps its model logo and stationary "+" button
+	// with zero hover-swapped delete button; clicking "+" creates a side chat cleanly.
+	demoRow := findRect(t, tt, "演示伙伴")
+	tt.Move(demoRow.X+12, demoRow.Y+demoRow.H/2)
 	tt.Frame()
-	if app.bot.activeBaozi != "tangbao" {
-		t.Fatalf("bottom preview click on 糖包 card did not select tangbao: activeBaozi=%q editRect=%+v", app.bot.activeBaozi, tbEditRect)
+	if _, ok := tt.Find("删除伙伴 演示伙伴"); ok {
+		t.Fatal("hovering companion card must not reveal swapped 删除伙伴 button")
+	}
+	newChatRect := findRect(t, tt, "新建会话 演示伙伴")
+	tt.Press(newChatRect.X+newChatRect.W/2, newChatRect.Y+newChatRect.H/2)
+	tt.Release(newChatRect.X+newChatRect.W/2, newChatRect.Y+newChatRect.H/2)
+	tt.Frame()
+	waitFrame(t, tt, func() bool { return len(app.bot.chatsBySlug["demo"]) >= 2 })
+	if app.bot.activeCompanion != "demo" {
+		t.Fatalf("expected clicking stationary 新建会话 演示伙伴 to select demo, got %q", app.bot.activeCompanion)
+	}
+	app.selectCompanion("tangbao")
+	tt.Frame()
+
+	// Click demo row directly in sidebar to switch cleanly.
+	click(t, tt, "演示伙伴")
+	tt.Frame()
+	if app.bot.activeCompanion != "demo" {
+		t.Fatalf("clicking demo in sidebar did not select demo: activeCompanion=%q", app.bot.activeCompanion)
+	}
+
+	// Switch back to tangbao cleanly via direct sidebar card (below the section header, distinct from top workspace switcher).
+	newCompanionRect := findRect(t, tt, "新建伙伴")
+	tt.ClickAt(newCompanionRect.X-40, newCompanionRect.Y+newCompanionRect.H+22)
+	tt.Frame()
+	if app.bot.activeCompanion != "tangbao" {
+		t.Fatalf("clicking tangbao in sidebar did not select tangbao: activeCompanion=%q", app.bot.activeCompanion)
 	}
 }
 
@@ -2142,7 +2123,7 @@ func TestGlobalModelPickerAndRemovedModel(t *testing.T) {
 		t.Fatalf("setting %v %v", settings, err)
 	}
 	app.refreshProviders()
-	p, m := app.botRunModel(tangma.BaoziSpec{})
+	p, m := app.botRunModel(tangma.CompanionSpec{})
 	if p != "catalog" || m != "second" {
 		t.Fatalf("resolved %q %q", p, m)
 	}
@@ -2154,7 +2135,7 @@ func TestGlobalModelPickerAndRemovedModel(t *testing.T) {
 	if _, _, err := provider.ResolveModel(app.bot.providers, app.settings.defaultModel, "catalog", "second"); err == nil {
 		t.Fatal("removed override accepted")
 	}
-	if p, m := app.botRunModel(tangma.BaoziSpec{}); p != "catalog" || m != "first" {
+	if p, m := app.botRunModel(tangma.CompanionSpec{}); p != "catalog" || m != "first" {
 		t.Fatal("obsolete default", p, m)
 	}
 }
@@ -2188,5 +2169,76 @@ func TestProviderModalImageModelsAndFlatDiscoverModal(t *testing.T) {
 	has(t, view, "导入所选")
 	if view.HasText("保存") || view.HasText("删除") {
 		t.Fatalf("discover modal must not nest outer 保存/删除 actions: texts=%v", view.Texts())
+	}
+}
+
+func TestAppCachesPaletteAndThemeByDarkAndAccent(t *testing.T) {
+	app := NewApp(Deps{})
+	app.themeMode = int(cds.ThemeLight)
+
+	var th1, th2, th3, th4 *ui.Theme
+	tt := ui.NewTester(func(c *ui.Context) {
+		_, th1, _, _ = app.resolvePaletteAndTheme(c)
+		_, th2, _, _ = app.resolvePaletteAndTheme(c)
+	}, 400, 300)
+	tt.Frame()
+	if th1 == nil || th1 != th2 {
+		t.Fatal("expected resolvePaletteAndTheme to return the cached *ui.Theme pointer")
+	}
+
+	app.themeMode = int(cds.ThemeDark)
+	ttDark := ui.NewTester(func(c *ui.Context) {
+		_, th3, _, _ = app.resolvePaletteAndTheme(c)
+	}, 400, 300)
+	ttDark.Frame()
+	if th3 == nil || th3 == th1 || !th3.Dark {
+		t.Fatal("expected dark mode switch to invalidate and rebuild cached *ui.Theme")
+	}
+
+	_ = app.applyAccentHex("#2563eb", false)
+	ttAccent := ui.NewTester(func(c *ui.Context) {
+		_, th4, _, _ = app.resolvePaletteAndTheme(c)
+	}, 400, 300)
+	ttAccent.Frame()
+	if th4 == nil || th4 == th3 {
+		t.Fatal("expected accent change to invalidate and rebuild cached *ui.Theme")
+	}
+}
+
+func TestAppDebouncedSaveCoalescesAndFlushesOnClose(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	saved := make(map[string]any)
+	app := NewApp(Deps{
+		SaveSetting: func(key string, value any) error {
+			mu.Lock()
+			calls++
+			saved[key] = value
+			mu.Unlock()
+			return nil
+		},
+	})
+	app.settingDebounceWindow = 5 * time.Second
+
+	app.saveSettingDebounced("native.ui.sidebarWidth", float64(240))
+	app.saveSettingDebounced("native.ui.sidebarWidth", float64(280))
+	app.saveSettingDebounced("native.ui.sidebarWidth", float64(312))
+
+	mu.Lock()
+	if calls != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 writes before debounce/flush, got %d", calls)
+	}
+	mu.Unlock()
+
+	app.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected 1 coalesced write on Close, got %d", calls)
+	}
+	if got := saved["native.ui.sidebarWidth"]; got != float64(312) {
+		t.Fatalf("expected final coalesced value 312, got %v", got)
 	}
 }

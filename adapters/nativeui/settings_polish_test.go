@@ -99,17 +99,9 @@ func TestSettingsEngineEnableDisableToggleAndDefaultFallback(t *testing.T) {
 		t.Fatalf("expected codex back in defaultEngineOptions after re-enabling, got %+v", app.defaultEngineOptions())
 	}
 
-	// Uninstalled engine row also has a working enable/disable switch.
-	click(t, tt, "启用引擎 OpenCode")
-	tt.Frame()
-	foundDisabledOpenCode := false
-	for _, eng := range acpSvc.ListAll() {
-		if eng.ID == "opencode" && !eng.Enabled {
-			foundDisabledOpenCode = true
-		}
-	}
-	if !foundDisabledOpenCode {
-		t.Fatal("expected uninstalled opencode to persist Enabled=false after toggling row switch")
+	// Uninstalled engine row does NOT expose a meaningless enable/disable switch.
+	if _, ok := tt.Find("启用引擎 OpenCode"); ok {
+		t.Fatal("uninstalled engine OpenCode must not render an enable/disable switch")
 	}
 }
 
@@ -296,12 +288,12 @@ func TestSettingsMovedHelpTipsAndNoPlayTestButtons(t *testing.T) {
 	}, 960, 400)
 	visionView.Frame()
 	has(t, visionView, "视觉模型")
-	if visionView.HasText("包子模型仅支持文本输入时") {
+	if visionView.HasText("伙伴模型仅支持文本输入时") {
 		t.Fatal("vision model explanatory note must be hidden inside '?' HelpTipButton by default")
 	}
 	click(t, visionView, "说明")
 	visionView.Frame()
-	has(t, visionView, "包子模型仅支持文本输入时")
+	has(t, visionView, "伙伴模型仅支持文本输入时")
 
 	// 2. API Key provider modal moves "未单独配置生图模型，将在调用时自动匹配。" into '?' HelpTipButton.
 	app.startNewProvider()

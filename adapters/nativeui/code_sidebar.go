@@ -20,8 +20,6 @@ type sidebarSessionKind uint8
 const (
 	sidebarSessionChat sidebarSessionKind = iota
 	sidebarSessionCLI
-	sidebarSessionShell
-	sidebarSessionEmptyTask
 )
 
 type sidebarSessionItem struct {
@@ -30,6 +28,7 @@ type sidebarSessionItem struct {
 	tabID      string
 	isTerm     bool
 	label      string
+	tooltip    string
 	status     codeTaskStatusInfo
 	brandHints []string
 	fallback   string
@@ -70,10 +69,21 @@ func (a *App) codeSidebar(c *ui.Context) {
 		open := true
 		targetID := a.code.confirmDeleteID
 		title := "删除工作区"
+		body := "将停止该工作区内的所有会话并永久删除该工作区记录。"
 		if t := a.findTaskByID(targetID); t != nil {
-			title = "删除「" + t.Title + "」"
+			wsName := strings.TrimSpace(t.Title)
+			if wsName == "" {
+				wsName = "未命名工作区"
+			}
+			title = "删除工作区「" + wsName + "」"
+			totalCount := len(a.workspaceAgentTabs(t)) + len(a.code.termTabsByTask[t.ID])
+			if totalCount > 0 {
+				body = fmt.Sprintf("将关闭工作区「%s」内的 %d 个会话/终端标签并永久删除该工作区记录。", wsName, totalCount)
+			} else {
+				body = fmt.Sprintf("将永久删除工作区「%s」的记录。", wsName)
+			}
 		}
-		cds.ConfirmDialog(c, pal, &open, title, "将停止关联会话并永久删除该工作区记录。", "删除", "取消", true, func() {
+		cds.ConfirmDialog(c, pal, &open, title, body, "删除工作区", "取消", true, func() {
 			a.deleteCodeTask(targetID)
 		})
 		if !open {
@@ -125,6 +135,20 @@ func isDefaultMainBranch(branch string) bool {
 	}
 }
 
+func shouldShowSidebarWorkspaceHeader(groups []sidebarWorkspaceGroup, idx int) bool {
+	if len(groups) > 1 {
+		return true
+	}
+	if idx < 0 || idx >= len(groups) {
+		return false
+	}
+	t := groups[idx].task
+	if t.WorkspaceKind == codedb.WorkspaceKindManagedWorktree || t.WorkspaceKind == codedb.WorkspaceKindAdoptedWorktree {
+		return true
+	}
+	return !isDefaultMainBranch(t.GitBranch)
+}
+
 // sidebarWorkspaceHeader returns the quiet muted group header text and tooltip
 // for a workspace in the bottom sessions pane.
 func sidebarWorkspaceHeader(t codeTask, projName string, multiMain bool) (header, tip string) {
@@ -133,28 +157,28 @@ func sidebarWorkspaceHeader(t codeTask, projName string, multiMain bool) (header
 	switch t.WorkspaceKind {
 	case codedb.WorkspaceKindManagedWorktree:
 		if branch != "" {
-			return branch, "独立 Worktree · " + branch + " · " + cwd
+			return branch, "独立分支工作区 · " + branch + " · " + cwd
 		}
 		if title := strings.TrimSpace(t.Title); title != "" {
-			return title, "独立 Worktree · " + cwd
+			return title, "独立分支工作区 · " + cwd
 		}
 		base := filepath.Base(filepath.Clean(cwd))
 		if base == "" || base == "." || sameCodePath(cwd, t.ProjectPath) {
-			base = "worktree"
+			base = "分支工作区"
 		}
-		return base, "独立 Worktree · " + base
+		return base, "独立分支工作区 · " + base
 	case codedb.WorkspaceKindAdoptedWorktree:
 		if branch != "" {
-			return branch, "已有 Worktree · " + branch + " · " + cwd
+			return branch, "已有分支工作区 · " + branch + " · " + cwd
 		}
 		if title := strings.TrimSpace(t.Title); title != "" {
-			return title, "已有 Worktree · " + cwd
+			return title, "已有分支工作区 · " + cwd
 		}
 		base := filepath.Base(filepath.Clean(cwd))
 		if base == "" || base == "." || sameCodePath(cwd, t.ProjectPath) {
-			base = "worktree"
+			base = "分支工作区"
 		}
-		return base, "已有 Worktree · " + base
+		return base, "已有分支工作区 · " + base
 	default:
 		if !isDefaultMainBranch(branch) {
 			return "主目录 · " + branch, "主目录 · " + branch + " · " + cwd
@@ -173,14 +197,14 @@ func workspaceKindMeta(t codeTask) (icon, badge string) {
 	switch t.WorkspaceKind {
 	case codedb.WorkspaceKindManagedWorktree:
 		if strings.TrimSpace(t.GitBranch) != "" {
-			return "branch", "独立 Worktree · " + strings.TrimSpace(t.GitBranch)
+			return "branch", "独立分支工作区 · " + strings.TrimSpace(t.GitBranch)
 		}
-		return "branch", "独立 Worktree"
+		return "branch", "独立分支工作区"
 	case codedb.WorkspaceKindAdoptedWorktree:
 		if strings.TrimSpace(t.GitBranch) != "" {
-			return "branch", "已有 Worktree · " + strings.TrimSpace(t.GitBranch)
+			return "branch", "已有分支工作区 · " + strings.TrimSpace(t.GitBranch)
 		}
-		return "branch", "已有 Worktree"
+		return "branch", "已有分支工作区"
 	default:
 		return "code", "主目录"
 	}
@@ -211,43 +235,6 @@ func (a *App) revealCodeSidebarTarget(projPath, taskID, tabID string, isTerm boo
 		}
 	}
 	a.invalidateCodeUI()
-}
-
-func (a *App) createSidebarTerminal(projPath string) {
-	if projPath == "" {
-		return
-	}
-	var target *codeTask
-	if cur := a.activeCodeTask(); cur != nil && !cur.Archived && sameCodePath(cur.ProjectPath, projPath) {
-		target = cur
-	}
-	if target == nil {
-		for i := range a.code.tasks {
-			if !a.code.tasks[i].Archived && sameCodePath(a.code.tasks[i].ProjectPath, projPath) {
-				target = &a.code.tasks[i]
-				break
-			}
-		}
-	}
-	if target == nil {
-		created, err := a.createCodeTaskWithRequest(projPath, codehost.CreateTaskReq{
-			Title:              "终端",
-			WorkspaceMode:      codedb.WorkspaceKindMainDir,
-			SkipInitialSession: true,
-		})
-		if err != nil {
-			a.Notify("创建终端失败：" + err.Error())
-			return
-		}
-		target = a.findTaskByID(created.ID)
-	}
-	if target == nil {
-		return
-	}
-	a.selectCodeTask(target.ID)
-	if tt := a.addWorkspaceTerminalTab(target); tt != nil {
-		a.revealCodeSidebarTarget(projPath, target.ID, tt.ID, true)
-	}
 }
 
 func (a *App) collectProjectSidebarGroups(projPath string) ([]sidebarWorkspaceGroup, int, []codeTask) {
@@ -316,60 +303,35 @@ func (a *App) collectProjectSidebarGroups(projPath string) ([]sidebarWorkspaceGr
 			})
 		}
 
+		// Left sidebar shows AI Agent sessions only (Chat + Engine CLI); local Shell terminals
+		// live exclusively inside each Workspace's pane tab bar / right dock.
 		for _, tt := range termTabs {
-			if tt == nil {
+			if tt == nil || !isCLITermTab(tt) {
 				continue
 			}
-			label := strings.TrimSpace(tt.liveTitle)
-			if label == "" {
-				label = tt.displayTitle()
-			}
+			label := terminalDisplayTitle(tt)
 			var st codeTaskStatusInfo
 			switch {
 			case tt.state == codeTermLoading:
-				st = codeTaskStatusInfo{Code: "running", Dot: cds.StatusRunning, Label: "终端启动中"}
+				st = codeTaskStatusInfo{Code: "running", Dot: cds.StatusRunning, Label: "会话启动中"}
 			case tt.state == codeTermFailed || (tt.exited && tt.exitCode != 0):
-				st = codeTaskStatusInfo{Code: "failed", Dot: cds.StatusError, Label: "终端异常"}
+				st = codeTaskStatusInfo{Code: "failed", Dot: cds.StatusError, Label: "会话异常"}
 			case tt.exited:
-				st = codeTaskStatusInfo{Code: "ready", Dot: cds.StatusReady, Label: "终端已退出"}
+				st = codeTaskStatusInfo{Code: "ready", Dot: cds.StatusReady, Label: "会话已退出"}
 			default:
-				st = codeTaskStatusInfo{Code: "ready", Dot: cds.StatusReady, Label: "终端就绪"}
-			}
-			kind := sidebarSessionShell
-			var hints []string
-			if isCLITermTab(tt) {
-				kind = sidebarSessionCLI
-				hints = a.termTabBrandHints(tt)
+				st = codeTaskStatusInfo{Code: "ready", Dot: cds.StatusReady, Label: "会话就绪"}
 			}
 			items = append(items, sidebarSessionItem{
-				kind:       kind,
+				kind:       sidebarSessionCLI,
 				task:       taskCopy,
 				tabID:      tt.ID,
 				isTerm:     true,
 				label:      label,
+				tooltip:    terminalTooltip(tt),
 				status:     st,
-				brandHints: hints,
+				brandHints: a.termTabBrandHints(tt),
 				fallback:   "terminal",
 				active:     isTaskActive && !overlayActive && a.isTabVisibleInAnyPane(&taskCopy, tt.ID),
-			})
-		}
-
-		if len(items) == 0 {
-			label := strings.TrimSpace(taskCopy.Title)
-			if label == "" {
-				label = "空工作区"
-			}
-			fallback := "code"
-			if taskCopy.WorkspaceKind == codedb.WorkspaceKindManagedWorktree || taskCopy.WorkspaceKind == codedb.WorkspaceKindAdoptedWorktree {
-				fallback = "branch"
-			}
-			items = append(items, sidebarSessionItem{
-				kind:     sidebarSessionEmptyTask,
-				task:     taskCopy,
-				label:    label,
-				status:   a.resolveWorkspaceAggregatedStatus(taskCopy),
-				fallback: fallback,
-				active:   isTaskActive && !overlayActive,
 			})
 		}
 
@@ -471,6 +433,7 @@ func (a *App) codeSidebarProjectsPane(c *ui.Context, pal cds.Palette) {
 					case pending.UnreadCount > 0 && !active:
 						projStatus = cds.StatusActive
 					}
+					projItem := proj
 					projPath := proj.Path
 
 					codeProjectRow(c, pal, name, active, projStatus, sessionCount, func() {
@@ -483,8 +446,11 @@ func (a *App) codeSidebarProjectsPane(c *ui.Context, pal cds.Palette) {
 						if m.Item("新建会话").Chosen() {
 							a.openNewCodeTaskModal(projPath)
 						}
-						if m.Item("在 Worktree 中新建会话").Chosen() {
+						if m.Item("在独立分支工作区中新建会话").Chosen() {
 							a.openNewWorktreeTaskModal(projPath)
+						}
+						if m.Item("显示设置…").Chosen() {
+							a.openProjectDisplayModal(projItem)
 						}
 						if a.deps.ShowInFolder != nil {
 							if m.Item("在资源管理器中显示").Chosen() {
@@ -504,8 +470,8 @@ func (a *App) codeSidebarProjectsPane(c *ui.Context, pal cds.Palette) {
 }
 
 // codeSidebarSessionsPane renders the bottom half of the split sidebar:
-// all sessions (Agent Chat + CLI + Shell) for the selected Project, grouped
-// under quiet, light-font Workspace headers.
+// AI Agent sessions (Chat + Engine CLI) for the selected Project, grouped
+// under Herdr-style clickable Workspace headers (main dir + Git worktrees).
 func (a *App) codeSidebarSessionsPane(c *ui.Context, pal cds.Palette) {
 	activeProj := a.code.activeProject
 	headerTitle := "会话"
@@ -552,14 +518,9 @@ func (a *App) codeSidebarSessionsPane(c *ui.Context, pal cds.Palette) {
 						}
 					})
 				if activeProj != "" {
-					ui.Row(c).Shrink(0).Gap(2).AlignItems(ui.Center).Children(func() {
-						if a.miniIconActionCompact(c, pal, "terminal", "新建终端", false).Clicked() {
-							a.createSidebarTerminal(activeProj)
-						}
-						if a.miniIconActionCompact(c, pal, "plus", "新建会话", false).Clicked() {
-							a.openNewCodeTaskModal(activeProj)
-						}
-					})
+					if a.miniIconActionCompact(c, pal, "plus", "新建会话", false).Clicked() {
+						a.openNewCodeTaskModal(activeProj)
+					}
 				}
 			})
 
@@ -579,7 +540,14 @@ func (a *App) codeSidebarSessionsPane(c *ui.Context, pal cds.Palette) {
 					return
 				}
 
-				if len(groups) == 0 {
+				hasVisibleRows := false
+				for gi, grp := range groups {
+					if shouldShowSidebarWorkspaceHeader(groups, gi) || len(grp.sessions) > 0 {
+						hasVisibleRows = true
+						break
+					}
+				}
+				if !hasVisibleRows {
 					emptyBtn := ui.ButtonBase(c).
 						FillWidth().
 						Height(28).
@@ -606,17 +574,15 @@ func (a *App) codeSidebarSessionsPane(c *ui.Context, pal cds.Palette) {
 				} else {
 					for gi, grp := range groups {
 						c.Key("ws-grp:" + grp.task.ID)
-						topPad := float32(2)
-						if gi > 0 {
-							topPad = 8
-						}
-						a.renderSidebarWorkspaceHeader(c, pal, grp, topPad)
-						for _, item := range grp.sessions {
-							key := "sess:" + item.task.ID + ":" + item.tabID
-							if item.kind == sidebarSessionEmptyTask {
-								key = "empty-task:" + item.task.ID
+						if shouldShowSidebarWorkspaceHeader(groups, gi) {
+							topPad := float32(2)
+							if gi > 0 {
+								topPad = 8
 							}
-							c.Key(key)
+							a.renderSidebarWorkspaceHeader(c, pal, grp, topPad)
+						}
+						for _, item := range grp.sessions {
+							c.Key("sess:" + item.task.ID + ":" + item.tabID)
 							a.renderSidebarSessionRow(c, pal, item)
 						}
 					}
@@ -699,6 +665,10 @@ func (a *App) isRenamingSidebarItem(item sidebarSessionItem) bool {
 }
 
 func (a *App) renderSidebarRenameRow(c *ui.Context, pal cds.Palette) {
+	label := "重命名会话"
+	if a.code.sidebarRename.tabID == "" {
+		label = "重命名工作区"
+	}
 	ui.Row(c).
 		FillWidth().
 		Height(28).
@@ -710,7 +680,7 @@ func (a *App) renderSidebarRenameRow(c *ui.Context, pal cds.Palette) {
 		AlignItems(ui.Center).
 		Children(func() {
 			in := ui.TextInputBase(c, &a.code.sidebarRename.draft).
-				Label("重命名会话").
+				Label(label).
 				Font(cds.FontSans).
 				FontSize(cds.TextCaption).
 				TextColor(pal.TextPrimary).
@@ -733,47 +703,95 @@ func (a *App) renderSidebarRenameRow(c *ui.Context, pal cds.Palette) {
 }
 
 func (a *App) renderSidebarWorkspaceHeader(c *ui.Context, pal cds.Palette, grp sidebarWorkspaceGroup, topPad float32) {
-	if a.code.sidebarRename.taskID == grp.task.ID && a.code.sidebarRename.tabID == "" &&
-		(len(grp.sessions) == 0 || grp.sessions[0].kind != sidebarSessionEmptyTask) {
+	if a.code.sidebarRename.taskID == grp.task.ID && a.code.sidebarRename.tabID == "" {
 		a.renderSidebarRenameRow(c, pal)
 		return
 	}
 	taskID := grp.task.ID
-	row := ui.Row(c).
-		FillWidth().
-		Padding(topPad, 6, 2, 8).
-		AlignItems(ui.Center).
-		Label("工作区 " + grp.header).
-		Tooltip(grp.tip)
-	row.Children(func() {
-		ui.Text(c, grp.header).
-			Font(cds.FontSans).
-			FontSize(cds.TextMicro).
-			FontWeight(400).
-			TextColor(pal.TextMuted).
-			SingleLine().
-			Grow(1).
-			MinWidth(0)
-	})
-	row.ContextMenu(func(m *ui.Menu) {
-		task := a.findTaskByID(taskID)
-		if task == nil {
-			return
+	projPath := grp.task.ProjectPath
+	isWorktree := grp.task.WorkspaceKind == codedb.WorkspaceKindManagedWorktree || grp.task.WorkspaceKind == codedb.WorkspaceKindAdoptedWorktree
+	iconName := "folder"
+	if isWorktree {
+		iconName = "branch"
+	}
+	overlayActive := a.code.hasMainOverlay(&a.code.files)
+	activeEmpty := grp.task.ID == a.code.activeTaskID && !overlayActive && len(grp.sessions) == 0
+
+	outer := ui.Box(c).FillWidth().Padding(topPad, 0, 1, 0)
+	outer.Children(func() {
+		row := ui.Row(c).
+			FillWidth().
+			Height(24).
+			Padding(0, 4, 0, 6).
+			Radius(6).
+			Gap(4).
+			AlignItems(ui.Center)
+		bg, fg, glyph := ui.Transparent, pal.TextMuted, pal.TextMuted
+		switch {
+		case activeEmpty:
+			bg, fg, glyph = pal.BrandSubtle, pal.TextPrimary, pal.TextPrimary
+		case row.Pressed():
+			bg, fg, glyph = pal.SurfacePressed, pal.TextPrimary, pal.TextPrimary
+		case row.Hovered():
+			bg, fg, glyph = pal.SurfaceHover, pal.TextPrimary, pal.TextPrimary
 		}
-		if m.Item("新建会话").Chosen() {
-			a.selectCodeTask(task.ID)
-			a.openLauncherForPane(task, task.activePaneID)
-		}
-		if m.Item("重命名工作区").Chosen() {
-			a.startSidebarRename(task.ID, "", false, task.Title)
-		}
-		m.Separator()
-		if m.Item("归档工作区").Chosen() {
-			a.setCodeTaskArchived(task.ID, true)
-		}
-		if m.Item("删除工作区").Chosen() {
-			a.code.confirmDeleteID = task.ID
-		}
+		row.Background(bg).Transition(cds.ColorTransition(c)).Children(func() {
+			btn := ui.ButtonBase(c).
+				Grow(1).
+				MinWidth(0).
+				Height(22).
+				Padding(0, 2).
+				Justify(ui.Start).
+				AlignItems(ui.Center).
+				Gap(5).
+				Checked(activeEmpty).
+				Label("工作区 " + grp.header).
+				Tooltip(grp.tip)
+			cds.InteractiveCursor(btn)
+			btn.Background(ui.Transparent).Children(func() {
+				cds.IconView(c, iconName, cds.IconSizeXS, glyph)
+				ui.Text(c, grp.header).
+					Font(cds.FontSans).
+					FontSize(cds.TextMicro).
+					FontWeight(400).
+					TextColor(fg).
+					SingleLine().
+					Grow(1).
+					MinWidth(0)
+			})
+			if btn.Clicked() {
+				a.revealCodeSidebarTarget(projPath, taskID, "", false)
+			}
+			if a.miniIconActionCompact(c, pal, "plus", "在 "+grp.header+" 中新建会话", false).Clicked() {
+				if task := a.findTaskByID(taskID); task != nil {
+					a.selectCodeTask(task.ID)
+					a.openLauncherForPane(task, task.activePaneID)
+				}
+			}
+		})
+		row.ContextMenu(func(m *ui.Menu) {
+			task := a.findTaskByID(taskID)
+			if task == nil {
+				return
+			}
+			if m.Item("打开工作区").Chosen() {
+				a.revealCodeSidebarTarget(task.ProjectPath, task.ID, "", false)
+			}
+			if m.Item("新建会话").Chosen() {
+				a.selectCodeTask(task.ID)
+				a.openLauncherForPane(task, task.activePaneID)
+			}
+			if m.Item("重命名工作区").Chosen() {
+				a.startSidebarRename(task.ID, "", false, task.Title)
+			}
+			m.Separator()
+			if m.Item("归档工作区").Chosen() {
+				a.setCodeTaskArchived(task.ID, true)
+			}
+			if m.Item("删除工作区").Chosen() {
+				a.code.confirmDeleteID = task.ID
+			}
+		})
 	})
 }
 
@@ -799,6 +817,9 @@ func (a *App) renderSidebarSessionRow(c *ui.Context, pal cds.Palette, item sideb
 		Gap(6).
 		Checked(item.active).
 		Label(label)
+	if item.tooltip != "" {
+		btn.Tooltip(item.tooltip)
+	}
 	cds.InteractiveCursor(btn)
 
 	bg, fg, glyph := ui.Transparent, pal.TextSecondary, pal.TextMuted
@@ -855,25 +876,12 @@ func (a *App) renderSidebarSessionRow(c *ui.Context, pal cds.Palette, item sideb
 			if m.Item("重命名").Chosen() {
 				a.startSidebarRename(task.ID, tabID, false, label)
 			}
-			if m.Item("关闭会话").Chosen() {
+			if m.Item("删除会话").Chosen() {
 				a.closeWorkspaceAgentTab(task, tabID)
 			}
-			m.Separator()
-			if m.Item("归档").Chosen() {
-				a.setCodeTaskArchived(task.ID, true)
-			}
-			if m.Item("删除").Chosen() {
-				a.code.confirmDeleteID = task.ID
-			}
 
-		case sidebarSessionCLI, sidebarSessionShell:
-			openLabel := "打开会话"
-			closeLabel := "关闭会话"
-			if item.kind == sidebarSessionShell {
-				openLabel = "打开终端"
-				closeLabel = "关闭终端"
-			}
-			if m.Item(openLabel).Chosen() {
+		case sidebarSessionCLI:
+			if m.Item("打开会话").Chosen() {
 				a.revealCodeSidebarTarget(task.ProjectPath, task.ID, tabID, true)
 			}
 			canSplit := paneLeafCount(task.paneRoot) < maxWorkspaceSplitLeaves
@@ -892,34 +900,8 @@ func (a *App) renderSidebarSessionRow(c *ui.Context, pal cds.Palette, item sideb
 			if m.Item("重命名").Chosen() {
 				a.startSidebarRename(task.ID, tabID, true, label)
 			}
-			if m.Item(closeLabel).Chosen() {
+			if m.Item("删除会话").Chosen() {
 				a.closeWorkspaceTermTab(task, tabID)
-			}
-			m.Separator()
-			if m.Item("归档").Chosen() {
-				a.setCodeTaskArchived(task.ID, true)
-			}
-			if m.Item("删除").Chosen() {
-				a.code.confirmDeleteID = task.ID
-			}
-
-		case sidebarSessionEmptyTask:
-			if m.Item("打开").Chosen() {
-				a.revealCodeSidebarTarget(task.ProjectPath, task.ID, "", false)
-			}
-			if m.Item("新建会话").Chosen() {
-				a.selectCodeTask(task.ID)
-				a.openLauncherForPane(task, task.activePaneID)
-			}
-			m.Separator()
-			if m.Item("重命名").Chosen() {
-				a.startSidebarRename(task.ID, "", false, task.Title)
-			}
-			if m.Item("归档").Chosen() {
-				a.setCodeTaskArchived(task.ID, true)
-			}
-			if m.Item("删除").Chosen() {
-				a.code.confirmDeleteID = task.ID
 			}
 		}
 	})
@@ -1079,7 +1061,7 @@ func codeProjectRow(
 			}
 			if sessionCount > 0 {
 				ui.Text(c, fmt.Sprint(sessionCount)).
-					FontSize(11).
+					FontSize(cds.TextMicro).
 					FontWeight(400).
 					TextColor(pal.TextMuted.Alpha(0.75)).
 					Padding(0, 2).
@@ -1119,7 +1101,7 @@ func (a *App) selectCodeEngine(engineID string) {
 			sess = a.code.sessions[task.TabID]
 		}
 		if sess != nil && (sess.running || sess.starting) {
-			a.Notify("任务运行中，请先停止后再切换引擎")
+			a.Notify("会话运行中，请先停止后再切换引擎")
 			return
 		}
 		a.code.selectedEngine = engineID
@@ -1208,4 +1190,293 @@ func boolWeight(active bool) int {
 		return 600
 	}
 	return 400
+}
+
+// codeSidebarCollapsedRail renders the 56px ADE mode collapsed rail preserving
+// both upper (project monogram badges) and lower (active project session icons)
+// sections via FloatingSplit.
+func (a *App) codeSidebarCollapsedRail(c *ui.Context, pal cds.Palette) {
+	a.ensureCodeInit()
+	if a.code.sidebarSplitPercent < codeMinSidebarSplitPct || a.code.sidebarSplitPercent > codeMaxSidebarSplitPct {
+		a.code.sidebarSplitPercent = codeDefaultSidebarSplitPct
+	}
+
+	ui.Column(c).
+		FillWidth().
+		Grow(1).
+		MinHeight(0).
+		Padding(cds.Space1, 0, cds.Space1, 0).
+		Label("项目会话窄栏").
+		Children(func() {
+			splitChanged := cds.FloatingSplit(c, pal, &a.code.sidebarSplitPercent, true,
+				func() {
+					a.codeSidebarRailProjectsPane(c, pal)
+				},
+				func() {
+					a.codeSidebarRailSessionsPane(c, pal)
+				},
+			)
+			a.code.sidebarSplitPercent = min(max(a.code.sidebarSplitPercent, codeMinSidebarSplitPct), codeMaxSidebarSplitPct)
+			if splitChanged && a.deps.SaveSetting != nil {
+				_ = a.deps.SaveSetting("native.ui.codeSidebarSplitPercent", float64(a.code.sidebarSplitPercent))
+			}
+		})
+}
+
+func (a *App) codeSidebarRailProjectsPane(c *ui.Context, pal cds.Palette) {
+	ui.Column(c).Fill().MinHeight(0).AlignItems(ui.Center).Label("项目窄栏区").Children(func() {
+		ui.Scroll(c).
+			FillWidth().
+			Grow(1).
+			MinHeight(0).
+			AlignItems(ui.Center).
+			Gap(cds.Space1).
+			Padding(cds.Space1, 0).
+			Children(func() {
+				for _, proj := range a.code.projects {
+					c.Key("rail-proj:" + proj.Path)
+					active := sameCodePath(proj.Path, a.code.activeProject)
+					name := proj.Name
+					if strings.TrimSpace(name) == "" {
+						name = a.projectDisplayName(proj.Path)
+					}
+					pending := a.projectPendingSummary(proj.Path)
+					projStatus := cds.StatusReady
+					switch {
+					case pending.Count > 0:
+						projStatus = cds.StatusPending
+					case pending.ErrorCount > 0:
+						projStatus = cds.StatusError
+					case pending.RunningCount > 0:
+						projStatus = cds.StatusRunning
+					case pending.UnreadCount > 0 && !active:
+						projStatus = cds.StatusActive
+					}
+					projItem := proj
+					projPath := proj.Path
+
+					btn := ui.ButtonBase(c).
+						Size(36, 36).
+						Radius(10).
+						Shrink(0).
+						Center().
+						Checked(active).
+						Label(name).
+						Tooltip(name)
+					cds.InteractiveCursor(btn)
+					bg, border := ui.Transparent, ui.Transparent
+					switch {
+					case active:
+						bg, border = pal.BrandSubtle, pal.Brand.Alpha(0.55)
+					case btn.Pressed():
+						bg = pal.SurfacePressed
+					case btn.Hovered():
+						bg = pal.SurfaceHover
+					}
+					btn.Background(bg).Border(1.5, border).Transition(cds.ColorTransition(c)).FocusRing(true)
+					btn.Children(func() {
+						renderProjectMonogramBadge(c, name, projPath, projItem.BadgeText, projItem.BadgeColor, 30)
+						if projStatus == cds.StatusRunning || projStatus == cds.StatusPending || projStatus == cds.StatusError || projStatus == cds.StatusActive {
+							_ = ui.Box(c).
+								Absolute().
+								Right(0).
+								Bottom(0).
+								Size(8, 8).
+								Radius(4).
+								Background(cds.StatusColor(pal, projStatus)).
+								Border(1.5, pal.CanvasBg)
+						}
+					})
+					btn.ContextMenu(func(m *ui.Menu) {
+						if m.Item("显示设置…").Chosen() {
+							a.openProjectDisplayModal(projItem)
+						}
+						if m.Item("新建会话").Chosen() {
+							a.openNewCodeTaskModal(projPath)
+						}
+						if m.Item("在独立分支工作区中新建会话").Chosen() {
+							a.openNewWorktreeTaskModal(projPath)
+						}
+						if a.deps.ShowInFolder != nil {
+							if m.Item("在资源管理器中显示").Chosen() {
+								if err := a.deps.ShowInFolder(projPath); err != nil {
+									a.Notify("无法打开目录：" + err.Error())
+								}
+							}
+						}
+						m.Separator()
+						if m.Item("移除项目").Chosen() {
+							a.removeCodeProject(projPath)
+						}
+					})
+					if btn.Clicked() {
+						a.selectCodeProject(projPath)
+					}
+				}
+				if cds.RailButton(c, pal, "plus", "添加项目", false).Clicked() {
+					a.addCodeProject()
+				}
+			})
+	})
+}
+
+func (a *App) codeSidebarRailSessionsPane(c *ui.Context, pal cds.Palette) {
+	activeProj := a.code.activeProject
+	var groups []sidebarWorkspaceGroup
+	if activeProj != "" {
+		groups, _, _ = a.collectProjectSidebarGroups(activeProj)
+	}
+
+	ui.Column(c).Fill().MinHeight(0).AlignItems(ui.Center).Gap(cds.Space1).Label("会话窄栏区").Children(func() {
+		ui.Box(c).Width(28).Height(1).Shrink(0).Background(pal.Border.Alpha(0.55))
+
+		ui.Scroll(c).
+			FillWidth().
+			Grow(1).
+			MinHeight(0).
+			AlignItems(ui.Center).
+			Gap(cds.Space1).
+			Padding(cds.Space1, 0).
+			Children(func() {
+				overlayActive := a.code.hasMainOverlay(&a.code.files)
+				for gi, grp := range groups {
+					if len(grp.sessions) == 0 && shouldShowSidebarWorkspaceHeader(groups, gi) {
+						c.Key("rail-ws:" + grp.task.ID)
+						a.renderSidebarRailWorkspaceIcon(c, pal, grp, grp.task.ID == a.code.activeTaskID && !overlayActive)
+						continue
+					}
+					for _, item := range grp.sessions {
+						c.Key("rail-sess:" + item.task.ID + ":" + item.tabID)
+						a.renderSidebarRailSessionIcon(c, pal, item)
+					}
+				}
+				if activeProj != "" {
+					if cds.IconButtonSized(c, pal, "plus", "新建会话", cds.ButtonHeightSM, false).Clicked() {
+						a.openNewCodeTaskModal(activeProj)
+					}
+				}
+			})
+	})
+}
+
+func (a *App) renderSidebarRailWorkspaceIcon(c *ui.Context, pal cds.Palette, grp sidebarWorkspaceGroup, active bool) {
+	icon := "folder"
+	if grp.task.WorkspaceKind == codedb.WorkspaceKindManagedWorktree || grp.task.WorkspaceKind == codedb.WorkspaceKindAdoptedWorktree {
+		icon = "branch"
+	}
+	tip := grp.tip
+	if tip == "" {
+		tip = grp.header
+	}
+	taskID := grp.task.ID
+	projPath := grp.task.ProjectPath
+	btn := ui.ButtonBase(c).
+		Size(cds.ButtonHeightMD, cds.ButtonHeightMD).
+		Radius(cds.RadiusBtnMD).
+		Shrink(0).
+		Center().
+		Checked(active).
+		Label("工作区 " + grp.header).
+		Tooltip(tip)
+	cds.InteractiveCursor(btn)
+	bg, border, glyph := ui.Transparent, ui.Transparent, pal.TextMuted
+	switch {
+	case active:
+		bg, border, glyph = cds.ActiveToggleColors(pal)
+	case btn.Pressed():
+		bg, glyph = pal.SurfacePressed, pal.TextPrimary
+	case btn.Hovered():
+		bg, glyph = pal.SurfaceHover, pal.TextPrimary
+	}
+	btn.Background(bg).Border(1, border).Transition(cds.ColorTransition(c)).FocusRing(true)
+	btn.Children(func() {
+		cds.IconView(c, icon, cds.IconSizeMD, glyph)
+	})
+	btn.ContextMenu(func(m *ui.Menu) {
+		task := a.findTaskByID(taskID)
+		if task == nil {
+			return
+		}
+		if m.Item("打开工作区").Chosen() {
+			a.revealCodeSidebarTarget(task.ProjectPath, task.ID, "", false)
+		}
+		if m.Item("新建会话").Chosen() {
+			a.selectCodeTask(task.ID)
+			a.openLauncherForPane(task, task.activePaneID)
+		}
+		m.Separator()
+		if m.Item("归档工作区").Chosen() {
+			a.setCodeTaskArchived(task.ID, true)
+		}
+		if m.Item("删除工作区").Chosen() {
+			a.code.confirmDeleteID = task.ID
+		}
+	})
+	if btn.Clicked() {
+		a.revealCodeSidebarTarget(projPath, taskID, "", false)
+	}
+}
+
+func (a *App) renderSidebarRailSessionIcon(c *ui.Context, pal cds.Palette, item sidebarSessionItem) {
+	tip := item.label
+	if item.tooltip != "" {
+		tip = item.tooltip
+	}
+	taskID := item.task.ID
+	tabID := item.tabID
+	btn := ui.ButtonBase(c).
+		Size(cds.ButtonHeightMD, cds.ButtonHeightMD).
+		Radius(cds.RadiusBtnMD).
+		Shrink(0).
+		Center().
+		Checked(item.active).
+		Label(item.label).
+		Tooltip(tip)
+	cds.InteractiveCursor(btn)
+	bg, border, glyph := ui.Transparent, ui.Transparent, pal.TextMuted
+	switch {
+	case item.active:
+		bg, border, glyph = cds.ActiveToggleColors(pal)
+	case btn.Pressed():
+		bg, glyph = pal.SurfacePressed, pal.TextPrimary
+	case btn.Hovered():
+		bg, glyph = pal.SurfaceHover, pal.TextPrimary
+	}
+	btn.Background(bg).Border(1, border).Transition(cds.ColorTransition(c)).FocusRing(true)
+	btn.Children(func() {
+		if len(item.brandHints) > 0 && cds.HasBrandIcon(item.brandHints...) {
+			cds.BrandIconWithFallback(c, pal, cds.IconSizeMD, item.fallback, glyph, glyph, item.brandHints...)
+		} else {
+			cds.IconView(c, item.fallback, cds.IconSizeMD, glyph)
+		}
+		if item.status.Dot != cds.StatusReady && item.status.Dot != cds.StatusSuccess {
+			_ = ui.Box(c).
+				Absolute().
+				Right(1).
+				Bottom(1).
+				Size(7, 7).
+				Radius(4).
+				Background(cds.StatusColor(pal, item.status.Dot)).
+				Border(1.5, pal.CanvasBg)
+		}
+	})
+	btn.ContextMenu(func(m *ui.Menu) {
+		task := a.findTaskByID(taskID)
+		if task == nil {
+			return
+		}
+		if m.Item("打开会话").Chosen() {
+			a.revealCodeSidebarTarget(task.ProjectPath, task.ID, tabID, item.isTerm)
+		}
+		if m.Item("删除会话").Chosen() {
+			if item.isTerm {
+				a.closeWorkspaceTermTab(task, tabID)
+			} else {
+				a.closeWorkspaceAgentTab(task, tabID)
+			}
+		}
+	})
+	if btn.Clicked() {
+		a.revealCodeSidebarTarget(item.task.ProjectPath, item.task.ID, item.tabID, item.isTerm)
+	}
 }

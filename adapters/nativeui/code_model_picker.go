@@ -43,9 +43,6 @@ func (a *App) renderCodeModelFlyout(c *ui.Context, pal cds.Palette, openSubKey *
 			Clip().
 			Label(sub.title)
 
-		ui.Row(c).FillWidth().Shrink(0).Padding(6, 10, 4, 10).Children(func() {
-			ui.Text(c, sub.title).FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextMuted).SingleLine()
-		})
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Gap(2).Children(func() {
 			for oi, opt := range sub.options {
 				c.Key(fmt.Sprintf("flyout-%d-%s", oi, opt.Key))
@@ -117,7 +114,7 @@ func (a *App) renderCodeModelSelectorPopover(
 		openPtr = &sess.modelMenuOpen
 	}
 	ui.PopoverBase(c, anchor, openPtr, func(panel ui.Element) {
-		panel.Width(292).
+		panel.Width(312).
 			MaxHeight(400).
 			Margin(4, 0, 4, 0).
 			Radius(12).
@@ -125,7 +122,8 @@ func (a *App) renderCodeModelSelectorPopover(
 			Border(1, pal.BorderStrong).
 			Shadow(0, 12, 32, 0, pal.ShadowLG).
 			Transition(cds.EnterPop(c)).
-			Clip()
+			Clip().
+			Label("模型")
 
 		// Scroll the currently selected model into view on the first frame the popover opens.
 		shown := ui.Local(panel, "shown", func() bool { return false })
@@ -135,12 +133,8 @@ func (a *App) renderCodeModelSelectorPopover(
 		lastHoverKey := ui.Local(panel, "hoverKey", func() string { return "" })
 		var activeSub codeModelFlyoutState
 
-		ui.Row(c).FillWidth().Shrink(0).Padding(10, 12, 4, 12).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "模型").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextMuted).SingleLine()
-		})
-
 		renderModelRow := func(
-			rowKey, baseName, effortLabel, desc string,
+			rowKey, baseName, provider, effortLabel, desc string,
 			brandHints []string,
 			selected, disabled bool,
 			flyoutTitle string,
@@ -148,6 +142,10 @@ func (a *App) renderCodeModelSelectorPopover(
 			onDirectSelect func(),
 		) {
 			hasSub := len(flyoutOpts) > 0
+			rowLabel := baseName
+			if provider != "" {
+				rowLabel = baseName + " · " + provider
+			}
 			row := ui.ButtonBase(c).
 				FillWidth().
 				Padding(7, 10).
@@ -155,7 +153,7 @@ func (a *App) renderCodeModelSelectorPopover(
 				Justify(ui.SpaceBetween).
 				AlignItems(ui.Center).
 				Gap(cds.Space2).
-				Label(baseName).
+				Label(rowLabel).
 				Checked(selected).
 				Disabled(disabled)
 			hovered := row.Hovered() && !disabled
@@ -211,7 +209,8 @@ func (a *App) renderCodeModelSelectorPopover(
 						}
 					})
 				})
-				ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+					renderModelProviderPill(c, pal, provider)
 					if selected {
 						cds.IconView(c, "check", cds.IconSizeSM, pal.Brand)
 					}
@@ -337,9 +336,10 @@ func (a *App) renderCodeModelSelectorPopover(
 							renderModelRow(
 								rowKey,
 								grp.BaseName,
+								grp.Provider,
 								effortLbl,
 								"",
-								[]string{grp.BaseKey, grp.BaseName},
+								modelBrandHints(grp.BaseKey, grp.BaseName, grp.Provider),
 								isGrpSelected,
 								turnRunning,
 								"思考强度",
@@ -350,7 +350,7 @@ func (a *App) renderCodeModelSelectorPopover(
 						}
 
 						v := grp.Variants[0]
-						itemLabel := strings.TrimSpace(v.Model.Name)
+						itemLabel := strings.TrimSpace(grp.BaseName)
 						if itemLabel == "" {
 							itemLabel = v.Model.ModelID
 						}
@@ -372,9 +372,10 @@ func (a *App) renderCodeModelSelectorPopover(
 						renderModelRow(
 							rowKey,
 							itemLabel,
+							grp.Provider,
 							effortLbl,
 							strings.TrimSpace(v.Model.Description),
-							[]string{v.Model.ModelID, itemLabel},
+							modelBrandHints(v.Model.ModelID, itemLabel, grp.Provider),
 							selected,
 							turnRunning,
 							"思考强度",

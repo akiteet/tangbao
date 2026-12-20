@@ -2,7 +2,6 @@ package nativeui
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"image"
 	"image/png"
@@ -15,7 +14,6 @@ import (
 
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/agent"
-	"tangbao/internal/group"
 	"tangbao/internal/provider"
 	"tangbao/internal/tangma"
 )
@@ -169,11 +167,11 @@ func TestRenderDefaultVisionModelSettingEmptyState(t *testing.T) {
 func TestComposerGatingSingleChatAndHeterogeneousGroupVisionFallback(t *testing.T) {
 	dir := t.TempDir()
 	imgPath := writeNativeVisionTestPNG(t, dir, "bug.png")
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
-	// Add a second vision-capable Baozi for heterogeneous group testing.
-	visionDir := filepath.Join(dir, "baozis", "vision-mate")
+	// Add a second vision-capable Companion for heterogeneous group testing.
+	visionDir := filepath.Join(dir, "companions", "vision-mate")
 	if err := os.MkdirAll(visionDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -226,41 +224,31 @@ func TestComposerGatingSingleChatAndHeterogeneousGroupVisionFallback(t *testing.
 		},
 	}
 
-	var groupInputs []agent.Message
-	app.deps.Groups = group.NewService(
-		group.NewStore(dir),
-		group.TurnRunnerFunc(func(_ context.Context, req group.TurnRequest, _ func(string)) (group.TurnResult, error) {
-			groupInputs = append(groupInputs, req.Input)
-			return group.TurnResult{Content: "ok", StopReason: "stop"}, nil
-		}),
-		nil, nil, group.DefaultConfig(),
-	)
-
 	app.ensureBotInit()
 	app.refreshProviders()
-	app.reloadBaozis()
+	app.reloadCompanions()
 	tt.Frame()
 
-	// 1. Single-chat text-only Baozi WITHOUT Vision Model -> blocked with actionable Settings message.
+	// 1. Single-chat text-only Companion WITHOUT Vision Model -> blocked with actionable Settings message.
 	th := app.activeThread()
 	th.attachments = cds.ComposerAttachments{Files: []cds.ComposerAttachment{{Path: imgPath}}}
 	if app.sendBotInput(th.tabID, "帮我看看图", &th.attachments) {
-		t.Fatal("expected text-only Baozi without Vision Model to reject image attachment")
+		t.Fatal("expected text-only Companion without Vision Model to reject image attachment")
 	}
 	if !strings.Contains(th.attachments.Error, "设置 → 模型与供应商 → 视觉模型") {
 		t.Fatalf("expected actionable Vision Model hint, got %q", th.attachments.Error)
 	}
 
-	// 2. Enable Vision Model in Settings dynamically -> single-chat text-only Baozi now accepts image,
+	// 2. Enable Vision Model in Settings dynamically -> single-chat text-only Companion now accepts image,
 	// omits raw Images, records Attachment MediaType/SHA256, and surfaces inspect_image hint.
 	if err := app.deps.SaveSetting(provider.DefaultVisionModelSetting, "p1\x00vision-model"); err != nil {
 		t.Fatal(err)
 	}
 	th.attachments = cds.ComposerAttachments{Files: []cds.ComposerAttachment{{Path: imgPath}}}
 	if !app.sendBotInput(th.tabID, "帮我看看图", &th.attachments) {
-		t.Fatalf("expected text-only Baozi with Vision Model to accept image, got err=%q", th.attachments.Error)
+		t.Fatalf("expected text-only Companion with Vision Model to accept image, got err=%q", th.attachments.Error)
 	}
-	waitS3P6Group(t, tt, func() bool { return th.turnDone == nil })
+	waitBotCondition(t, tt, func() bool { return th.turnDone == nil })
 	select {
 	case sent := <-requests:
 		last := sent[len(sent)-1]
@@ -276,49 +264,6 @@ func TestComposerGatingSingleChatAndHeterogeneousGroupVisionFallback(t *testing.
 		}
 	default:
 		t.Fatal("expected request to reach provider")
-	}
-
-	// 3. Heterogeneous Group Chat (RoutingAllMembers: text-only default Baozi + vision-mate).
-	room := group.Group{
-		ID:          "mixed-room",
-		Name:        "混合群",
-		AdminID:     tangma.DefaultBaoziSlug,
-		Members:     []group.BaoziID{tangma.DefaultBaoziSlug, "vision-mate"},
-		RoutingMode: group.RoutingAllMembers,
-	}
-	if err := app.deps.Groups.Store().Create(room); err != nil {
-		t.Fatal(err)
-	}
-	app.reloadBotGroups()
-	app.selectBotGroup(room.ID)
-	gth := app.bot.groups.threads[room.ID]
-
-	// 3a. With Vision Model disabled, RoutingAllMembers includes text-only member -> rejected cleanly.
-	if err := app.deps.SaveSetting(provider.DefaultVisionModelSetting, ""); err != nil {
-		t.Fatal(err)
-	}
-	gth.attachments = cds.ComposerAttachments{Files: []cds.ComposerAttachment{{Path: imgPath}}}
-	if app.sendBotGroup(room, gth, "大家看看截图") {
-		t.Fatal("expected heterogeneous RoutingAllMembers group without Vision Model to reject image")
-	}
-	if !strings.Contains(gth.attachments.Error, "视觉模型") {
-		t.Fatalf("expected Vision Model error, got %q", gth.attachments.Error)
-	}
-
-	// 3b. With Vision Model enabled, heterogeneous group allows send and carries both native Images (for vision-mate) and Attachments (for text-only member).
-	if err := app.deps.SaveSetting(provider.DefaultVisionModelSetting, "p1\x00vision-model"); err != nil {
-		t.Fatal(err)
-	}
-	gth.attachments = cds.ComposerAttachments{Files: []cds.ComposerAttachment{{Path: imgPath}}}
-	if !app.sendBotGroup(room, gth, "大家看看截图") {
-		t.Fatalf("expected heterogeneous group with Vision Model to allow image, err=%q", gth.attachments.Error)
-	}
-	waitS3P6Group(t, tt, func() bool { return gth.cancel == nil })
-	if len(groupInputs) != 2 {
-		t.Fatalf("expected 2 group member turns, got %d", len(groupInputs))
-	}
-	if len(groupInputs[0].Images) != 1 || len(groupInputs[0].Attachments) != 1 || groupInputs[0].Attachments[0].MediaType != "image/png" {
-		t.Fatalf("expected heterogeneous group input to preserve Images and MediaType attachment: %+v", groupInputs[0])
 	}
 }
 

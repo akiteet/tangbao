@@ -110,7 +110,7 @@ type visionTool struct {
 func (visionTool) Name() string { return VisionToolName }
 
 func (visionTool) Description() string {
-	return "Inspect a local image file using the configured Vision Model and return a concise, accurate visual observation (including visible text/OCR, UI elements, layout, and key details). Only for text-only models when an image attachment path is provided."
+	return "Inspect a local image file using the configured Vision Model and return a concise, accurate visual observation (including visible text/OCR, UI elements, layout, and key details). Only for text-only models when an image attachment path is provided. Requires approval."
 }
 
 func (visionTool) Schema() json.RawMessage {
@@ -138,13 +138,10 @@ func (t visionTool) resolveImagePath(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("path is required")
 	}
-	if filepath.IsAbs(raw) {
-		return filepath.Clean(raw), nil
+	if strings.TrimSpace(t.root) == "" {
+		return "", errors.New("workspace root is required")
 	}
-	if strings.TrimSpace(t.root) != "" {
-		return t.confinedPath(raw)
-	}
-	return filepath.Abs(filepath.Clean(raw))
+	return t.imagePath(raw)
 }
 
 func (t visionTool) Run(ctx context.Context, input json.RawMessage) (string, error) {
@@ -161,6 +158,13 @@ func (t visionTool) Run(ctx context.Context, input json.RawMessage) (string, err
 	resolved, err := t.resolveImagePath(req.Path)
 	if err != nil {
 		return "", err
+	}
+	if msg, ok, err := t.approve(ctx, approvalPayload(ToolApprovalPayload{
+		Tool:    VisionToolName,
+		Path:    resolved,
+		Command: strings.TrimSpace(req.Question),
+	})); !ok {
+		return msg, err
 	}
 	f, err := os.Open(resolved)
 	if err != nil {

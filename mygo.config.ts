@@ -8,14 +8,14 @@ const localKey = process.env.APPDATA
   ? join(process.env.APPDATA, "tangbao-update-keys", "current", "mygo-update.key")
   : undefined;
 
-const updateURL = process.env.TANGBAO_UPDATE_URL?.trim() || "https://updates.tangbao.app";
-const updateGitHub = process.env.TANGBAO_UPDATE_GITHUB?.trim();
+const updateURL = process.env.TANGBAO_UPDATE_URL?.trim();
+const updateGitHub = process.env.TANGBAO_UPDATE_GITHUB?.trim() || "akiteet/tangbao";
 
 export default defineConfig({
   name: "糖包",
   slug: "tangbao",
   identifier: "app.tangbao.desktop",
-  version: "0.1.0",
+  version: "0.1.1",
   publisher: "糖包",
   icon: "build/assets/icon.png",
   out: "build",
@@ -25,7 +25,7 @@ export default defineConfig({
   },
   updates: {
     publicKey: updatePublicKey.trim(),
-    ...(updateGitHub ? { github: updateGitHub } : { url: updateURL }),
+    ...(updateURL ? { url: updateURL } : { github: updateGitHub }),
     privateKey: localKey && existsSync(localKey) ? localKey : undefined,
     deltas: 0,
   },

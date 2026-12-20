@@ -32,8 +32,8 @@ func (a *App) codePaletteItems() []cds.CommandItem {
 		},
 		{
 			ID:       cmdCodeNewTask,
-			Title:    "新建工作区",
-			Subtitle: "在当前项目中创建新的工作区",
+			Title:    "新建会话 / 工作区",
+			Subtitle: "在当前项目或分支工作区中新建会话或终端",
 			Category: "糖码",
 			Icon:     "plus",
 		},
@@ -61,7 +61,7 @@ func (a *App) codePaletteItems() []cds.CommandItem {
 		{
 			ID:       cmdCodeRefreshEngines,
 			Title:    "刷新编程引擎",
-			Subtitle: "重新检测本地可用的 ACP 引擎",
+			Subtitle: "重新检测本地可用的编程引擎",
 			Category: "糖码",
 			Icon:     "refresh",
 		},
@@ -103,7 +103,7 @@ func (a *App) codePaletteItems() []cds.CommandItem {
 		if sess := a.code.sessions[task.TabID]; sess != nil && (sess.running || sess.starting) {
 			items = append(items, cds.CommandItem{
 				ID:       cmdCodeStopSession,
-				Title:    "停止当前任务",
+				Title:    "停止当前会话",
 				Subtitle: "中止正在运行的编程引擎回合",
 				Category: "糖码",
 				Icon:     "stop",
@@ -121,7 +121,7 @@ func (a *App) onCodeCommand(id string) bool {
 		return true
 	case cmdCodeNewTask:
 		a.workspace = cds.WorkspaceCode
-		a.createCodeTask(a.code.activeProject)
+		a.openNewCodeTaskModal(a.code.activeProject)
 		return true
 	case cmdCodeToggleFiles:
 		a.workspace = cds.WorkspaceCode

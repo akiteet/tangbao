@@ -160,8 +160,8 @@ func (s *Service) CheckSkillUpdate(ctx context.Context, skillPath string, fetchB
 }
 
 // CheckAllSkillUpdates checks updates concurrently for all installed updatable skills.
-func (s *Service) CheckAllSkillUpdates(ctx context.Context, projectID string, baoziSlugs []string, fetchBytes func(context.Context, string) ([]byte, error)) ([]SkillUpdateStatus, error) {
-	set, err := s.CodeResourcesAllBaozis(projectID, baoziSlugs)
+func (s *Service) CheckAllSkillUpdates(ctx context.Context, projectID string, companionSlugs []string, fetchBytes func(context.Context, string) ([]byte, error)) ([]SkillUpdateStatus, error) {
+	set, err := s.CodeResourcesAllCompanions(projectID, companionSlugs)
 	if err != nil {
 		return nil, err
 	}
@@ -242,6 +242,9 @@ func (s *Service) UpdateSkill(ctx context.Context, skillPath string, force bool,
 		repoURL := strings.TrimSpace(meta.RepoURL)
 		if repoURL == "" {
 			repoURL, nextMeta.Ref, nextMeta.Subdir = splitGitRepoRefAndSubdir(meta.SourceURL)
+		}
+		if err := validateSkillSubdir(nextMeta.Subdir); err != nil {
+			return CodeSkill{}, err
 		}
 		cloneDir := filepath.Join(stageParent, "repo")
 		if err := gitShallowClone(ctx, repoURL, nextMeta.Ref, cloneDir); err != nil {
@@ -384,14 +387,14 @@ func (s *Service) UpdateSkill(ctx context.Context, skillPath string, force bool,
 	}
 	_ = os.RemoveAll(backupDir)
 
-	source, ownerBaozi := inferScopeFromSkillDir(s.Dir, skillDir)
+	source, ownerCompanion := inferScopeFromSkillDir(s.Dir, skillDir)
 	return CodeSkill{
 		Name:                   name,
 		Description:            desc,
 		Path:                   filepath.Join(skillDir, "SKILL.md"),
 		Dir:                    skillDir,
 		Source:                 source,
-		OwnerBaozi:             ownerBaozi,
+		OwnerCompanion:             ownerCompanion,
 		SourceType:             nextMeta.SourceType,
 		SourceURL:              nextMeta.SourceURL,
 		SourcePath:             nextMeta.SourcePath,
@@ -414,7 +417,7 @@ func inferSourceTypeFromURL(rawURL string) string {
 	return "git"
 }
 
-func inferScopeFromSkillDir(serviceDir, skillDir string) (source, ownerBaozi string) {
+func inferScopeFromSkillDir(serviceDir, skillDir string) (source, ownerCompanion string) {
 	parent := filepath.Dir(skillDir)
 	grand := filepath.Dir(parent)
 	if filepath.Base(grand) == ".tangbao" {
@@ -422,11 +425,11 @@ func inferScopeFromSkillDir(serviceDir, skillDir string) (source, ownerBaozi str
 	}
 	if strings.TrimSpace(serviceDir) != "" {
 		if baseAbs, err := filepath.Abs(serviceDir); err == nil {
-			baozisRoot := filepath.Join(baseAbs, "baozis")
-			if rel, relErr := filepath.Rel(baozisRoot, skillDir); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			companionsRoot := filepath.Join(baseAbs, "companions")
+			if rel, relErr := filepath.Rel(companionsRoot, skillDir); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 				parts := strings.Split(rel, string(filepath.Separator))
 				if len(parts) >= 3 && parts[1] == "skills" {
-					return "baozi", parts[0]
+					return "companion", parts[0]
 				}
 			}
 		}
@@ -435,11 +438,20 @@ func inferScopeFromSkillDir(serviceDir, skillDir string) (source, ownerBaozi str
 }
 
 func gitRemoteHeadSHA(ctx context.Context, repoURL, ref string) (string, error) {
-	target := "HEAD"
-	if strings.TrimSpace(ref) != "" {
-		target = strings.TrimSpace(ref)
+	cleanURL, err := validateGitRepoURL(repoURL)
+	if err != nil {
+		return "", err
 	}
-	cmd := exec.CommandContext(ctx, "git", "ls-remote", repoURL, target)
+	cleanRef, err := validateGitRef(ref)
+	if err != nil {
+		return "", err
+	}
+	target := "HEAD"
+	if cleanRef != "" {
+		target = cleanRef
+	}
+	cmd := exec.CommandContext(ctx, "git", "ls-remote", "--", cleanURL, target)
+	cmd.Env = gitSkillEnv()
 	hideCommandWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

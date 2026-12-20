@@ -24,7 +24,7 @@ type Session struct {
 	healthMu                sync.RWMutex
 	agent                   *agent.Session
 	systemPrompt            string
-	path, root, baozi, chat string
+	path, root, companion, chat string
 	memory                  *memory.Session
 	defaultPermission       indexdb.PermissionMode
 	permissionMode          string
@@ -34,12 +34,13 @@ type Session struct {
 	cacheKey                string
 	startDeps               StartDeps
 	resourceProject         string
-	baoziName               string
+	companionName               string
 	toolNames               []string
 	disabledSkills          []string
 	skillsDirty             bool
 	skillsRefreshWaiter     chan struct{}
 	recalledTopics          []string
+	lastDynamicTokens       int
 	lastFlushCount          int
 	lastCompactedAt         time.Time
 	lastBreakdown           agent.ContextBreakdown
@@ -161,7 +162,7 @@ func (sess *Session) buildJournalRecord(m agent.Message) sessionlog.Record {
 // SessionContextHealth is a read-only snapshot of a session's context layers and memory activity.
 type SessionContextHealth struct {
 	TabID           string                 `json:"tabId"`
-	BaoziSlug       string                 `json:"baoziSlug"`
+	CompanionSlug       string                 `json:"companionSlug"`
 	Active          bool                   `json:"active"`
 	Busy            bool                   `json:"busy"`
 	Breakdown       agent.ContextBreakdown `json:"breakdown"`
@@ -196,9 +197,9 @@ func (s *Service) Register(tabID string, started StartedSession) error {
 	sess := &Session{
 		agent: started.Agent, systemPrompt: started.Prompt, providerID: started.ProviderID, model: started.Model,
 		reasoningEffort: started.reasoningEffort, reasoningEffortSet: started.reasoningEffortSet,
-		path: started.path, root: started.root, baozi: started.baozi, chat: started.chat, memory: started.memory,
+		path: started.path, root: started.root, companion: started.companion, chat: started.chat, memory: started.memory,
 		defaultPermission: started.permission, cacheKey: cacheKey,
-		startDeps: started.startDeps, resourceProject: started.resourceProject, baoziName: started.baoziName,
+		startDeps: started.startDeps, resourceProject: started.resourceProject, companionName: started.companionName,
 		toolNames: append([]string(nil), started.toolNames...), disabledSkills: append([]string(nil), started.disabledSkills...),
 	}
 	if sess.memory != nil {
@@ -400,15 +401,15 @@ func (s *Service) SetPermissionMode(tabID, mode string) error {
 	if err != nil {
 		return err
 	}
-	if s.Deps.Index != nil && session.baozi != "" {
+	if s.Deps.Index != nil && session.companion != "" {
 		s.grantMu.Lock()
 		defer s.grantMu.Unlock()
-		grant, err := s.loadGrant(session.baozi, session.defaultPermission)
+		grant, err := s.loadGrant(session.companion, session.defaultPermission)
 		if err != nil {
 			return err
 		}
 		grant.Mode = permission
-		return s.Deps.Index.UpsertGrant(context.Background(), session.baozi, grant)
+		return s.Deps.Index.UpsertGrant(context.Background(), session.companion, grant)
 	}
 	session.configMu.Lock()
 	session.permissionMode = mode
@@ -485,13 +486,17 @@ func (s *Service) ContextHealth(tabID string) SessionContextHealth {
 	}
 	session.mu.Lock()
 	busy := session.running || session.stopping || session.compacting
-	baozi := session.baozi
+	companion := session.companion
 	var bd agent.ContextBreakdown
 	computed := false
 	if !busy && session.agent != nil {
 		bd = computeSessionBreakdown(session.agent, session.systemPrompt)
 		computed = true
 		session.healthMu.Lock()
+		if bd.DynamicTokens == 0 && session.lastDynamicTokens > 0 {
+			bd.DynamicTokens = session.lastDynamicTokens
+			bd.TotalTokens += session.lastDynamicTokens
+		}
 		session.lastBreakdown = bd
 		session.hasLastBreakdown = true
 		session.healthMu.Unlock()
@@ -509,7 +514,7 @@ func (s *Service) ContextHealth(tabID string) SessionContextHealth {
 
 	return SessionContextHealth{
 		TabID:           tabID,
-		BaoziSlug:       baozi,
+		CompanionSlug:       companion,
 		Active:          true,
 		Busy:            busy,
 		Breakdown:       bd,
@@ -532,11 +537,11 @@ func (s *Service) coldContextHealth(tabID string) SessionContextHealth {
 	s.coldMu.Unlock()
 
 	health := SessionContextHealth{TabID: tabID}
-	baozi, chat, err := baoziChat(tabID)
+	companion, chat, err := companionChat(tabID)
 	if err != nil {
 		return health
 	}
-	health.BaoziSlug = baozi
+	health.CompanionSlug = companion
 
 	var messages []agent.Message
 	var frozen string
@@ -544,13 +549,13 @@ func (s *Service) coldContextHealth(tabID string) SessionContextHealth {
 	window := agent.DefaultContextWindow
 	threshold := 80
 
-	if baozi != "" && s.Deps.Memory != nil {
-		if owner, err := s.Deps.Memory.StartSession(baozi, memory.SessionKindBaozi, chat+".jsonl"); err == nil {
+	if companion != "" && s.Deps.Memory != nil {
+		if owner, err := s.Deps.Memory.StartSession(companion, memory.SessionKindCompanion, chat+".jsonl"); err == nil {
 			frozen = buildFrozenMemory(owner)
 			if loaded, loadErr := LoadSession(owner.LogPath()); loadErr == nil {
 				messages = loaded
 			}
-			if spec, specErr := LoadBaoziSpec(baozi, owner.FrozenSnapshot().Persona); specErr == nil {
+			if spec, specErr := LoadCompanionSpec(companion, owner.FrozenSnapshot().Persona); specErr == nil {
 				if s.Deps.LoadContextSettings != nil {
 					if cfg, cfgErr := s.Deps.LoadContextSettings(spec.ProviderID, spec.Model); cfgErr == nil {
 						if cfg.ContextWindow > 0 {
@@ -599,7 +604,7 @@ func (s *Service) coldContextHealth(tabID string) SessionContextHealth {
 	return health
 }
 
-// RefreshSessionSkills reloads the latest Baozi persona disabled_skills and
+// RefreshSessionSkills reloads the latest Companion persona disabled_skills and
 // skill directory contents for a session and updates its system prompt in place.
 // If a turn or compaction is currently in flight, it marks the session dirty and
 // schedules an automatic refresh as soon as the turn finishes (and before the
@@ -665,10 +670,10 @@ func (s *Service) applySkillRefreshLocked(session *Session, deps StartDeps) {
 	if session == nil || session.agent == nil {
 		return
 	}
-	if deps.BaoziResources == nil && deps.Resources == nil {
+	if deps.CompanionResources == nil && deps.Resources == nil {
 		deps = session.startDeps
 	}
-	if deps.BaoziResources == nil && deps.Resources == nil {
+	if deps.CompanionResources == nil && deps.Resources == nil {
 		deps = s.Deps.Start
 	}
 	if prompt, ok := s.rebuildSessionPrompt(session, deps); ok {
@@ -682,9 +687,9 @@ func (s *Service) applySkillRefreshLocked(session *Session, deps StartDeps) {
 		return
 	}
 	session.configMu.RLock()
-	baozi := session.baozi
+	companion := session.companion
 	session.configMu.RUnlock()
-	if (baozi != "" && deps.BaoziResources == nil) || (baozi == "" && deps.Resources == nil) {
+	if (companion != "" && deps.CompanionResources == nil) || (companion == "" && deps.Resources == nil) {
 		session.skillsDirty = false
 	}
 }
@@ -695,8 +700,8 @@ func (s *Service) rebuildSessionPrompt(session *Session, deps StartDeps) (string
 	}
 	session.configMu.RLock()
 	startDeps := session.startDeps
-	baozi := session.baozi
-	baoziName := session.baoziName
+	companion := session.companion
+	companionName := session.companionName
 	disabledSkills := append([]string(nil), session.disabledSkills...)
 	sessionPath := session.path
 	resourceProject := session.resourceProject
@@ -704,35 +709,35 @@ func (s *Service) rebuildSessionPrompt(session *Session, deps StartDeps) (string
 	toolNames := append([]string(nil), session.toolNames...)
 	session.configMu.RUnlock()
 
-	if deps.BaoziResources == nil && deps.Resources == nil {
+	if deps.CompanionResources == nil && deps.Resources == nil {
 		deps = startDeps
 	}
-	if deps.BaoziResources == nil && deps.Resources == nil {
+	if deps.CompanionResources == nil && deps.Resources == nil {
 		deps = s.Deps.Start
 	}
-	if baozi != "" {
-		if deps.ComposeBaoziPrompt == nil || deps.BaoziResources == nil {
+	if companion != "" {
+		if deps.ComposeCompanionPrompt == nil || deps.CompanionResources == nil {
 			return "", false
 		}
 		personaPath := ""
 		if sessionPath != "" {
 			personaPath = filepath.Join(filepath.Dir(filepath.Dir(sessionPath)), "persona.md")
 		} else if s.Deps.StateDir != "" {
-			personaPath = filepath.Join(s.Deps.StateDir, "baozis", baozi, "persona.md")
+			personaPath = filepath.Join(s.Deps.StateDir, "companions", companion, "persona.md")
 		}
 		if personaPath != "" {
-			if liveSpec, ok := readBaoziSpecFromDisk(baozi, personaPath); ok {
+			if liveSpec, ok := readCompanionSpecFromDisk(companion, personaPath); ok {
 				if strings.TrimSpace(liveSpec.Name) != "" {
-					baoziName = liveSpec.Name
+					companionName = liveSpec.Name
 				}
 				disabledSkills = liveSpec.DisabledSkills
 				session.configMu.Lock()
-				session.baoziName = baoziName
+				session.companionName = companionName
 				session.disabledSkills = append([]string(nil), disabledSkills...)
 				session.configMu.Unlock()
 			}
 		}
-		res, err := deps.BaoziResources(resourceProject, baozi, disabledSkills)
+		res, err := deps.CompanionResources(resourceProject, companion, disabledSkills)
 		if err != nil {
 			return "", false
 		}
@@ -757,7 +762,7 @@ func (s *Service) rebuildSessionPrompt(session *Session, deps StartDeps) (string
 			session.toolNames = append([]string(nil), toolNames...)
 			session.configMu.Unlock()
 		}
-		return deps.ComposeBaoziPrompt(baoziName, baozi, globalInst, projInst, toolNames, res), true
+		return deps.ComposeCompanionPrompt(companionName, companion, globalInst, projInst, toolNames, res), true
 	}
 	if deps.ComposePrompt == nil || deps.Resources == nil {
 		return "", false
@@ -895,7 +900,7 @@ func (s *Service) ConfigureTurn(tabID string, deps Deps) error {
 		}
 		session.configMu.Unlock()
 	}
-	return s.configureContextForSession(session.agent, session.baozi, session.reasoningEffort, session.reasoningEffortSet, providerKind, session.providerID, session.model, setReasoning, deps)
+	return s.configureContextForSession(session.agent, session.companion, session.reasoningEffort, session.reasoningEffortSet, providerKind, session.providerID, session.model, setReasoning, deps)
 }
 func (s *Service) SetPrompt(tabID, prompt string) {
 	session, err := s.session(tabID)
@@ -910,7 +915,7 @@ func (s *Service) CompactSession(ctx context.Context, tabID string, emit func(ag
 	s.invalidateColdHealth(tabID)
 	session, err := s.session(tabID)
 	if err != nil {
-		return s.compactColdBaoziSession(ctx, tabID, emit)
+		return s.compactColdCompanionSession(ctx, tabID, emit)
 	}
 	session.mu.Lock()
 	if session.running || session.stopping || session.compacting {
@@ -949,9 +954,9 @@ func (s *Service) CompactSession(ctx context.Context, tabID string, emit func(ag
 	return s.compactNow(ctx, a, mem, emit)
 }
 
-func (s *Service) compactColdBaoziSession(ctx context.Context, tabID string, emit func(agent.Frame) error) error {
-	baozi, chat, err := baoziChat(tabID)
-	if err != nil || baozi == "" || s.Deps.Memory == nil {
+func (s *Service) compactColdCompanionSession(ctx context.Context, tabID string, emit func(agent.Frame) error) error {
+	companion, chat, err := companionChat(tabID)
+	if err != nil || companion == "" || s.Deps.Memory == nil {
 		return errors.New("unknown engine session")
 	}
 	// If provider dependencies are configured, start an ephemeral session so LLM
@@ -962,7 +967,7 @@ func (s *Service) compactColdBaoziSession(ctx context.Context, tabID string, emi
 			return s.compactNow(ctx, started.Agent, started.memory, emit)
 		}
 	}
-	owner, err := s.Deps.Memory.StartSession(baozi, memory.SessionKindBaozi, chat+".jsonl")
+	owner, err := s.Deps.Memory.StartSession(companion, memory.SessionKindCompanion, chat+".jsonl")
 	if err != nil {
 		return err
 	}

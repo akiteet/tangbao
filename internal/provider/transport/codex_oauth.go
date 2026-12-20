@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -36,15 +37,21 @@ type CodexOAuthTokenResponse struct {
 	Scope        string `json:"scope"`
 }
 
+type codexTurnStateEntry struct {
+	key   [32]byte
+	value string
+}
+
 // codexTurnStateStore keeps the latest opaque x-codex-turn-state routing token
-// returned by the Codex Responses backend per (accountScope, sessionID) so
-// consecutive tool steps and turns stay pinned to the same warm KV-cache worker.
+// returned by the Codex Responses backend per (accountScope, sessionID) in a
+// bounded LRU cache so hot sessions stay pinned to the warm KV-cache worker.
 var codexTurnStateStore = struct {
 	mu      sync.Mutex
-	entries map[[32]byte]string
-	order   [][32]byte
+	entries map[[32]byte]*list.Element
+	lru     *list.List // front = MRU, back = LRU
 }{
-	entries: make(map[[32]byte]string),
+	entries: make(map[[32]byte]*list.Element),
+	lru:     list.New(),
 }
 
 const maxCodexTurnStateEntries = 256
@@ -59,7 +66,7 @@ func codexTurnStateKey(scope, sessionID string) ([32]byte, bool) {
 }
 
 // RememberCodexTurnState caches the opaque x-codex-turn-state token returned by
-// the Codex backend for the given account scope and session ID.
+// the Codex backend for the given account scope and session ID, promoting it to MRU.
 func RememberCodexTurnState(scope, sessionID, turnState string) {
 	turnState = strings.TrimSpace(turnState)
 	if turnState == "" {
@@ -71,19 +78,29 @@ func RememberCodexTurnState(scope, sessionID, turnState string) {
 	}
 	codexTurnStateStore.mu.Lock()
 	defer codexTurnStateStore.mu.Unlock()
-	if _, exists := codexTurnStateStore.entries[key]; !exists {
-		if len(codexTurnStateStore.order) >= maxCodexTurnStateEntries {
-			evict := codexTurnStateStore.order[0]
-			codexTurnStateStore.order = codexTurnStateStore.order[1:]
-			delete(codexTurnStateStore.entries, evict)
-		}
-		codexTurnStateStore.order = append(codexTurnStateStore.order, key)
+	if codexTurnStateStore.lru == nil {
+		codexTurnStateStore.lru = list.New()
 	}
-	codexTurnStateStore.entries[key] = turnState
+	if el, exists := codexTurnStateStore.entries[key]; exists {
+		el.Value.(*codexTurnStateEntry).value = turnState
+		codexTurnStateStore.lru.MoveToFront(el)
+		return
+	}
+	for codexTurnStateStore.lru.Len() >= maxCodexTurnStateEntries {
+		back := codexTurnStateStore.lru.Back()
+		if back == nil {
+			break
+		}
+		evict := back.Value.(*codexTurnStateEntry)
+		delete(codexTurnStateStore.entries, evict.key)
+		codexTurnStateStore.lru.Remove(back)
+	}
+	el := codexTurnStateStore.lru.PushFront(&codexTurnStateEntry{key: key, value: turnState})
+	codexTurnStateStore.entries[key] = el
 }
 
 // LookupCodexTurnState returns the last remembered x-codex-turn-state token for
-// the given account scope and session ID, or "" if none is cached.
+// the given account scope and session ID (promoting it to MRU), or "" if none is cached.
 func LookupCodexTurnState(scope, sessionID string) string {
 	key, ok := codexTurnStateKey(scope, sessionID)
 	if !ok {
@@ -91,7 +108,14 @@ func LookupCodexTurnState(scope, sessionID string) string {
 	}
 	codexTurnStateStore.mu.Lock()
 	defer codexTurnStateStore.mu.Unlock()
-	return codexTurnStateStore.entries[key]
+	el, exists := codexTurnStateStore.entries[key]
+	if !exists {
+		return ""
+	}
+	if codexTurnStateStore.lru != nil {
+		codexTurnStateStore.lru.MoveToFront(el)
+	}
+	return el.Value.(*codexTurnStateEntry).value
 }
 
 // ClearCodexTurnState forgets any cached x-codex-turn-state token for the given
@@ -103,15 +127,13 @@ func ClearCodexTurnState(scope, sessionID string) {
 	}
 	codexTurnStateStore.mu.Lock()
 	defer codexTurnStateStore.mu.Unlock()
-	if _, exists := codexTurnStateStore.entries[key]; !exists {
+	el, exists := codexTurnStateStore.entries[key]
+	if !exists {
 		return
 	}
 	delete(codexTurnStateStore.entries, key)
-	for i, existing := range codexTurnStateStore.order {
-		if existing == key {
-			codexTurnStateStore.order = append(codexTurnStateStore.order[:i], codexTurnStateStore.order[i+1:]...)
-			break
-		}
+	if codexTurnStateStore.lru != nil {
+		codexTurnStateStore.lru.Remove(el)
 	}
 }
 

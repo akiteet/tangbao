@@ -167,6 +167,7 @@ type Client interface {
 	OpenProject(ctx context.Context, rootPath string) (codedb.Project, error)
 	ListProjects(ctx context.Context) ([]codedb.Project, error)
 	SaveVerifyCommands(ctx context.Context, projectID string, commands []string) error
+	UpdateProjectDisplay(ctx context.Context, projectID, badgeText, badgeColor string) error
 
 	// Workspaces & Tasks
 	ListWorktrees(ctx context.Context, projectID string) ([]git.WorktreeInfo, error)

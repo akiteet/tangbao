@@ -10,11 +10,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tangbao/internal/git"
 	"tangbao/internal/winproc"
 )
+
+var runIDSeq atomic.Uint64
+
+func nextVerificationRunID(now time.Time) string {
+	return fmt.Sprintf("run-%d-%d", now.UTC().UnixNano(), runIDSeq.Add(1))
+}
 
 const (
 	StatusRunning     = "running"
@@ -69,7 +76,7 @@ func Run(ctx context.Context, req RunRequest, onChunk func(chunk string)) (RunRe
 	}
 	runID := strings.TrimSpace(req.RunID)
 	if runID == "" {
-		runID = fmt.Sprintf("run-%d", time.Now().UTC().UnixNano())
+		runID = nextVerificationRunID(time.Now())
 	}
 
 	res := RunResult{

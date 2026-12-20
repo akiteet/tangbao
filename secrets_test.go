@@ -9,31 +9,34 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"tangbao/internal/platform"
 )
 
-// A vault file without a recoverable master key must not block provider
-// editing: the host quarantines the blob and starts a fresh empty vault.
-func TestSecretsRecoversFromLostMasterKey(t *testing.T) {
+// A vault file without a recoverable master key must fail loud without
+// overwriting master-key or silently quarantining secrets.bin.
+func TestSecretsFailLoudWithLostMasterKey(t *testing.T) {
 	dir := t.TempDir()
 	store := newMemoryStore()
-	if err := os.WriteFile(filepath.Join(dir, "secrets.bin"), []byte("not decryptable"), 0o600); err != nil {
+	original := []byte("not decryptable")
+	vaultPath := filepath.Join(dir, "secrets.bin")
+	if err := os.WriteFile(vaultPath, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	svc := &SecretsService{dir: dir, keys: store}
-	if _, err := svc.lookup("apinebula"); err == nil { t.Fatal("lookup should report a missing master key") }
-	if err := svc.Set("apinebula", "sk-test"); err != nil { t.Fatalf("set after lost key: %v", err) }
-	if _, err := store.Get("master-key"); err != nil {
-		t.Fatalf("new master key not stored: %v", err)
+	if _, err := svc.lookup("apinebula"); !errors.Is(err, platform.ErrVaultMasterKeyMissing) {
+		t.Fatalf("lookup err = %v, want ErrVaultMasterKeyMissing", err)
 	}
-	matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*"))
-	if len(matches) != 1 {
-		t.Fatalf("expected one quarantined vault, got %v", matches)
+	if err := svc.Set("apinebula", "sk-test"); !errors.Is(err, platform.ErrVaultMasterKeyMissing) {
+		t.Fatalf("Set err = %v, want ErrVaultMasterKeyMissing", err)
 	}
-	if err := svc.Set("apinebula", "sk-test"); err != nil {
-		t.Fatalf("set after recovery: %v", err)
+	if _, err := store.Get("master-key"); !errors.Is(err, mygo.ErrSecretNotFound) {
+		t.Fatalf("master-key should not be overwritten, got err=%v", err)
 	}
-	if key, err := svc.lookup("apinebula"); err != nil || key != "sk-test" {
-		t.Fatalf("lookup after set = %v, %v", key, err)
+	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 0 {
+		t.Fatalf("vault unexpectedly quarantined: %v", matches)
+	}
+	if blob, err := os.ReadFile(vaultPath); err != nil || !bytes.Equal(blob, original) {
+		t.Fatalf("vault changed = %q, %v", blob, err)
 	}
 }
 
@@ -56,16 +59,30 @@ func TestSecretsStatusTruncatedVaultIsReadOnly(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secrets.bin")
 	original := []byte("truncated")
-	if err := os.WriteFile(path, original, 0o600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	store := newMemoryStore()
 	svc := &SecretsService{dir: dir, keys: store}
 	status, err := svc.Status()
-	if err != nil || !status.VaultExists || !status.NeedsRecovery || status.Recovered || status.BackupCount != 0 { t.Fatalf("status = %+v, %v", status, err) }
-	if blob, err := os.ReadFile(path); err != nil || !bytes.Equal(blob, original) { t.Fatalf("vault changed = %q, %v", blob, err) }
-	if _, err := store.Get("master-key"); !errors.Is(err, mygo.ErrSecretNotFound) { t.Fatalf("status touched key store: %v", err) }
-	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 0 { t.Fatalf("status quarantined: %v", matches) }
-	if err := svc.Set("provider", "key"); err != nil { t.Fatal(err) }
-	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 1 { t.Fatalf("write did not quarantine: %v", matches) }
+	if err != nil || !status.VaultExists || !status.NeedsRecovery || status.Recovered || status.BackupCount != 0 {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+	if blob, err := os.ReadFile(path); err != nil || !bytes.Equal(blob, original) {
+		t.Fatalf("vault changed = %q, %v", blob, err)
+	}
+	if _, err := store.Get("master-key"); !errors.Is(err, mygo.ErrSecretNotFound) {
+		t.Fatalf("status touched key store: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 0 {
+		t.Fatalf("status quarantined: %v", matches)
+	}
+	if err := svc.Set("provider", "key"); !errors.Is(err, platform.ErrVaultMasterKeyMissing) {
+		t.Fatalf("expected fail-loud ErrVaultMasterKeyMissing, got %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 0 {
+		t.Fatalf("write unexpectedly quarantined: %v", matches)
+	}
 }
 
 func TestSecretsStatusLatestBackup(t *testing.T) {
@@ -106,18 +123,32 @@ func TestSecretsStatusLatestBackup(t *testing.T) {
 	}
 }
 
-func TestTruncatedVaultWithKeyIsQuarantinedOnWrite(t *testing.T) {
-    dir := t.TempDir()
-    store := newMemoryStore()
-    if err := store.Set("master-key", bytes.Repeat([]byte{1}, 32)); err != nil { t.Fatal(err) }
-    original := []byte("short")
-    path := filepath.Join(dir, "secrets.bin")
-    if err := os.WriteFile(path, original, 0o600); err != nil { t.Fatal(err) }
-    svc := &SecretsService{dir: dir, keys: store}
-    if _, err := svc.lookup("provider"); err == nil { t.Fatal("truncated vault lookup succeeded") }
-    if blob, err := os.ReadFile(path); err != nil || !bytes.Equal(blob, original) { t.Fatalf("lookup changed vault: %q %v", blob, err) }
-    if err := svc.Set("provider", "key"); err != nil { t.Fatal(err) }
-    matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*"))
-    if len(matches) != 1 { t.Fatalf("quarantine = %v", matches) }
-    if blob, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(blob, original) { t.Fatalf("quarantined bytes = %q %v", blob, err) }
+func TestTruncatedVaultWithKeyFailsLoudOnWrite(t *testing.T) {
+	dir := t.TempDir()
+	store := newMemoryStore()
+	origKey := bytes.Repeat([]byte{1}, 32)
+	if err := store.Set("master-key", origKey); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte("short")
+	path := filepath.Join(dir, "secrets.bin")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc := &SecretsService{dir: dir, keys: store}
+	if _, err := svc.lookup("provider"); !errors.Is(err, platform.ErrVaultCorrupt) {
+		t.Fatalf("truncated vault lookup = %v, want ErrVaultCorrupt", err)
+	}
+	if err := svc.Set("provider", "key"); !errors.Is(err, platform.ErrVaultCorrupt) {
+		t.Fatalf("truncated vault set = %v, want ErrVaultCorrupt", err)
+	}
+	if blob, err := os.ReadFile(path); err != nil || !bytes.Equal(blob, original) {
+		t.Fatalf("vault changed: %q %v", blob, err)
+	}
+	if gotKey, err := store.Get("master-key"); err != nil || !bytes.Equal(gotKey, origKey) {
+		t.Fatalf("master-key overwritten: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, "secrets.bin.broken-*")); len(matches) != 0 {
+		t.Fatalf("unexpected quarantine: %v", matches)
+	}
 }

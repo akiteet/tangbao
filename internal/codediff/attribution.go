@@ -20,7 +20,17 @@ import (
 	"tangbao/internal/winproc"
 )
 
-const plainDiffFileLimit = 1 << 20 // 1 MiB max text snapshot size for non-Git diff
+const (
+	plainDiffFileLimit     = 1 << 20  // 1 MiB max per-file text snapshot size for non-Git diff
+	plainDiffMaxFiles      = 4000     // cap scanned files to bound memory on large non-Git trees
+	plainDiffMaxTotalBytes = 32 << 20 // 32 MiB aggregate snapshot content cap for non-Git diff
+)
+
+type plainScanStats struct {
+	Skipped    int
+	Truncated  bool
+	TotalBytes int64
+}
 
 // CaptureTurnBoundary captures a Git temporary-index write-tree snapshot (or a
 // plain-directory file snapshot for non-Git directories) without mutating .git/index.
@@ -52,17 +62,33 @@ func CaptureTurnBoundary(ctx context.Context, cwd string) (TurnBoundarySnapshot,
 }
 
 func scanPlainDir(ctx context.Context, cwd string) (map[string]PlainFileSnapshot, error) {
+	files, _, err := scanPlainDirWithLimits(ctx, cwd, plainDiffMaxFiles, plainDiffMaxTotalBytes)
+	return files, err
+}
+
+func scanPlainDirWithLimits(ctx context.Context, cwd string, maxFiles int, maxTotalBytes int64) (map[string]PlainFileSnapshot, plainScanStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	root, err := filepath.Abs(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("resolve cwd: %w", err)
+		return nil, plainScanStats{}, fmt.Errorf("resolve cwd: %w", err)
 	}
 	files := make(map[string]PlainFileSnapshot)
+	var stats plainScanStats
 	walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
-			return err
+			if path == root {
+				return err
+			}
+			stats.Skipped++
+			if entry != nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if path != root && filepkg.Ignored(entry.Name()) {
 			if entry.IsDir() {
@@ -73,25 +99,45 @@ func scanPlainDir(ctx context.Context, cwd string) (map[string]PlainFileSnapshot
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
+		if maxFiles > 0 && len(files) >= maxFiles {
+			stats.Truncated = true
+			return filepath.SkipAll
+		}
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil {
+			stats.Skipped++
+			return nil
+		}
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
-			return err
+			stats.Skipped++
+			return nil
 		}
 		snap := PlainFileSnapshot{Size: info.Size()}
 		if info.Size() <= plainDiffFileLimit {
+			if maxTotalBytes > 0 && stats.TotalBytes+info.Size() > maxTotalBytes {
+				stats.Truncated = true
+				return filepath.SkipAll
+			}
 			data, readErr := os.ReadFile(path)
-			if readErr == nil {
-				sum := sha256.Sum256(data)
-				snap.Hash = hex.EncodeToString(sum[:])
-				if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-					snap.IsBinary = true
-				} else {
-					snap.Content = string(data)
-				}
+			if readErr != nil {
+				stats.Skipped++
+				return nil
+			}
+			if maxTotalBytes > 0 && stats.TotalBytes+int64(len(data)) > maxTotalBytes {
+				stats.Truncated = true
+				return filepath.SkipAll
+			}
+			stats.TotalBytes += int64(len(data))
+			sum := sha256.Sum256(data)
+			snap.Hash = hex.EncodeToString(sum[:])
+			if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+				snap.IsBinary = true
+			} else {
+				snap.Content = string(data)
 			}
 		} else {
 			snap.IsBinary = true
@@ -101,9 +147,9 @@ func scanPlainDir(ctx context.Context, cwd string) (map[string]PlainFileSnapshot
 		return nil
 	})
 	if walkErr != nil {
-		return nil, walkErr
+		return nil, stats, walkErr
 	}
-	return files, nil
+	return files, stats, nil
 }
 
 // normalizeToolPaths converts absolute or OS-slashed tool write paths into
@@ -204,6 +250,11 @@ func gitExec(ctx context.Context, root string, args ...string) ([]byte, error) {
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
 	winproc.Hide(cmd)
+	env := os.Environ()
+	env = setEnvVar(env, "LC_ALL", "C")
+	env = setEnvVar(env, "LANG", "C")
+	env = setEnvVar(env, "LANGUAGE", "C")
+	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

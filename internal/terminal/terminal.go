@@ -11,8 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 	"tangbao/internal/winproc"
+	"time"
 
 	"github.com/aymanbagabas/go-pty"
 )
@@ -25,24 +26,36 @@ type TerminalFrame struct {
 }
 
 type terminalSession struct {
-	id         string
-	pty        pty.Pty
-	cmd        *pty.Cmd
-	input      io.Writer
-	output     io.Reader
-	sendFrame  func(TerminalFrame) error
-	cancel     chan struct{}
-	cancelOnce sync.Once
-	closeOnce  sync.Once
-	exitOnce   sync.Once
-	done       chan struct{}
-	exited     chan struct{}
+	id          string
+	pty         pty.Pty
+	cmd         *pty.Cmd
+	input       io.Writer
+	output      io.Reader
+	sendFrame   func(TerminalFrame) error
+	cancel      chan struct{}
+	cancelOnce  sync.Once
+	closeOnce   sync.Once
+	exitOnce    sync.Once
+	done        chan struct{}
+	exited      chan struct{}
 	processDone chan struct{}
 	cleanupDone chan struct{}
-	stopping   bool // Guarded by TerminalService.mu.
-	mu         sync.Mutex
-	code       int
-	lastActive time.Time // Guarded by TerminalService.mu; only input and resize renew it.
+	stopping    bool // Guarded by TerminalService.mu.
+	mu          sync.Mutex
+	code        int
+	lastActive  atomic.Int64 // UnixNano; renewed on input, resize, and PTY output.
+}
+
+func (session *terminalSession) touchActivity() {
+	session.lastActive.Store(time.Now().UnixNano())
+}
+
+func (session *terminalSession) setLastActive(at time.Time) {
+	session.lastActive.Store(at.UnixNano())
+}
+
+func (session *terminalSession) lastActivityTime() time.Time {
+	return time.Unix(0, session.lastActive.Load())
 }
 
 type TerminalService struct {
@@ -61,36 +74,45 @@ type TerminalService struct {
 
 type Service = TerminalService
 
-// ResolveShell locates the shell used by terminal sessions and engine tools.
+// ResolveShell locates the interactive shell used by terminal sessions,
+// honoring DefaultShellPreference() with safe fallback.
 func ResolveShell() (string, []string, error) { return resolveTerminalShell() }
 
 // MaxOneShotOutput is the output limit shared with engine tools.
 const MaxOneShotOutput = maxOneShotOutput
 
+type shellCandidate struct {
+	name string
+	path string
+}
+
+func fallbackShellCandidates(systemRoot, programFiles string) []shellCandidate {
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	if programFiles == "" {
+		programFiles = `C:\Program Files`
+	}
+	return []shellCandidate{
+		{name: "pwsh.exe", path: filepath.Join(programFiles, "PowerShell", "7", "pwsh.exe")},
+		{name: "powershell.exe", path: filepath.Join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")},
+		{name: "cmd.exe", path: filepath.Join(systemRoot, "System32", "cmd.exe")},
+	}
+}
+
 func resolveTerminalShell() (string, []string, error) {
-	for _, name := range []string{"pwsh.exe", "powershell.exe", "cmd.exe"} {
-		if path, err := exec.LookPath(name); err == nil {
-			return path, shellArgs(name), nil
-		}
+	spec, err := ResolveInteractiveShell(DefaultShellPreference())
+	if err != nil {
+		return "", nil, err
 	}
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
-	}
-	for _, name := range []string{"pwsh.exe", "powershell.exe", "cmd.exe"} {
-		path := filepath.Join(root, "System32", name)
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			return path, shellArgs(name), nil
-		}
-	}
-	return "", nil, errors.New("no supported terminal shell found")
+	return spec.Path, spec.Args, nil
 }
 
 func shellArgs(name string) []string {
 	if strings.EqualFold(name, "cmd.exe") {
 		return []string{"/Q"}
 	}
-	return []string{"-NoLogo", "-NoProfile"}
+	return []string{"-NoLogo"}
 }
 
 func (s *TerminalService) Start(cwd string, cols, rows int, emit func(TerminalFrame) error) (string, error) {
@@ -116,7 +138,9 @@ func (s *TerminalService) stream(cwd string, cols, rows int, emit func(TerminalF
 }
 
 func (s *TerminalService) start(cwd string, cols, rows int, emit func(TerminalFrame) error, announce bool) (*terminalSession, error) {
-	if emit == nil { emit = s.sendFrame }
+	if emit == nil {
+		emit = s.sendFrame
+	}
 	return s.spawn(cwd, cols, rows, emit, announce)
 }
 
@@ -146,7 +170,7 @@ func (s *TerminalService) spawn(cwd string, cols, rows int, sendFn func(Terminal
 	if cols < 1 || rows < 1 {
 		return nil, errors.New("terminal dimensions must be positive")
 	}
-	shell, args, err := resolveTerminalShell()
+	spec, err := ResolveInteractiveShell(DefaultShellPreference())
 	if err != nil {
 		return nil, err
 	}
@@ -154,9 +178,12 @@ func (s *TerminalService) spawn(cwd string, cols, rows int, sendFn func(Terminal
 	if err != nil {
 		return nil, err
 	}
-	cmd := term.Command(shell, args...)
+	cmd := term.Command(spec.Path, spec.Args...)
 	configureTerminalCmd(cmd)
 	cmd.Dir = cwd
+	if NeedsChereInvoking(spec) {
+		cmd.Env = append(os.Environ(), "CHERE_INVOKING=1")
+	}
 	if err = cmd.Start(); err != nil {
 		_ = term.Close()
 		return nil, err
@@ -173,14 +200,14 @@ func (s *TerminalService) spawn(cwd string, cols, rows int, sendFn func(Terminal
 		input, output = conpty.InputPipe(), conpty.OutputPipe()
 	}
 	session := &terminalSession{
-		pty:       term,
-		cmd:       cmd,
-		input:     input,
-		output:    output,
-		sendFrame: sendFn,
-		cancel:    make(chan struct{}),
-		done:      make(chan struct{}),
-		exited:    make(chan struct{}),
+		pty:         term,
+		cmd:         cmd,
+		input:       input,
+		output:      output,
+		sendFrame:   sendFn,
+		cancel:      make(chan struct{}),
+		done:        make(chan struct{}),
+		exited:      make(chan struct{}),
 		processDone: make(chan struct{}),
 		cleanupDone: make(chan struct{}),
 	}
@@ -199,7 +226,7 @@ func (s *TerminalService) spawn(cwd string, cols, rows int, sendFn func(Terminal
 	s.next++
 	id := fmt.Sprintf("terminal-%d", s.next)
 	session.id = id
-	session.lastActive = time.Now()
+	session.touchActivity()
 	s.sessions[id] = session
 	s.startReaper() // Called while holding mu, so shutdown cannot miss the worker.
 	s.mu.Unlock()
@@ -223,6 +250,7 @@ func (s *TerminalService) readSession(session *terminalSession) {
 	for {
 		n, err := session.output.Read(buffer)
 		if n > 0 {
+			session.touchActivity()
 			_ = session.send(TerminalFrame{Type: "output", Data: string(buffer[:n])})
 		}
 		if err != nil {
@@ -259,7 +287,9 @@ func (s *TerminalService) waitSession(session *terminalSession) {
 func (s *TerminalService) finishSession(session *terminalSession) {
 	s.mu.Lock()
 	close(session.cleanupDone)
-	if s.sessions[session.id] == session { delete(s.sessions, session.id) }
+	if s.sessions[session.id] == session {
+		delete(s.sessions, session.id)
+	}
 	s.mu.Unlock()
 }
 
@@ -277,8 +307,9 @@ func (session *terminalSession) emitExit(code int) {
 	})
 }
 
-// startReaper lazily starts one service-lifetime worker. Output deliberately does
-// not renew activity, so a noisy orphaned shell is still reclaimed.
+// startReaper lazily starts one service-lifetime worker. Both user input/resize
+// and PTY output renew activity so long-running builds, dev servers, and AI CLIs
+// are not silently killed while actively producing output.
 func (s *TerminalService) startReaper() {
 	s.reaperOnce.Do(func() {
 		s.reaperStop = make(chan struct{})
@@ -298,14 +329,15 @@ func (s *TerminalService) startReaper() {
 			var expired []string
 			for {
 				select {
-				case <-s.reaperStop: return
+				case <-s.reaperStop:
+					return
 				case <-ticker.C:
 				}
 				cutoff := time.Now().Add(-timeout)
 				expired = expired[:0]
 				s.mu.Lock()
 				for id, session := range s.sessions {
-					if !session.lastActive.After(cutoff) {
+					if !session.lastActivityTime().After(cutoff) {
 						expired = append(expired, id)
 					}
 				}
@@ -324,10 +356,14 @@ func Shutdown(ctx context.Context, s *Service) error {
 	s.mu.Lock()
 	if !s.closing {
 		s.closing = true
-		if s.reaperStop != nil { close(s.reaperStop) }
+		if s.reaperStop != nil {
+			close(s.reaperStop)
+		}
 	}
 	sessions := make(map[string]*terminalSession, len(s.sessions))
-	for id, session := range s.sessions { sessions[id] = session }
+	for id, session := range s.sessions {
+		sessions[id] = session
+	}
 	reaperDone := s.reaperDone
 	s.mu.Unlock()
 	done := make(chan struct{})
@@ -344,12 +380,16 @@ func Shutdown(ctx context.Context, s *Service) error {
 		}
 		wg.Wait()
 		s.starting.Wait()
-		if reaperDone != nil { <-reaperDone }
+		if reaperDone != nil {
+			<-reaperDone
+		}
 		close(done)
 	}()
 	select {
-	case <-done: return nil
-	case <-ctx.Done(): return fmt.Errorf("terminal cleanup incomplete: %w", ctx.Err())
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("terminal cleanup incomplete: %w", ctx.Err())
 	}
 }
 
@@ -357,7 +397,7 @@ func (s *TerminalService) take(id string, idleBefore time.Time) *terminalSession
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session := s.sessions[id]
-	if session == nil || session.stopping || (!idleBefore.IsZero() && session.lastActive.After(idleBefore)) {
+	if session == nil || session.stopping || (!idleBefore.IsZero() && session.lastActivityTime().After(idleBefore)) {
 		return nil
 	}
 	session.stopping = true
@@ -376,7 +416,7 @@ func (s *TerminalService) get(id string) (*terminalSession, error) {
 		return nil, errors.New("terminal session not found")
 	default:
 	}
-	session.lastActive = time.Now()
+	session.touchActivity()
 	return session, nil
 }
 
@@ -468,20 +508,22 @@ func (s *TerminalService) RunOneShot(ctx context.Context, cwd, command string) (
 	if info, err := os.Stat(abs); err != nil || !info.IsDir() {
 		return "", errors.New("terminal working directory unavailable")
 	}
-	shell, args, err := resolveTerminalShell()
+	spec, err := ResolveAgentToolShell(DefaultShellPreference())
 	if err != nil {
 		return "", err
 	}
-	if strings.EqualFold(filepath.Base(shell), "cmd.exe") {
-		args = append(args, "/C", command)
-	} else {
-		args = append(args, "-NonInteractive", "-Command", command)
+	args, err := BuildAgentCommandArgs(spec, command, false)
+	if err != nil {
+		return "", err
 	}
 	runCtx, cancel := context.WithTimeout(ctx, oneShotTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, shell, args...)
+	cmd := exec.CommandContext(runCtx, spec.Path, args...)
 	winproc.Hide(cmd)
 	cmd.Dir = abs
+	if NeedsChereInvoking(spec) {
+		cmd.Env = append(os.Environ(), "CHERE_INVOKING=1")
+	}
 	// Descendants can inherit the output pipes; do not let them block cancellation.
 	cmd.WaitDelay = time.Second
 	output := &oneShotOutput{limit: maxOneShotOutput}

@@ -5,85 +5,38 @@ package acp
 import (
 	"os/exec"
 	"strconv"
-	"sync"
 	"syscall"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
+	"tangbao/internal/winproc"
 )
 
 type processTreeHandle struct {
-	mu     sync.Mutex
-	handle windows.Handle
-	closed bool
+	job *winproc.ProcessTreeJob
 }
 
-func attachProcessTree(cmd *exec.Cmd) *processTreeHandle {
-	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
-		return nil
-	}
-	job, err := windows.CreateJobObject(nil, nil)
+func startProcessTree(cmd *exec.Cmd) (*processTreeHandle, error) {
+	job, err := winproc.StartInProcessTree(cmd)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
-		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
-			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-		},
-	}
-	if _, err := windows.SetInformationJobObject(
-		job,
-		windows.JobObjectExtendedLimitInformation,
-		uintptr(unsafe.Pointer(&info)),
-		uint32(unsafe.Sizeof(info)),
-	); err != nil {
-		_ = windows.CloseHandle(job)
-		return nil
-	}
-	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
-	if err != nil {
-		_ = windows.CloseHandle(job)
-		return nil
-	}
-	assignErr := windows.AssignProcessToJobObject(job, proc)
-	_ = windows.CloseHandle(proc)
-	if assignErr != nil {
-		_ = windows.CloseHandle(job)
-		return nil
-	}
-	return &processTreeHandle{handle: job}
+	return &processTreeHandle{job: job}, nil
 }
 
 func (h *processTreeHandle) terminateAndClose() bool {
-	if h == nil {
+	if h == nil || h.job == nil {
 		return false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed || h.handle == 0 {
-		return false
-	}
-	handle := h.handle
-	h.handle = 0
-	h.closed = true
-	termErr := windows.TerminateJobObject(handle, 1)
-	_ = windows.CloseHandle(handle)
+	termErr := h.job.Terminate(1)
+	_ = h.job.Close()
 	return termErr == nil
 }
 
 func (h *processTreeHandle) release() {
-	if h == nil {
+	if h == nil || h.job == nil {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed || h.handle == 0 {
-		return
-	}
-	handle := h.handle
-	h.handle = 0
-	h.closed = true
-	_ = windows.CloseHandle(handle)
+	_ = h.job.Close()
 }
 
 // hideConsoleWindow prevents ACP adapters and sidecars from flashing a console
@@ -114,23 +67,27 @@ func killProcessTree(cmd *exec.Cmd) {
 }
 
 type processEntry struct {
-	Size uint32
-	Usage uint32
-	PID uint32
-	Heap uintptr
-	ModuleID uint32
-	Threads uint32
+	Size      uint32
+	Usage     uint32
+	PID       uint32
+	Heap      uintptr
+	ModuleID  uint32
+	Threads   uint32
 	ParentPID uint32
-	Priority int32
-	Flags uint32
-	ExeFile [260]uint16
+	Priority  int32
+	Flags     uint32
+	ExeFile   [260]uint16
 }
 
 func processTreeCount(cmd *exec.Cmd) int {
-	if cmd.Process == nil { return 0 }
+	if cmd.Process == nil {
+		return 0
+	}
 	kernel := syscall.NewLazyDLL("kernel32.dll")
 	snapshot, _, _ := kernel.NewProc("CreateToolhelp32Snapshot").Call(2, 0)
-	if snapshot == ^uintptr(0) { return 1 }
+	if snapshot == ^uintptr(0) {
+		return 1
+	}
 	defer syscall.CloseHandle(syscall.Handle(snapshot))
 	entry := processEntry{Size: uint32(unsafe.Sizeof(processEntry{}))}
 	first := kernel.NewProc("Process32FirstW")
@@ -145,7 +102,10 @@ func processTreeCount(cmd *exec.Cmd) int {
 	count := 0
 	for pid := range parents {
 		for current, steps := pid, 0; current != 0 && steps <= len(parents); steps++ {
-			if current == root { count++; break }
+			if current == root {
+				count++
+				break
+			}
 			current = parents[current]
 		}
 	}

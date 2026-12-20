@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/markdown"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,19 +19,20 @@ import (
 	"tangbao/internal/codediff"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
+	"time"
 )
 
 const (
-	codeTangmaEngineID         = "tangma"
-	codeDefaultSplitPct        = float32(52)
-	codeDefaultDockSplitPct    = float32(50)
-	codeDefaultSidebarSplitPct = float32(50)
-	codeMinSidebarSplitPct     = float32(25)
-	codeMaxSidebarSplitPct     = float32(75)
-	codeDiffNarrowThresholdDIP = float32(720)
-	codeMinMainWidthDIP        = float32(360)
-	codeMinDockWidthDIP        = float32(260)
-	codeWorkspaceTabWidthDIP   = float32(138)
+	codeDefaultSplitPct         = float32(52)
+	codeDefaultDockSplitPct     = float32(50)
+	codeDefaultSidebarSplitPct  = float32(50)
+	codeMinSidebarSplitPct      = float32(25)
+	codeMaxSidebarSplitPct      = float32(75)
+	codeDiffNarrowThresholdDIP  = float32(720)
+	codeMinMainWidthDIP         = float32(360)
+	codeMinDockWidthDIP         = float32(260)
+	maxCodeToolOutputBytes      = 512 * 1024 // 512 KiB cap on toolOutput
+	codeToolOutputTruncatedNote = "\n...[输出已截断，超过 512 KiB 上限]"
 )
 
 type codeTermState uint8
@@ -93,6 +93,8 @@ type codeWorkspaceTermTab struct {
 	launchOpts     acphost.CLILaunchOptions
 	lastCLICommand string
 	shellFallback  bool
+	canResume      bool
+	hasUserDraft   bool
 	Kind           codedb.TabKind
 	ID             string
 	Title          string
@@ -154,22 +156,26 @@ type codeChatItem struct {
 	kind              codeChatItemKind
 	messageID         string
 	text              string
+	textBuf           strings.Builder
 	attachments       []agent.Attachment
 	thinking          string
+	thinkingBuf       strings.Builder
 	thinkingOpen      bool
 	thinkingStreaming bool
 	done              bool
 	stopReason        string
 
-	toolCallID   string
-	toolName     string
-	toolTitle    string
-	toolStatus   string
-	toolArgs     string
-	toolOutput   string
-	toolError    string
-	toolDiff     string
-	toolExpanded bool
+	toolCallID          string
+	toolName            string
+	toolTitle           string
+	toolStatus          string
+	toolArgs            string
+	toolOutput          string
+	toolOutputBuf       strings.Builder
+	toolOutputTruncated bool
+	toolError           string
+	toolDiff            string
+	toolExpanded        bool
 
 	approval *codeApproval
 }
@@ -214,6 +220,7 @@ type codeSession struct {
 	processOpen                                          map[uint64]bool
 	starting                                             bool
 	running                                              bool
+	turnStartedAt                                        time.Time
 	lastError                                            string
 	turnID                                               uint64
 	stopReason                                           string
@@ -275,6 +282,7 @@ type codeState struct {
 
 	// Workspace creation modal, cached state & Paseo multi-tab terminals
 	taskModal              codeTaskModalState
+	displayModal           codeProjectDisplayModalState
 	plainBaselines         map[string]*codediff.TurnBoundarySnapshot
 	pendingApprovalTasks   map[string]bool
 	termTabsByTask         map[string][]*codeWorkspaceTermTab
@@ -283,9 +291,11 @@ type codeState struct {
 	splitLayoutsLoaded     bool
 	splitLayoutJSON        map[string]string
 
-	engines        []acphost.EngineInfo
-	enginesLoading bool
-	installingID   string
+	engines               []acphost.EngineInfo
+	enginesLoading        bool
+	enginesRefreshPending bool
+	enginesRefreshForce   bool
+	installingID          string
 	selectedEngine string
 	engineMenuOpen bool
 	modelMenuOpen  bool
@@ -307,8 +317,7 @@ type codeState struct {
 	scrollTabIntoViewID string
 	confirmDeleteID     string
 
-	draft  string
-	mdOpts markdown.Options
+	draft string
 
 	dockTerminal        bool
 	dockFiles           bool
@@ -333,6 +342,7 @@ type codeState struct {
 	termGen            atomic.Uint64
 	termPending        atomic.Pointer[terminal.Terminal]
 	newTerm            func(dir string) (*terminal.Terminal, error)
+	newTermWithOpts    func(opts terminal.Options) (*terminal.Terminal, error)
 }
 
 func (a *App) initCodeMaps() {
@@ -354,9 +364,6 @@ func (a *App) initCodeMaps() {
 		a.code.dockSplitPercent = codeDefaultDockSplitPct
 		if a.code.sidebarSplitPercent < codeMinSidebarSplitPct || a.code.sidebarSplitPercent > codeMaxSidebarSplitPct {
 			a.code.sidebarSplitPercent = codeDefaultSidebarSplitPct
-		}
-		a.code.mdOpts = markdown.Options{
-			Reveal: &markdown.Reveal{Unit: markdown.ByWord},
 		}
 	})
 }
@@ -486,13 +493,8 @@ func taskDetailToCodeTask(td codehost.TaskDetail, projectRoot string) codeTask {
 	}
 }
 
-func isRemovedNativeEngine(id, kind string) bool {
-	return strings.EqualFold(strings.TrimSpace(id), codeTangmaEngineID) ||
-		strings.EqualFold(strings.TrimSpace(kind), "native")
-}
-
 func isInstalledACPEngine(eng acphost.EngineInfo) bool {
-	return !isRemovedNativeEngine(eng.ID, eng.Kind) && eng.SupportsChatUI()
+	return eng.SupportsChatUI()
 }
 
 func codeEngineSliceHasEnabledFlag(list []acphost.EngineInfo) bool {
@@ -580,7 +582,7 @@ func codeEngineBrandHints(eng acphost.EngineInfo) []string {
 
 func (a *App) hasVisibleEngine(id string) bool {
 	for _, e := range a.code.engines {
-		if e.ID == id && !isRemovedNativeEngine(e.ID, e.Kind) && e.Available && a.isCodeEngineEnabled(e) {
+		if e.ID == id && e.Available && a.isCodeEngineEnabled(e) {
 			return true
 		}
 	}
@@ -594,7 +596,7 @@ func (a *App) pickPreferredVisibleEngine(list []acphost.EngineInfo) string {
 		}
 	}
 	for _, e := range list {
-		if !isRemovedNativeEngine(e.ID, e.Kind) && e.Available && codeEngineEnabledInList(list, e) {
+		if e.Available && codeEngineEnabledInList(list, e) {
 			return e.ID
 		}
 	}
@@ -641,13 +643,17 @@ func (a *App) projectDisplayName(path string) string {
 	return base
 }
 
-func (a *App) activeCodeTask() *codeTask {
+func (a *App) findCodeTaskByID(taskID string) *codeTask {
 	for i := range a.code.tasks {
-		if a.code.tasks[i].ID == a.code.activeTaskID {
+		if a.code.tasks[i].ID == taskID {
 			return &a.code.tasks[i]
 		}
 	}
 	return nil
+}
+
+func (a *App) activeCodeTask() *codeTask {
+	return a.findCodeTaskByID(a.code.activeTaskID)
 }
 
 func (a *App) ensureCodeSession(tabID string) *codeSession {
@@ -701,32 +707,52 @@ func (a *App) addCodeProject() {
 
 func (a *App) openCodeProjectPath(dir string) {
 	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	if dir == "" || a.deps.CodeHost == nil {
 		return
 	}
-	proj, err := a.deps.CodeHost.OpenProject(context.Background(), dir)
-	if err != nil {
-		a.Notify("打开项目失败：" + err.Error())
-		return
-	}
-	if a.deps.OpenProject != nil {
-		if _, err := a.deps.OpenProject(proj.RootPath); err != nil {
-			a.Notify("记录最近项目失败：" + err.Error())
+	ch := a.deps.CodeHost
+	openProj := a.deps.OpenProject
+	var proj codedb.Project
+	var recordErr error
+	a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+		var err error
+		proj, err = ch.OpenProject(ctx, dir)
+		if err != nil {
+			return err
 		}
-	}
-	a.rememberCodeProject(proj)
-	a.selectCodeProject(proj.RootPath)
+		if openProj != nil {
+			_, recordErr = openProj(proj.RootPath)
+		}
+		return nil
+	}, func(err error) {
+		if err != nil {
+			a.Notify("打开项目失败：" + err.Error())
+			return
+		}
+		if recordErr != nil {
+			a.Notify("记录最近项目失败：" + recordErr.Error())
+		}
+		a.rememberCodeProject(proj)
+		a.selectCodeProject(proj.RootPath)
+	})
 }
 
 func (a *App) rememberCodeProject(project codedb.Project) {
 	a.code.projectRecords = slices.DeleteFunc(a.code.projectRecords, func(p codedb.Project) bool { return p.ID == project.ID })
 	a.code.projectRecords = append([]codedb.Project{project}, a.code.projectRecords...)
 	a.code.projects = slices.DeleteFunc(a.code.projects, func(p ProjectInfo) bool { return sameCodePath(p.Path, project.RootPath) })
-	a.code.projects = append([]ProjectInfo{{Path: project.RootPath, Name: project.Name}}, a.code.projects...)
+	a.code.projects = append([]ProjectInfo{{Path: project.RootPath, Name: project.Name, BadgeText: project.BadgeText, BadgeColor: project.BadgeColor}}, a.code.projects...)
 }
 
 func (a *App) selectCodeProject(path string) {
-	if path == "" || sameCodePath(a.code.activeProject, path) {
+	if path == "" {
+		return
+	}
+	if sameCodePath(a.code.activeProject, path) {
+		a.ensureActiveCodeTask()
+		a.code.showDiff = false
+		a.code.files.closePreview()
+		a.invalidateCodeUI()
 		return
 	}
 	a.code.activeProject = path
@@ -765,6 +791,47 @@ func (a *App) removeCodeProject(path string) {
 	}
 }
 
+func (a *App) canonicalMainWorkspaceTitle(projectPath string) string {
+	if name := strings.TrimSpace(a.projectDisplayName(projectPath)); name != "" {
+		return name
+	}
+	return "主工作区"
+}
+
+// ensureMainWorkspaceForProject returns the active or existing canonical main-dir
+// workspace for projectPath, or creates one named after the project (never "终端").
+func (a *App) ensureMainWorkspaceForProject(projectPath string) *codeTask {
+	if projectPath == "" {
+		projectPath = a.code.activeProject
+	}
+	if projectPath == "" {
+		return nil
+	}
+	if cur := a.activeCodeTask(); cur != nil && !cur.Archived && sameCodePath(cur.ProjectPath, projectPath) {
+		return cur
+	}
+	if main := a.findReusableTaskForSessionModal(projectPath, codedb.WorkspaceKindMainDir, ""); main != nil {
+		a.selectCodeTask(main.ID)
+		return main
+	}
+	for i := range a.code.tasks {
+		if !a.code.tasks[i].Archived && sameCodePath(a.code.tasks[i].ProjectPath, projectPath) {
+			a.selectCodeTask(a.code.tasks[i].ID)
+			return &a.code.tasks[i]
+		}
+	}
+	created, err := a.createCodeTaskWithRequest(projectPath, codehost.CreateTaskReq{
+		Title:              a.canonicalMainWorkspaceTitle(projectPath),
+		WorkspaceMode:      codedb.WorkspaceKindMainDir,
+		SkipInitialSession: true,
+	})
+	if err != nil {
+		a.Notify("创建工作区失败：" + err.Error())
+		return nil
+	}
+	return a.findTaskByID(created.ID)
+}
+
 func (a *App) createCodeTask(projectPath string) {
 	if projectPath == "" {
 		projectPath = a.code.activeProject
@@ -773,20 +840,61 @@ func (a *App) createCodeTask(projectPath string) {
 		a.Notify("请先添加并选择项目目录")
 		return
 	}
-	count := 1
-	for _, t := range a.code.tasks {
-		if sameCodePath(t.ProjectPath, projectPath) {
-			count++
-		}
+	// Enforce strict 1:1 main-dir workspace invariant: reuse canonical main workspace if present.
+	if existing := a.findReusableTaskForSessionModal(projectPath, codedb.WorkspaceKindMainDir, ""); existing != nil {
+		a.selectCodeTask(existing.ID)
+		return
 	}
-	_, err := a.createCodeTaskWithRequest(projectPath, codehost.CreateTaskReq{
-		Title:         fmt.Sprintf("代码任务 %d", count),
+	req := codehost.CreateTaskReq{
+		Title:         a.canonicalMainWorkspaceTitle(projectPath),
 		WorkspaceMode: codedb.WorkspaceKindMainDir,
 		EngineID:      a.code.selectedEngine,
-	})
-	if err != nil {
-		a.Notify("创建任务失败：" + err.Error())
 	}
+	if !a.hasAttachedWindow() {
+		if _, err := a.createCodeTaskWithRequest(projectPath, req); err != nil {
+			a.Notify("创建工作区失败：" + err.Error())
+		}
+		return
+	}
+	if a.deps.CodeHost == nil {
+		a.Notify("创建工作区失败：工作区主机未就绪")
+		return
+	}
+	a.code.activeProject = projectPath
+	if req.EngineID == "" {
+		req.EngineID = a.code.selectedEngine
+	}
+	if req.EngineID == "" {
+		req.EngineID = a.pickPreferredVisibleEngine(a.code.engines)
+	}
+	projID := a.codeProjectIDByPath(projectPath)
+	ch := a.deps.CodeHost
+	var openedProj *codedb.Project
+	var detail codehost.TaskDetail
+	a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+		if projID == "" {
+			proj, err := ch.OpenProject(ctx, projectPath)
+			if err != nil {
+				return err
+			}
+			projID = proj.ID
+			openedProj = &proj
+		}
+		req.ProjectID = projID
+		var err error
+		detail, err = ch.CreateTask(ctx, req)
+		return err
+	}, func(err error) {
+		if err != nil {
+			a.Notify("创建工作区失败：" + err.Error())
+			return
+		}
+		if openedProj != nil {
+			a.rememberCodeProject(*openedProj)
+		}
+		a.acceptCreatedCodeTask(detail, projectPath, true)
+		a.invalidateCodeUI()
+	})
 }
 
 func (a *App) createCodeTaskWithRequest(projectPath string, req codehost.CreateTaskReq) (codeTask, error) {
@@ -797,19 +905,17 @@ func (a *App) createCodeTaskWithRequest(projectPath string, req codehost.CreateT
 		return codeTask{}, fmt.Errorf("请先添加并选择项目目录")
 	}
 	a.code.activeProject = projectPath
-	if isRemovedNativeEngine(req.EngineID, "") {
-		req.EngineID = ""
-	}
 	if !req.SkipInitialSession {
 		if req.EngineID == "" {
 			req.EngineID = a.code.selectedEngine
 		}
-		if req.EngineID == "" || isRemovedNativeEngine(req.EngineID, "") {
+		if req.EngineID == "" {
 			req.EngineID = a.pickPreferredVisibleEngine(a.code.engines)
 		}
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), codeHostRPCTimeout)
+	defer cancel()
 	projID := req.ProjectID
 	if projID == "" {
 		projID = a.codeProjectIDByPath(projectPath)
@@ -914,7 +1020,11 @@ func (a *App) selectCodeTask(taskID string) {
 			}
 			// Viewing a task ONLY clears unread (MarkSessionRead), NEVER resolves approvals or clears failures!
 			if a.deps.CodeHost != nil && a.code.tasks[i].ActiveSessionID != "" {
-				_ = a.deps.CodeHost.MarkSessionRead(context.Background(), a.code.tasks[i].ActiveSessionID)
+				ch := a.deps.CodeHost
+				sessID := a.code.tasks[i].ActiveSessionID
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					return ch.MarkSessionRead(ctx, sessID)
+				}, nil)
 			}
 			if a.code.tasks[i].ActiveSessionID != "" {
 				a.hydrateLiveACPSession(&a.code.tasks[i], a.code.tasks[i].ActiveSessionID)
@@ -935,10 +1045,16 @@ func (a *App) commitRenameCodeTask(taskID, newTitle string) {
 			if a.code.tasks[i].ID == taskID {
 				a.code.tasks[i].Title = title
 				if a.deps.CodeHost != nil {
-					_, _ = a.deps.CodeHost.UpdateTask(context.Background(), codehost.UpdateTaskReq{
-						TaskID: taskID,
-						Title:  &title,
-					})
+					ch := a.deps.CodeHost
+					tID := taskID
+					tTitle := title
+					a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+						_, err := ch.UpdateTask(ctx, codehost.UpdateTaskReq{
+							TaskID: tID,
+							Title:  &tTitle,
+						})
+						return err
+					}, nil)
 				}
 				break
 			}
@@ -952,7 +1068,13 @@ func (a *App) setCodeTaskArchived(taskID string, archived bool) {
 		if a.code.tasks[i].ID == taskID {
 			a.code.tasks[i].Archived = archived
 			if a.deps.CodeHost != nil {
-				_, _ = a.deps.CodeHost.ArchiveTask(context.Background(), taskID, archived)
+				ch := a.deps.CodeHost
+				tID := taskID
+				arch := archived
+				a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+					_, err := ch.ArchiveTask(ctx, tID, arch)
+					return err
+				}, nil)
 			}
 			if archived && a.code.activeTaskID == taskID {
 				a.ensureActiveCodeTask()
@@ -1026,27 +1148,48 @@ func (a *App) deleteCodeTask(taskID string) {
 	delete(a.code.plainBaselines, taskID)
 	delete(a.code.pendingApprovalTasks, taskID)
 
+	finalizeDelete := func() {
+		curIdx := -1
+		for i := range a.code.tasks {
+			if a.code.tasks[i].ID == taskID {
+				curIdx = i
+				break
+			}
+		}
+		if curIdx >= 0 {
+			a.code.tasks = append(a.code.tasks[:curIdx], a.code.tasks[curIdx+1:]...)
+		}
+		if a.code.launcherTask == taskID {
+			a.code.launcherTask = ""
+			a.code.launcherPaneID = ""
+		}
+		if a.code.sidebarRename.taskID == taskID {
+			a.code.sidebarRename = codeSidebarRenameState{}
+		}
+		if a.code.activeTaskID == taskID {
+			a.ensureActiveCodeTask()
+			a.refreshCodePanelsForActiveTask()
+		}
+		a.invalidateCodeUI()
+	}
+
 	if a.deps.CodeHost != nil {
 		if lc, ok := a.deps.CodeHost.(codehost.TaskLifecycleClient); ok {
-			if err := lc.DeleteTask(context.Background(), taskID); err != nil && !errors.Is(err, codedb.ErrNotFound) {
-				a.Notify("删除工作区失败：" + err.Error())
-				return
-			}
+			tID := taskID
+			a.runCodeHostAsync(codeHostRPCTimeout, func(ctx context.Context) error {
+				return lc.DeleteTask(ctx, tID)
+			}, func(err error) {
+				if err != nil && !errors.Is(err, codedb.ErrNotFound) {
+					a.Notify("删除工作区失败：" + err.Error())
+					return
+				}
+				finalizeDelete()
+			})
+			return
 		}
 	}
 
-	a.code.tasks = append(a.code.tasks[:idx], a.code.tasks[idx+1:]...)
-	if a.code.launcherTask == taskID {
-		a.code.launcherTask = ""
-		a.code.launcherPaneID = ""
-	}
-	if a.code.sidebarRename.taskID == taskID {
-		a.code.sidebarRename = codeSidebarRenameState{}
-	}
-	if a.code.activeTaskID == taskID {
-		a.ensureActiveCodeTask()
-		a.refreshCodePanelsForActiveTask()
-	}
+	finalizeDelete()
 }
 
 type codeTaskStatusInfo struct {
@@ -1184,14 +1327,14 @@ func (a *App) resolveWorkspaceAggregatedStatus(t codeTask) codeTaskStatusInfo {
 		consider(a.workspaceSessionStatus(t, ts))
 	}
 	for _, tt := range a.code.termTabsByTask[t.ID] {
-		if tt == nil {
+		if tt == nil || !isCLITermTab(tt) {
 			continue
 		}
 		switch {
 		case tt.state == codeTermFailed || (tt.exited && tt.exitCode != 0):
-			consider(codeTaskStatusInfo{Code: "failed", Dot: cds.StatusError, Label: "终端异常"})
+			consider(codeTaskStatusInfo{Code: "failed", Dot: cds.StatusError, Label: "会话异常"})
 		case tt.state == codeTermLoading:
-			consider(codeTaskStatusInfo{Code: "running", Dot: cds.StatusRunning, Label: "终端启动中"})
+			consider(codeTaskStatusInfo{Code: "running", Dot: cds.StatusRunning, Label: "会话启动中"})
 		}
 	}
 	return best

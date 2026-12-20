@@ -15,257 +15,46 @@ import (
 
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/events"
-	"tangbao/internal/group"
 	"tangbao/internal/indexdb"
+	"tangbao/internal/sessionlog"
 	"tangbao/internal/tangma"
 )
 
-// --- Left Sidebar ---
+// --- Left Sidebar (Direct Instance List + Inline Expanded Sessions) ---
 
-func (a *App) botSidebar(c *ui.Context) {
-	a.ensureBotInit()
-	a.drainBotUI()
-	pal, _, _ := a.resolvePalette(c)
+const (
+	sidebarCompanionCardHeight float32 = 54
+	sidebarCompanionAvatarBox  float32 = 38
+	sidebarCompanionAvatarSize float32 = 34
+	sidebarCompanionTitleRowH  float32 = 22
+	sidebarCompanionModelIcon  float32 = 15
+	sidebarSessionRowHeight    float32 = 30
+	sidebarMicroActionSize     float32 = 22
+	sidebarActiveBarWidth      float32 = 3
+	sidebarActiveBarHeight     float32 = 16
+	companionModalHeroStage    float32 = 108
+	companionModalHeroAvatar   float32 = 92
+	companionModalHeroSprite   float32 = 84
+	companionCreateModalWidth  float32 = 460
+	companionEditModalWidth    float32 = 440
+)
 
-	ui.Column(c).
-		FillWidth().
-		Grow(1).
-		MinHeight(0).
-		Padding(cds.Space1, cds.Space2, cds.Space2, cds.Space2).
-		Gap(cds.Space1).
-		Children(func() {
-			baozis := a.bot.baozis
-			rooms := a.bot.groups.rooms
-			var baoziKey func(int) any
-			var baoziReorder func([]int, int)
-			if len(baozis) > 1 {
-				baoziKey = func(i int) any { return baozis[i].Spec.Slug }
-				baoziReorder = a.reorderBaozis
-			}
-			a.navSection(c, pal, 0, "包子", "新建包子", len(baozis), len(baozis), a.openCreateBaoziModal, baoziKey, baoziReorder, func(i int) {
-				bz := baozis[i]
-				c.Key("baozi:" + bz.Spec.Slug)
-				a.renderBaoziSidebarRow(c, pal, bz)
-			})
-			if a.deps.Groups != nil {
-				var groupKey func(int) any
-				var groupReorder func([]int, int)
-				if len(rooms) > 1 {
-					groupKey = func(i int) any { return rooms[i].ID }
-					groupReorder = a.reorderBotGroups
-				}
-				a.navSection(c, pal, 1, "群组", "新建群组", len(rooms), len(rooms), a.openCreateBotGroup, groupKey, groupReorder, func(i int) {
-					room := rooms[i]
-					c.Key(room.ID)
-					a.renderBotGroupSidebarRow(c, pal, room)
-				})
-			}
-		})
-}
-
-func (a *App) navSection(c *ui.Context, pal cds.Palette, index int, title, action string, count, rows int, create func(), keyFn func(int) any, onReorder func([]int, int), render func(int)) {
-	c.Key("section:" + title)
-	collapsed := &a.bot.navCollapsed[index]
-	ui.Row(c).FillWidth().Shrink(0).Padding(2, 4, 2, 0).AlignItems(ui.Center).Children(func() {
-		btn := ui.ButtonBase(c).Grow(1).MinWidth(0).Height(cds.ButtonHeightSM).Padding(0, 6).Gap(5).AlignItems(ui.Center).Justify(ui.Start).Label(title).Expanded(!*collapsed)
-		btn.Children(func() {
-			icon := "chevron-down"
-			if *collapsed {
-				icon = "chevron-right"
-			}
-			cds.IconView(c, icon, cds.IconSizeXS, pal.TextMuted)
-			ui.Text(c, title).Font(cds.FontSans).FontSize(cds.TextNav).FontWeight(600).TextColor(pal.TextSecondary)
-			ui.Text(c, fmt.Sprint(count)).FontSize(cds.TextMicro).TextColor(pal.TextMuted)
-		})
-		if btn.Clicked() {
-			*collapsed = !*collapsed
-		}
-		if cds.IconButton(c, pal, "plus", action, false).Clicked() {
-			*collapsed = false
-			create()
-		}
-	})
-	if !*collapsed && rows > 0 {
-		c.Key("list:" + title)
-		_, h := c.Size()
-		a.bot.navLists[index].Key = keyFn
-		a.bot.navLists[index].Reorder = onReorder
-		ui.List(c, &a.bot.navLists[index], rows, render).FillWidth().Height(min(float32(rows)*60, max(float32(120), h-210))).Shrink(1).MinHeight(0)
-	}
-}
-
-func botSidebarRow(c *ui.Context, pal cds.Palette, icon, title, subtitle string, avatar func(), active bool, status cds.StatusKind, selectRow func(), actions func()) ui.Element {
-	_ = subtitle
-	row := ui.ButtonBase(c).
-		FillWidth().
-		Height(32).
-		Padding(0, 8).
-		Radius(cds.RadiusBtn).
-		Justify(ui.Start).
-		AlignItems(ui.Center).
-		Gap(cds.Space2).
-		Checked(active).
-		Label(title)
-	cds.InteractiveCursor(row)
-	hover := row.Hovered()
-	pressed := row.Pressed()
-	bg, border := ui.Transparent, ui.Transparent
-	fg, glyph, weight := pal.TextSecondary, pal.TextMuted, 400
-	switch {
-	case active:
-		bg, border, fg, glyph, weight = pal.SheetBg, pal.SheetBorder, pal.TextPrimary, pal.Brand, 600
-	case pressed:
-		bg, fg, glyph = pal.SurfacePressed, pal.TextPrimary, pal.TextPrimary
-	case hover:
-		bg, fg, glyph = pal.SurfaceHover, pal.TextPrimary, pal.TextPrimary
-	}
-	row.Background(bg).Border(1, border).Transition(cds.ColorTransition(c))
-	if active {
-		row.Shadow(0, 1, 3, 0, pal.ShadowSM)
-	}
-	row.FocusRing(true).Children(func() {
-		if avatar != nil {
-			avatar()
-		} else {
-			cds.IconView(c, icon, cds.IconSizeSM, glyph)
-		}
-		ui.Text(c, title).Grow(1).MinWidth(0).Font(cds.FontSans).FontSize(cds.TextCaption).FontWeight(weight).TextColor(fg).SingleLine()
-		if status == cds.StatusRunning || status == cds.StatusPending {
-			cds.StatusIndicator(c, pal, status)
-		}
-		if actions != nil {
-			ui.Row(c).Shrink(0).Padding(0, 0, 0, 2).Gap(2).AlignItems(ui.Center).Children(actions)
-		}
-	})
-	if row.Clicked() && selectRow != nil {
-		selectRow()
-	}
-	return row
-}
-
-func botSocialCardRow(
-	c *ui.Context,
-	pal cds.Palette,
-	title, modelBadge, preview, tooltip string,
-	avatar func(),
-	active bool,
-	status cds.StatusKind,
-	selectRow func(),
-	actions func(),
-	titleTrailing ...func(),
-) ui.Element {
-	_ = tooltip
-	card := ui.ButtonBase(c).
-		FillWidth().
-		Height(56).
-		Margin(2, 0).
-		Padding(0, 8, 0, 8).
-		Gap(8).
-		Radius(10).
-		Justify(ui.Start).
-		AlignItems(ui.Center).
-		Checked(active).
-		Label(title)
-	cds.InteractiveCursor(card)
-	hover := card.Hovered()
-	pressed := card.Pressed()
-	bg := ui.Transparent
-	fg, weight := pal.TextPrimary, 500
-	pillBg := pal.Surface2
-	switch {
-	case active:
-		bg = pal.Surface2
-		weight = 600
-		pillBg = pal.Surface1
-	case pressed:
-		bg = pal.SurfacePressed
-	case hover:
-		bg = pal.Surface2.Alpha(0.75)
-	}
-	if preview == "" {
-		preview = "暂无消息"
-	}
-
-	var trailingFn func()
-	if len(titleTrailing) > 0 {
-		trailingFn = titleTrailing[0]
-	}
-
-	card.Background(bg).Transition(cds.ColorTransition(c)).FocusRing(true).Children(func() {
-		ui.Box(c).
-			Size(40, 40).
-			Shrink(0).
-			Center().
-			Children(func() {
-				if avatar != nil {
-					avatar()
-				}
-				if status == cds.StatusRunning || status == cds.StatusPending {
-					_ = ui.Box(c).Absolute().Right(0).Bottom(0).Size(10, 10).Radius(5).Background(cds.StatusColor(pal, status)).Border(1.5, pal.Surface1)
-				}
-			})
-
-		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Gap(3).Justify(ui.Center).Children(func() {
-			// Row 1: Title on left; fixed trailing cluster ordered left-to-right as
-			// [model logo / badge] [edit] [delete] (i.e. right-to-left: delete, edit, model logo).
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, title).
-					Grow(1).
-					MinWidth(0).
-					Font(cds.FontSans).
-					FontSize(cds.TextNav).
-					FontWeight(weight).
-					TextColor(fg).
-					SingleLine()
-				ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(2).Children(func() {
-					if trailingFn != nil {
-						trailingFn()
-					} else if modelBadge != "" {
-						ui.Box(c).
-							MaxWidth(104).
-							Padding(1, 5).
-							Radius(4).
-							Background(pillBg).
-							Shrink(0).
-							Children(func() {
-								ui.Text(c, modelBadge).
-									FontSize(10).
-									TextColor(pal.TextMuted).
-									SingleLine()
-							})
-					}
-					if actions != nil {
-						actions()
-					}
-				})
-			})
-			// Row 2: single-line preview
-			ui.Text(c, preview).
-				FillWidth().
-				MinWidth(0).
-				FontSize(cds.TextCaption).
-				TextColor(pal.TextMuted).
-				SingleLine()
-		})
-	})
-	if card.Clicked() && selectRow != nil {
-		selectRow()
-	}
-	return card
-}
-
-func (a *App) baoziModelHints(bz botBaoziEntry) (display string, hints []string) {
-	prov, mod := a.botRunModel(bz.Spec)
-	mod = strings.TrimSpace(mod)
+func (a *App) companionModelHints(bz botCompanionEntry) (display string, hints []string) {
+	effProv, effModel := a.activeCompanionEffectiveProviderAndModel(bz)
+	mod := strings.TrimSpace(effModel)
 	if mod == "" {
 		mod = strings.TrimSpace(bz.Spec.Model)
 	}
-	prov = strings.TrimSpace(prov)
+	provName := strings.TrimSpace(effProv.Name)
+	provID := strings.TrimSpace(effProv.ID)
 	if mod != "" {
 		hints = append(hints, mod)
 	}
-	if prov != "" {
-		hints = append(hints, prov)
+	if provName != "" {
+		hints = append(hints, provName)
+	}
+	if provID != "" {
+		hints = append(hints, provID)
 	}
 	short := mod
 	if short == "" {
@@ -276,56 +65,285 @@ func (a *App) baoziModelHints(bz botBaoziEntry) (display string, hints []string)
 	return short, hints
 }
 
-func (a *App) renderBaoziSidebarRow(c *ui.Context, pal cds.Palette, bz botBaoziEntry) {
-	slug := bz.Spec.Slug
-	selectRow := func() { a.selectBaozi(slug) }
-	mascotState := a.deriveBaoziMascotState(slug)
-	active := a.bot.groups.active == "" && a.bot.activeBaozi == slug
-	status := cds.StatusReady
-	if mascotState == BaoziStateWorking {
-		status = cds.StatusRunning
-	}
-	_, modelHints := a.baoziModelHints(bz)
-	preview := a.bot.lastMessageBySlug[slug]
-	botSocialCardRow(c, pal, bz.DisplayName, "", preview, "", func() {
-		baoziAvatarStateSized(c, pal, bz.Spec.Avatar, mascotState, slug, bz.DisplayName, 40)
-	}, active, status, selectRow, func() {
-		if a.miniIconAction(c, pal, "edit", "编辑人设 "+bz.DisplayName, false).Clicked() {
-			selectRow()
-			a.bot.soulEditorExpanded = true
-			a.openBotDrawer(botDrawerSoulMemory)
-		}
-		if !tangma.IsBuiltinBaozi(slug) && len(a.bot.baozis) > 1 && a.miniIconAction(c, pal, "trash", "删除包子 "+bz.DisplayName, true).Clicked() {
-			a.bot.deleteBaoziSlug, a.bot.deleteBaoziName, a.bot.deleteBaoziOpen = slug, bz.DisplayName, true
-		}
-	}, func() {
-		ui.Box(c).Shrink(0).Label("模型图标 " + bz.DisplayName).Children(func() {
-			cds.BrandIconWithFallback(c, pal, 16, "model", pal.TextMuted, pal.TextPrimary, modelHints...)
+func (a *App) botSidebar(c *ui.Context) {
+	a.ensureBotInit()
+	pal, _, _ := a.resolvePalette(c)
+
+	ui.Column(c).
+		FillWidth().
+		Grow(1).
+		MinHeight(0).
+		Padding(cds.Space1, cds.Space2, cds.Space2, cds.Space2).
+		Gap(cds.Space1).
+		Children(func() {
+			companions := a.bot.companions
+			ui.Row(c).
+				FillWidth().
+				Shrink(0).
+				Padding(2, 4, 2, 8).
+				AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).
+				Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, "伙伴").
+							Font(cds.FontSans).
+							FontSize(cds.TextMicro).
+							FontWeight(cds.WeightSemibold).
+							TextColor(pal.TextMuted).
+							SingleLine()
+						ui.Text(c, fmt.Sprint(len(companions))).
+							FontSize(cds.TextMicro).
+							TextColor(pal.TextMuted).
+							SingleLine()
+					})
+					if cds.IconButtonSized(c, pal, "plus", "新建伙伴", cds.ButtonHeightSM, false).Clicked() {
+						a.openCreateCompanionModal()
+					}
+				})
+
+			if len(companions) == 0 {
+				ui.Box(c).FillWidth().Padding(cds.Space3, cds.Space2).Children(func() {
+					ui.Text(c, "暂无伙伴").FontSize(cds.TextMicro).TextColor(pal.TextMuted)
+				})
+				return
+			}
+
+			a.bot.companionList.Key = func(i int) any { return companions[i].Spec.Slug }
+			if len(companions) > 1 {
+				a.bot.companionList.Reorder = a.reorderCompanions
+			} else {
+				a.bot.companionList.Reorder = nil
+			}
+			ui.List(c, &a.bot.companionList, len(companions), func(i int) {
+				bz := companions[i]
+				slug := bz.Spec.Slug
+				c.Key("companion:" + slug)
+				ui.Column(c).FillWidth().Padding(1, 2, 2, 2).Gap(2).Children(func() {
+					a.renderCompanionSidebarRow(c, pal, bz)
+					if a.bot.activeCompanion == slug {
+						a.renderCompanionSessionTree(c, pal, slug)
+					}
+				})
+			}).FillWidth().Grow(1).MinHeight(0)
 		})
-	}).ContextMenu(func(m *ui.Menu) {
-		if m.Item("管理会话").Chosen() {
-			selectRow()
-			a.openBotDrawer(botDrawerSessions)
-		}
-		if m.Item("人设与记忆").Chosen() {
-			selectRow()
-			a.openBotDrawer(botDrawerSoulMemory)
-		}
+}
+
+func (a *App) renderCompanionSidebarRow(c *ui.Context, pal cds.Palette, bz botCompanionEntry) {
+	slug := bz.Spec.Slug
+	active := a.bot.activeCompanion == slug
+	mascotState := a.deriveCompanionMascotState(slug)
+	status := cds.StatusReady
+	switch mascotState {
+	case CompanionStateWorking, CompanionStateThinking, CompanionStateSearching:
+		status = cds.StatusRunning
+	case CompanionStateConfused:
+		status = cds.StatusPending
+	}
+	preview := a.bot.lastMessageBySlug[slug]
+	if preview == "" {
+		preview = "暂无消息"
+	}
+	modelLabel, modelHints := a.companionModelHints(bz)
+
+	card := ui.ButtonBase(c).
+		FillWidth().
+		Height(sidebarCompanionCardHeight).
+		Padding(0, 8).
+		Radius(10).
+		Justify(ui.Start).
+		AlignItems(ui.Center).
+		Checked(active).
+		Label(bz.DisplayName)
+	cds.InteractiveCursor(card)
+	hovered := card.Hovered()
+	pressed := card.Pressed()
+	bg, border := ui.Transparent, ui.Transparent
+	weight := cds.WeightMedium
+	switch {
+	case active:
+		bg, border, weight = pal.SheetBg, pal.SheetBorder, cds.WeightSemibold
+	case pressed:
+		bg = pal.SurfacePressed
+	case hovered:
+		bg = pal.SurfaceHover
+	}
+	card.Background(bg).Border(1, border).Transition(cds.ColorTransition(c)).FocusRing(true)
+	if active {
+		card.Shadow(0, 1, 3, 0, pal.ShadowSM)
+	}
+
+	actionClicked := false
+	card.Children(func() {
+		wrap := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Box(c).Size(sidebarCompanionAvatarBox, sidebarCompanionAvatarBox).Shrink(0).Center().Children(func() {
+				companionAvatarAnimatedFrameless(c, pal, bz.Spec.Avatar, mascotState, slug, bz.DisplayName, sidebarCompanionAvatarBox, sidebarCompanionAvatarSize, hovered)
+				if status == cds.StatusRunning || status == cds.StatusPending {
+					_ = ui.Box(c).
+						Absolute().
+						Right(0).
+						Bottom(0).
+						Size(9, 9).
+						Radius(5).
+						Background(cds.StatusColor(pal, status)).
+						Border(1.5, pal.CanvasBg)
+				}
+			})
+
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Justify(ui.Center).Children(func() {
+				// Fixed-height Row 1 keeps both the model logo and the subtle fork
+				// side-chat action permanently stationary with zero hover-swapping.
+				ui.Row(c).FillWidth().Height(sidebarCompanionTitleRowH).AlignItems(ui.Center).Gap(4).Children(func() {
+					ui.Text(c, bz.DisplayName).
+						Grow(1).
+						MinWidth(0).
+						Font(cds.FontSans).
+						FontSize(cds.TextFootnote).
+						FontWeight(cds.UIWeight(weight)).
+						TextColor(pal.TextPrimary).
+						SingleLine().
+						Top(cds.OpticalTextOffset(cds.TextFootnote))
+					ui.Row(c).Shrink(0).Height(sidebarCompanionTitleRowH).AlignItems(ui.Center).Gap(2).Children(func() {
+						ui.Box(c).
+							Size(sidebarCompanionTitleRowH, sidebarCompanionTitleRowH).
+							Shrink(0).
+							Center().
+							Label("模型图标 " + bz.DisplayName).
+							Tooltip("模型：" + modelLabel).
+							Children(func() {
+								cds.BrandIconWithFallback(c, pal, sidebarCompanionModelIcon, "model", pal.TextMuted, pal.TextPrimary, modelHints...)
+							})
+						if a.sidebarMicroAction(c, pal, "fork", "新建会话 "+bz.DisplayName, false).Tooltip("新建侧边会话").Clicked() {
+							actionClicked = true
+							a.selectCompanion(slug)
+							a.createSideChat(slug, "", "")
+						}
+					})
+				})
+				ui.Text(c, preview).
+					FillWidth().
+					MinWidth(0).
+					Font(cds.FontSans).
+					FontSize(cds.TextMicro).
+					TextColor(pal.TextMuted).
+					SingleLine()
+			})
+		})
+		cds.ApplyPressVisual(c, wrap, pressed)
+	})
+
+	card.ContextMenu(func(m *ui.Menu) {
 		if m.Item("新建侧边会话").Chosen() {
-			selectRow()
+			a.selectCompanion(slug)
 			a.createSideChat(slug, "", "")
 		}
+		if m.Item("人设与记忆").Chosen() {
+			a.selectCompanion(slug)
+			a.openBotDrawer(botDrawerSoulMemory)
+		}
 		if m.Item("管理权限").Chosen() {
-			selectRow()
+			a.selectCompanion(slug)
 			a.openBotDrawer(botDrawerPermissions)
 		}
-		if !tangma.IsBuiltinBaozi(slug) && len(a.bot.baozis) > 1 && m.Item("删除包子…").Chosen() {
-			a.bot.deleteBaoziSlug, a.bot.deleteBaoziName, a.bot.deleteBaoziOpen = slug, bz.DisplayName, true
+		if !tangma.IsBuiltinCompanion(slug) && len(a.bot.companions) > 1 && m.Item("删除伙伴…").Chosen() {
+			a.bot.deleteCompanionSlug, a.bot.deleteCompanionName, a.bot.deleteCompanionOpen = slug, bz.DisplayName, true
 		}
-		if m.Item("复制包子标识").Chosen() {
+		if m.Item("复制伙伴标识").Chosen() {
 			c.WriteClipboard(slug)
 		}
 	})
+
+	if card.Clicked() && !actionClicked {
+		a.selectCompanion(slug)
+	}
+}
+
+func (a *App) renderCompanionSessionTree(c *ui.Context, pal cds.Palette, slug string) {
+	chats := a.bot.chatsBySlug[slug]
+	if len(chats) == 0 {
+		return
+	}
+	ui.Box(c).FillWidth().Padding(2, 2, 4, 18).Children(func() {
+		ui.Column(c).
+			FillWidth().
+			MinWidth(0).
+			Padding(2, 0, 2, 8).
+			Gap(2).
+			BorderWidth(0, 0, 0, 1.5).
+			BorderColor(pal.Border.Alpha(0.75)).
+			Transition(cds.EnterAccordion(c)).
+			Children(func() {
+				for _, ch := range chats {
+					c.Key("chat:" + ch.TabID)
+					a.renderChatSidebarRow(c, pal, ch)
+				}
+			})
+	})
+}
+
+func botSidebarRow(c *ui.Context, pal cds.Palette, icon, title, subtitle string, avatar func(), active bool, status cds.StatusKind, selectRow func(), actions func()) ui.Element {
+	_ = subtitle
+	row := ui.ButtonBase(c).
+		FillWidth().
+		Height(sidebarSessionRowHeight).
+		Padding(0, 8).
+		Radius(cds.RadiusBtnSM).
+		Justify(ui.Start).
+		AlignItems(ui.Center).
+		Checked(active).
+		Label(title)
+	cds.InteractiveCursor(row)
+	hover := row.Hovered()
+	pressed := row.Pressed()
+	bg, border := ui.Transparent, ui.Transparent
+	fg, glyph, weight := pal.TextSecondary, pal.TextMuted, cds.WeightRegular
+	switch {
+	case active:
+		bg, border, fg, glyph, weight = pal.Surface2, pal.Border.Alpha(0.70), pal.TextPrimary, pal.Brand, cds.WeightMedium
+	case pressed:
+		bg, fg, glyph = pal.SurfacePressed, pal.TextPrimary, pal.TextPrimary
+	case hover:
+		bg, fg, glyph = pal.SurfaceHover, pal.TextPrimary, pal.TextPrimary
+	}
+	row.Background(bg).Border(1, border).Transition(cds.ColorTransition(c))
+	row.FocusRing(true).Children(func() {
+		if active {
+			_ = ui.Box(c).
+				Absolute().
+				Left(2).
+				Top((sidebarSessionRowHeight - sidebarActiveBarHeight) / 2).
+				Size(sidebarActiveBarWidth, sidebarActiveBarHeight).
+				Radius(cds.RadiusPill).
+				Background(pal.Brand).
+				Transition(cds.SlideMatch(c, "bot-sidebar-session-active"))
+		}
+		wrap := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
+			if avatar != nil {
+				avatar()
+			} else {
+				cds.IconView(c, icon, cds.IconSizeXS, glyph)
+			}
+			ui.Text(c, title).
+				Grow(1).
+				MinWidth(0).
+				Font(cds.FontSans).
+				FontSize(cds.TextCaption).
+				FontWeight(cds.UIWeight(weight)).
+				TextColor(fg).
+				SingleLine().
+				Top(cds.OpticalTextOffset(cds.TextCaption))
+			if status == cds.StatusRunning || status == cds.StatusPending {
+				cds.StatusIndicator(c, pal, status)
+			}
+			if hover && actions != nil {
+				ui.Row(c).Shrink(0).Padding(0, 0, 0, 2).Gap(2).AlignItems(ui.Center).Children(actions)
+			}
+		})
+		cds.ApplyPressVisual(c, wrap, pressed)
+	})
+	if row.Clicked() && selectRow != nil {
+		selectRow()
+	}
+	return row
 }
 
 func (a *App) renderChatSidebarRow(c *ui.Context, pal cds.Palette, ch botChatEntry) {
@@ -341,8 +359,8 @@ func (a *App) renderChatSidebarRow(c *ui.Context, pal cds.Palette, ch botChatEnt
 			status = cds.StatusRunning
 		}
 	}
-	botSidebarRow(c, pal, icon, ch.Title, meta, nil, a.bot.groups.active == "" && a.bot.activeTabID == ch.TabID, status, func() { a.selectChat(ch.TabID) }, func() {
-		if a.miniIconAction(c, pal, "edit", "重命名会话 "+ch.Title, false).Clicked() {
+	botSidebarRow(c, pal, icon, ch.Title, meta, nil, a.bot.activeTabID == ch.TabID, status, func() { a.selectChat(ch.TabID) }, func() {
+		if a.sidebarMicroAction(c, pal, "edit", "重命名会话 "+ch.Title, false).Clicked() {
 			a.bot.renameChatTabID = ch.TabID
 			a.bot.renameChatTitle = ch.Title
 			a.bot.renameChatErr = ""
@@ -352,7 +370,7 @@ func (a *App) renderChatSidebarRow(c *ui.Context, pal cds.Palette, ch botChatEnt
 		if ch.Kind == events.SessionKindMain {
 			delLabel = "清空主会话 " + ch.Title
 		}
-		if a.miniIconAction(c, pal, "trash", delLabel, true).Clicked() {
+		if a.sidebarMicroAction(c, pal, "trash", delLabel, true).Clicked() {
 			a.bot.deleteChatTabID = ch.TabID
 			a.bot.deleteChatTitle = ch.Title
 			a.bot.deleteChatMain = ch.Kind == events.SessionKindMain
@@ -374,9 +392,9 @@ func (a *App) renderChatSidebarRow(c *ui.Context, pal cds.Palette, ch botChatEnt
 					}
 				}
 				if last != "" {
-					a.createSideChat(a.bot.activeBaozi, ch.TabID, last)
+					a.createSideChat(a.bot.activeCompanion, ch.TabID, last)
 				} else if len(th.messages) == 0 {
-					a.createSideChat(a.bot.activeBaozi, "", "")
+					a.createSideChat(a.bot.activeCompanion, "", "")
 				} else {
 					a.Notify("会话记录缺少可分支的消息标识")
 				}
@@ -397,8 +415,16 @@ func (a *App) renderChatSidebarRow(c *ui.Context, pal cds.Palette, ch botChatEnt
 }
 
 func (a *App) miniIconAction(c *ui.Context, pal cds.Palette, icon, label string, danger bool) ui.Element {
+	return a.sizedMiniIconAction(c, pal, icon, label, cds.ButtonHeightSM, danger)
+}
+
+func (a *App) sidebarMicroAction(c *ui.Context, pal cds.Palette, icon, label string, danger bool) ui.Element {
+	return a.sizedMiniIconAction(c, pal, icon, label, sidebarMicroActionSize, danger)
+}
+
+func (a *App) sizedMiniIconAction(c *ui.Context, pal cds.Palette, icon, label string, size float32, danger bool) ui.Element {
 	btn := ui.ButtonBase(c).
-		Size(cds.ButtonHeightSM, cds.ButtonHeightSM).
+		Size(size, size).
 		Radius(cds.RadiusBtnXS).
 		Shrink(0).
 		Center().
@@ -436,10 +462,61 @@ func (a *App) miniIconAction(c *ui.Context, pal cds.Palette, icon, label string,
 	return btn
 }
 
-// --- Modals (Create/Edit/Delete Baozi, Rename/Delete Session, Model Menu) ---
+// --- Modals (Create/Edit/Delete Companion, Rename/Delete Session, Model Menu) ---
 
-func (a *App) openCreateBaoziModal() {
-	a.bot.createAvatar = tangma.BaoziAvatar{}
+// renderCompanionIdentityHeroAndPicker renders the shared top enlarged animated
+// mascot stage, live display name / slug preview, and inline shape & color grid
+// used by both Create Companion and Edit Companion modals.
+func renderCompanionIdentityHeroAndPicker(
+	c *ui.Context,
+	pal cds.Palette,
+	avatar *tangma.CompanionAvatar,
+	state CompanionState,
+	slug, name string,
+) {
+	previewName := strings.TrimSpace(name)
+	if previewName == "" {
+		previewName = "未命名伙伴"
+	}
+	previewSlug := strings.TrimSpace(slug)
+
+	ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
+		stage := ui.Box(c).
+			Size(companionModalHeroStage, companionModalHeroStage).
+			Radius(companionModalHeroStage / 2).
+			Background(pal.Surface0).
+			Border(1, pal.Border.Alpha(0.75)).
+			Center().
+			Shrink(0).
+			Label("伙伴形象预览")
+		stage.Children(func() {
+			companionAvatarAnimatedFrameless(
+				c, pal, *avatar, state, previewSlug, previewName,
+				companionModalHeroAvatar, companionModalHeroSprite, stage.Hovered(),
+			)
+		})
+		ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(2).Children(func() {
+			ui.Text(c, previewName).
+				Font(cds.FontSans).
+				FontSize(cds.TextHeading).
+				FontWeight(cds.UIWeight(cds.WeightSemibold)).
+				TextColor(pal.TextPrimary).
+				SingleLine()
+			if previewSlug != "" {
+				ui.Text(c, previewSlug).
+					Font(cds.FontMono).
+					FontSize(cds.TextMicro).
+					TextColor(pal.TextMuted).
+					SingleLine()
+			}
+		})
+	})
+
+	renderInlineAvatarPicker(c, pal, avatar)
+}
+
+func (a *App) openCreateCompanionModal() {
+	a.bot.createAvatar = tangma.CompanionAvatar{}
 	a.bot.createName = ""
 	a.bot.createSlug = ""
 	a.bot.createErr = ""
@@ -447,54 +524,52 @@ func (a *App) openCreateBaoziModal() {
 }
 
 func (a *App) renderBotModals(c *ui.Context, pal cds.Palette) {
-	a.renderBotGroupModals(c, pal)
-
 	if a.bot.createModalOpen {
 		_, winH := c.Size()
-		cds.ModalShellSized(c, pal, &a.bot.createModalOpen, "新建包子", 460, 0, func() {
+		cds.ModalShellSized(c, pal, &a.bot.createModalOpen, "新建伙伴", companionCreateModalWidth, 0, func() {
 			bannerBudget := float32(0)
 			if a.bot.createErr != "" {
 				bannerBudget = 124
 			}
-			maxBody := float32(480)
+			maxBody := float32(560)
 			if winH > 0 {
-				maxBody = max(120, winH-2*cds.Space6-128-bannerBudget)
+				maxBody = max(160, winH-2*cds.Space6-128-bannerBudget)
 			}
 			var slugIn ui.Element
 			ui.Scroll(c).FillWidth().MaxHeight(maxBody).Shrink(1).MinHeight(0).MinWidth(0).Gap(cds.Space3).Children(func() {
-				a.renderModalInputField(c, pal, "包子名称", &a.bot.createName, "例如：研发搭档", false)
-				slugIn = a.renderModalInputField(c, pal, "包子标识", &a.bot.createSlug, "例如：dev-helper（小写字母、数字、-、_）", true)
-				avatarPicker(c, pal, &a.bot.createAvatar, a.bot.createSlug, a.bot.createName)
+				renderCompanionIdentityHeroAndPicker(c, pal, &a.bot.createAvatar, CompanionStateIdle, a.bot.createSlug, a.bot.createName)
+				a.renderModalInputField(c, pal, "伙伴名称", &a.bot.createName, "例如：研发搭档", false)
+				slugIn = a.renderModalInputField(c, pal, "伙伴标识", &a.bot.createSlug, "例如：dev-helper（小写字母、数字、-、_）", true)
 			})
 			if a.bot.createErr != "" {
 				cds.BoundedStatusBanner(c, pal, a.bot.createErr, cds.ToneDanger, 110)
 			}
 
 			ui.Row(c).FillWidth().Shrink(0).Justify(ui.End).Gap(cds.Space2).Margin(cds.Space2, 0, 0, 0).Children(func() {
-				if cds.IconAction(c, pal, "close", "取消", cds.ButtonSecondary, cds.ButtonMD).Clicked() {
+				if cds.ButtonSized(c, pal, "取消", cds.ButtonSecondary, cds.ButtonMD).Clicked() {
 					a.bot.createModalOpen = false
 				}
-				if cds.IconAction(c, pal, "check", "创建", cds.ButtonPrimary, cds.ButtonMD).Clicked() || slugIn.Submitted() {
-					a.submitCreateBaozi()
+				if cds.ButtonSized(c, pal, "创建伙伴", cds.ButtonPrimary, cds.ButtonMD).Clicked() || slugIn.Submitted() {
+					a.submitCreateCompanion()
 				}
 			})
 		})
 	}
 
-	if a.bot.deleteBaoziOpen {
-		slug := a.bot.deleteBaoziSlug
-		name := a.bot.deleteBaoziName
+	if a.bot.deleteCompanionOpen {
+		slug := a.bot.deleteCompanionSlug
+		name := a.bot.deleteCompanionName
 		cds.ConfirmDialog(
 			c,
 			pal,
-			&a.bot.deleteBaoziOpen,
-			"删除包子",
-			fmt.Sprintf("确定删除包子「%s」（%s）及其所有本地会话与记忆文件吗？此操作无法撤销。", name, slug),
+			&a.bot.deleteCompanionOpen,
+			"删除伙伴",
+			fmt.Sprintf("确定删除伙伴「%s」（%s）及其所有本地会话与记忆文件吗？此操作无法撤销。", name, slug),
 			"确认删除",
 			"取消",
 			true,
 			func() {
-				a.deleteBaozi(slug)
+				a.deleteCompanion(slug)
 			},
 		)
 	}
@@ -581,13 +656,13 @@ func (a *App) renderModalInputField(c *ui.Context, pal cds.Palette, label string
 	return in
 }
 
-// --- Baozi & Session List Management ---
+// --- Companion & Session List Management ---
 
 // A successful edit changes one profile. Its slug, order, and chat journals
 // are independent of its display name, model, and permissions.
-func (a *App) updateBaoziEntry(spec tangma.BaoziSpec) {
-	for i := range a.bot.baozis {
-		entry := &a.bot.baozis[i]
+func (a *App) updateCompanionEntry(spec tangma.CompanionSpec) {
+	for i := range a.bot.companions {
+		entry := &a.bot.companions[i]
 		if entry.Spec.Slug == spec.Slug {
 			entry.Spec = spec
 			entry.DisplayName = strings.TrimSpace(spec.Name)
@@ -599,9 +674,9 @@ func (a *App) updateBaoziEntry(spec tangma.BaoziSpec) {
 	}
 }
 
-func (a *App) reloadBaozis() {
-	root := a.baoziRootDir()
-	list := make([]botBaoziEntry, 0, 4)
+func (a *App) reloadCompanions() {
+	root := a.companionRootDir()
+	list := make([]botCompanionEntry, 0, 4)
 	hasBuiltin := false
 
 	if root != "" {
@@ -613,7 +688,7 @@ func (a *App) reloadBaozis() {
 				if readErr != nil {
 					continue
 				}
-				spec, parseErr := tangma.LoadBaoziSpec(slug, string(raw))
+				spec, parseErr := tangma.LoadCompanionSpec(slug, string(raw))
 				if parseErr != nil {
 					continue
 				}
@@ -621,10 +696,10 @@ func (a *App) reloadBaozis() {
 				if name == "" {
 					name = spec.Slug
 				}
-				if tangma.IsBuiltinBaozi(spec.Slug) {
+				if tangma.IsBuiltinCompanion(spec.Slug) {
 					hasBuiltin = true
 				}
-				list = append(list, botBaoziEntry{
+				list = append(list, botCompanionEntry{
 					Spec:        spec,
 					DisplayName: name,
 					PersonaPath: p,
@@ -633,15 +708,15 @@ func (a *App) reloadBaozis() {
 		}
 
 		if !hasBuiltin {
-			builtinSpec := tangma.BaoziSpec{
+			builtinSpec := tangma.CompanionSpec{
 				Slug:           "tangbao",
 				Name:           "糖包",
 				PermissionMode: indexdb.Ask,
 			}
 			personaPath := filepath.Join(root, builtinSpec.Slug, "persona.md")
-			if content, serErr := tangma.FormatBaoziPersona(builtinSpec); serErr == nil {
+			if content, serErr := tangma.FormatCompanionPersona(builtinSpec); serErr == nil {
 				if writeErr := writeFileAtomic0600(personaPath, []byte(content)); writeErr == nil {
-					list = append(list, botBaoziEntry{
+					list = append(list, botCompanionEntry{
 						Spec:        builtinSpec,
 						DisplayName: builtinSpec.Name,
 						PersonaPath: personaPath,
@@ -653,8 +728,8 @@ func (a *App) reloadBaozis() {
 	}
 
 	if len(list) == 0 {
-		list = append(list, botBaoziEntry{
-			Spec: tangma.BaoziSpec{
+		list = append(list, botCompanionEntry{
+			Spec: tangma.CompanionSpec{
 				Slug:           "tangbao",
 				Name:           "糖包",
 				PermissionMode: indexdb.Ask,
@@ -664,32 +739,38 @@ func (a *App) reloadBaozis() {
 	}
 
 	sort.Slice(list, func(i, j int) bool {
-		bi := tangma.IsBuiltinBaozi(list[i].Spec.Slug)
-		bj := tangma.IsBuiltinBaozi(list[j].Spec.Slug)
+		bi := tangma.IsBuiltinCompanion(list[i].Spec.Slug)
+		bj := tangma.IsBuiltinCompanion(list[j].Spec.Slug)
 		if bi != bj {
 			return bi
 		}
 		return list[i].Spec.Slug < list[j].Spec.Slug
 	})
-	a.bot.baozis = list
+	a.bot.companions = list
 	a.invalidateSkillCaches()
-	a.applyBaoziOrder()
-	for _, bz := range a.bot.baozis {
-		a.refreshBaoziLastMessage(bz.Spec.Slug)
-	}
+	a.applyCompanionOrder()
 
 	foundActive := false
-	for _, bz := range a.bot.baozis {
-		if bz.Spec.Slug == a.bot.activeBaozi {
+	for _, bz := range a.bot.companions {
+		if bz.Spec.Slug == a.bot.activeCompanion {
 			foundActive = true
 			break
 		}
 	}
 	if !foundActive {
-		a.selectBaozi(a.bot.baozis[0].Spec.Slug)
+		firstSlug := a.bot.companions[0].Spec.Slug
+		a.selectCompanion(firstSlug)
+		for _, bz := range a.bot.companions {
+			if bz.Spec.Slug != firstSlug {
+				a.refreshCompanionLastMessage(bz.Spec.Slug)
+			}
+		}
 		return
 	}
-	a.reloadChatsForBaozi(a.bot.activeBaozi)
+	for _, bz := range a.bot.companions {
+		a.refreshCompanionLastMessage(bz.Spec.Slug)
+	}
+	a.reloadChatsForCompanion(a.bot.activeCompanion)
 }
 
 func sortByKeyOrder[T any](items []T, order []string, key func(T) string) {
@@ -744,39 +825,20 @@ func reorderItems[T any](items []T, movedRows []int, to int) []T {
 	return slices.Insert(rest, at, moved...)
 }
 
-func (a *App) applyBaoziOrder() {
-	sortByKeyOrder(a.bot.baozis, a.bot.baoziOrder, func(b botBaoziEntry) string {
+func (a *App) applyCompanionOrder() {
+	sortByKeyOrder(a.bot.companions, a.bot.companionOrder, func(b botCompanionEntry) string {
 		return b.Spec.Slug
 	})
 }
 
-func (a *App) reorderBaozis(rows []int, to int) {
-	a.bot.baozis = reorderItems(a.bot.baozis, rows, to)
-	order := make([]string, len(a.bot.baozis))
-	for i, bz := range a.bot.baozis {
+func (a *App) reorderCompanions(rows []int, to int) {
+	a.bot.companions = reorderItems(a.bot.companions, rows, to)
+	order := make([]string, len(a.bot.companions))
+	for i, bz := range a.bot.companions {
 		order[i] = bz.Spec.Slug
 	}
-	a.bot.baoziOrder = order
-	_ = a.settingsSave("native.ui.baoziOrder", order)
-	if a.win != nil {
-		a.win.Invalidate()
-	}
-}
-
-func (a *App) applyGroupOrder() {
-	sortByKeyOrder(a.bot.groups.rooms, a.bot.groupOrder, func(r group.Group) string {
-		return r.ID
-	})
-}
-
-func (a *App) reorderBotGroups(rows []int, to int) {
-	a.bot.groups.rooms = reorderItems(a.bot.groups.rooms, rows, to)
-	order := make([]string, len(a.bot.groups.rooms))
-	for i, room := range a.bot.groups.rooms {
-		order[i] = room.ID
-	}
-	a.bot.groupOrder = order
-	_ = a.settingsSave("native.ui.groupOrder", order)
+	a.bot.companionOrder = order
+	_ = a.settingsSave("native.ui.companionOrder", order)
 	if a.win != nil {
 		a.win.Invalidate()
 	}
@@ -809,83 +871,147 @@ func formatSocialPreview(raw string) string {
 	return firstLinePreview(raw, 36)
 }
 
-func (a *App) refreshBaoziLastMessageForTab(tabID string) {
-	if slug, _, ok := parseBaoziTabID(tabID); ok {
-		a.refreshBaoziLastMessage(slug)
+func (a *App) refreshCompanionLastMessageForTab(tabID string) {
+	if slug, _, ok := parseCompanionTabID(tabID); ok {
+		a.refreshCompanionLastMessage(slug)
 	}
 }
 
-func (a *App) refreshBaoziLastMessage(slug string) {
+func extractLastBotMessagePreview(msgs []botMessage) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if p := formatSocialPreview(msgs[i].Content); p != "" {
+			return p
+		}
+		if len(msgs[i].Attachments) > 0 {
+			return "[附件] " + filepath.Base(msgs[i].Attachments[0].Path)
+		}
+	}
+	return ""
+}
+
+func readLastJournalPreview(path string) string {
+	if path == "" {
+		return ""
+	}
+	if _, err := os.Stat(path); err != nil {
+		return ""
+	}
+	var preview string
+	_, err := sessionlog.Visit(path, func(record sessionlog.Record) error {
+		m := record.Message
+		if m.Role == "system" || (record.ADEAction != nil && !m.IsConversation()) {
+			return nil
+		}
+		if p := formatSocialPreview(m.Content); p != "" {
+			preview = p
+		} else if len(m.Attachments) > 0 {
+			preview = "[附件] " + filepath.Base(m.Attachments[0].Path)
+		}
+		return nil
+	})
+	if err != nil {
+		return ""
+	}
+	return preview
+}
+
+func (a *App) refreshCompanionLastMessage(slug string) {
 	if slug == "" {
 		return
 	}
 	if a.bot.lastMessageBySlug == nil {
 		a.bot.lastMessageBySlug = make(map[string]string)
 	}
-	extractPreview := func(msgs []botMessage) string {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if p := formatSocialPreview(msgs[i].Content); p != "" {
-				return p
-			}
-			if len(msgs[i].Attachments) > 0 {
-				return "[附件] " + filepath.Base(msgs[i].Attachments[0].Path)
-			}
-		}
-		return ""
-	}
 
-	if a.bot.activeBaozi == slug && a.bot.activeTabID != "" {
+	if a.bot.activeCompanion == slug && a.bot.activeTabID != "" {
 		if th := a.bot.threads[a.bot.activeTabID]; th != nil && len(th.messages) > 0 {
-			if p := extractPreview(th.messages); p != "" {
+			if p := extractLastBotMessagePreview(th.messages); p != "" {
 				a.bot.lastMessageBySlug[slug] = p
 				return
 			}
 		}
 	}
-	if mainID, err := tangma.MainTabID(slug); err == nil {
-		if th := a.bot.threads[mainID]; th != nil && len(th.messages) > 0 {
-			if p := extractPreview(th.messages); p != "" {
-				a.bot.lastMessageBySlug[slug] = p
-				return
-			}
-		}
-		if path, perr := a.resolveSessionPath(mainID); perr == nil && path != "" {
-			if _, stErr := os.Stat(path); stErr == nil {
-				if msgs, _, lerr := tangma.LoadSessionWithUsage(path); lerr == nil {
-					for i := len(msgs) - 1; i >= 0; i-- {
-						if msgs[i].Role == "system" {
-							continue
-						}
-						if p := formatSocialPreview(msgs[i].Content); p != "" {
-							a.bot.lastMessageBySlug[slug] = p
-							return
-						}
-						if len(msgs[i].Attachments) > 0 {
-							a.bot.lastMessageBySlug[slug] = "[附件] " + filepath.Base(msgs[i].Attachments[0].Path)
-							return
-						}
-					}
-				}
-			}
-		}
-	}
-	delete(a.bot.lastMessageBySlug, slug)
-}
 
-func (a *App) selectBaozi(slug string) {
-	if a.bot.groups.active != "" {
-		a.resetBotWorkspaceTools()
-		a.bot.groups.active = ""
-	}
-	if slug == "" || a.bot.deletingBaozis[slug] {
+	mainID, err := tangma.MainTabID(slug)
+	if err != nil {
+		delete(a.bot.lastMessageBySlug, slug)
 		return
 	}
-	changed := a.bot.activeBaozi != slug
+	mainTh := a.bot.threads[mainID]
+	if mainTh != nil {
+		if len(mainTh.messages) > 0 {
+			if p := extractLastBotMessagePreview(mainTh.messages); p != "" {
+				a.bot.lastMessageBySlug[slug] = p
+				return
+			}
+		}
+		// Avoid duplicating or racing the async loadThreadMessages goroutine;
+		// applyLoadedThreadJournal refreshes the preview upon completion.
+		if mainTh.loading {
+			return
+		}
+		if mainTh.loaded {
+			delete(a.bot.lastMessageBySlug, slug)
+			return
+		}
+	}
+
+	path, perr := a.resolveSessionPath(mainID)
+	if perr != nil || path == "" {
+		delete(a.bot.lastMessageBySlug, slug)
+		return
+	}
+
+	if !a.hasLiveWindow() {
+		if p := readLastJournalPreview(path); p != "" {
+			a.bot.lastMessageBySlug[slug] = p
+		} else {
+			delete(a.bot.lastMessageBySlug, slug)
+		}
+		return
+	}
+
+	// Never block the UI thread reading/parsing session journals. Keep any
+	// cached preview visible while a read-only background scan refreshes it.
+	go func() {
+		preview := readLastJournalPreview(path)
+		a.postBotUI(func() {
+			if a.bot.deletingCompanions[slug] {
+				return
+			}
+			// Defer to in-memory state if a thread finished loading in the meantime.
+			if a.bot.activeCompanion == slug && a.bot.activeTabID != "" {
+				if activeTh := a.bot.threads[a.bot.activeTabID]; activeTh != nil && activeTh.loaded && !activeTh.loading {
+					a.refreshCompanionLastMessage(slug)
+					return
+				}
+			}
+			if th := a.bot.threads[mainID]; th != nil && th.loaded && !th.loading {
+				a.refreshCompanionLastMessage(slug)
+				return
+			}
+			if a.bot.lastMessageBySlug == nil {
+				a.bot.lastMessageBySlug = make(map[string]string)
+			}
+			if preview != "" {
+				a.bot.lastMessageBySlug[slug] = preview
+			} else {
+				delete(a.bot.lastMessageBySlug, slug)
+			}
+		})
+	}()
+}
+
+func (a *App) selectCompanion(slug string) {
+	if slug == "" || a.bot.deletingCompanions[slug] {
+		return
+	}
+	changed := a.bot.activeCompanion != slug
 	if changed && a.bot.dockTerminal {
 		a.stopBotTerminal()
 	}
-	a.bot.activeBaozi = slug
-	a.reloadChatsForBaozi(slug)
+	a.bot.activeCompanion = slug
+	a.reloadChatsForCompanion(slug)
 
 	chats := a.bot.chatsBySlug[slug]
 	keepTab := false
@@ -904,7 +1030,7 @@ func (a *App) selectBaozi(slug string) {
 			a.bot.activeTabID = ""
 		}
 	}
-	a.refreshBaoziLastMessage(slug)
+	a.refreshCompanionLastMessage(slug)
 
 	if changed {
 		a.bot.memDirty = true
@@ -914,7 +1040,7 @@ func (a *App) selectBaozi(slug string) {
 		case botDrawerPlugins:
 			a.bot.drawerPluginsDirty = true
 		case botDrawerPermissions:
-			a.syncSettingsDraftFromActiveBaozi()
+			a.syncSettingsDraftFromActiveCompanion()
 		}
 		if a.bot.dockTerminal {
 			a.startBotTerminal()
@@ -927,28 +1053,67 @@ func (a *App) selectBaozi(slug string) {
 	}
 }
 
-func (a *App) reloadChatsForBaozi(slug string) {
-	if slug == "" || a.bot.deletingBaozis[slug] {
+func (a *App) reloadChatsForCompanion(slug string) {
+	if slug == "" || a.bot.deletingCompanions[slug] {
 		return
 	}
-	var rawChats []tangma.BaoziChat
-	if a.deps.Tangma != nil {
-		if list, err := a.deps.Tangma.ListBaoziChats(slug); err == nil && len(list) > 0 {
+	metaRoot := a.sessionStateRoot()
+	tangmaSvc := a.deps.Tangma
+	companionRoot := a.companionRootDir()
+
+	if !a.hasLiveWindow() {
+		a.bot.chatsBySlug[slug] = loadCompanionChatEntries(tangmaSvc, companionRoot, metaRoot, slug)
+		return
+	}
+
+	// Keep companion switching instantaneous on live windows by seeding the
+	// main chat row immediately when uncached and scanning disk off-thread.
+	if len(a.bot.chatsBySlug[slug]) == 0 {
+		if mainID, err := tangma.MainTabID(slug); err == nil {
+			a.bot.chatsBySlug[slug] = []botChatEntry{{
+				TabID:       mainID,
+				CompanionID: slug,
+				Kind:        events.SessionKindMain,
+				Title:       "主会话",
+			}}
+		}
+	}
+	go func() {
+		entries := loadCompanionChatEntries(tangmaSvc, companionRoot, metaRoot, slug)
+		a.postBotUI(func() {
+			if a.bot.deletingCompanions[slug] {
+				return
+			}
+			a.bot.chatsBySlug[slug] = entries
+		})
+	}()
+}
+
+func loadCompanionChatEntries(svc *tangma.Service, companionRoot, metaRoot, slug string) []botChatEntry {
+	var rawChats []tangma.CompanionChat
+	if svc != nil {
+		if list, err := svc.ListCompanionChats(slug); err == nil && len(list) > 0 {
 			rawChats = list
 		}
 	}
 	if len(rawChats) == 0 {
-		rawChats = a.fallbackListBaoziChats(slug)
+		rawChats = listFallbackCompanionChats(companionRoot, slug)
 	}
 
-	metaRoot := a.sessionStateRoot()
+	var metaMap map[string]tangma.SessionEntry
+	if metaRoot != "" && len(rawChats) > 0 {
+		tabIDs := make([]string, len(rawChats))
+		for i, rc := range rawChats {
+			tabIDs[i] = rc.TabID
+		}
+		metaMap = tangma.AllSessionMetadata(metaRoot, tabIDs)
+	}
+
 	entries := make([]botChatEntry, 0, len(rawChats))
 	for _, rc := range rawChats {
 		title := ""
-		if metaRoot != "" {
-			if meta, ok, err := tangma.SessionMetadata(metaRoot, rc.TabID); err == nil && ok {
-				title = strings.TrimSpace(meta.Title)
-			}
+		if meta, ok := metaMap[rc.TabID]; ok {
+			title = strings.TrimSpace(meta.Title)
 		}
 		if title == "" {
 			if rc.Kind == events.SessionKindMain {
@@ -958,10 +1123,10 @@ func (a *App) reloadChatsForBaozi(slug string) {
 			}
 		}
 		entries = append(entries, botChatEntry{
-			TabID:   rc.TabID,
-			BaoziID: rc.BaoziID,
-			Kind:    rc.Kind,
-			Title:   title,
+			TabID:       rc.TabID,
+			CompanionID: rc.CompanionID,
+			Kind:        rc.Kind,
+			Title:       title,
 		})
 	}
 	// Keep Main first, then side chats in stable order.
@@ -971,22 +1136,21 @@ func (a *App) reloadChatsForBaozi(slug string) {
 		}
 		return entries[i].TabID < entries[j].TabID
 	})
-	a.bot.chatsBySlug[slug] = entries
+	return entries
 }
 
-func (a *App) fallbackListBaoziChats(slug string) []tangma.BaoziChat {
+func listFallbackCompanionChats(companionRoot, slug string) []tangma.CompanionChat {
 	mainID, err := tangma.MainTabID(slug)
 	if err != nil {
 		return nil
 	}
-	chats := []tangma.BaoziChat{
-		{TabID: mainID, BaoziID: slug, Kind: events.SessionKindMain},
+	chats := []tangma.CompanionChat{
+		{TabID: mainID, CompanionID: slug, Kind: events.SessionKindMain},
 	}
-	root := a.baoziRootDir()
-	if root == "" {
+	if companionRoot == "" {
 		return chats
 	}
-	dirEntries, err := os.ReadDir(filepath.Join(root, slug, "sessions"))
+	dirEntries, err := os.ReadDir(filepath.Join(companionRoot, slug, "sessions"))
 	if err != nil {
 		return chats
 	}
@@ -998,20 +1162,16 @@ func (a *App) fallbackListBaoziChats(slug string) []tangma.BaoziChat {
 		if !ok || !strings.HasPrefix(name, "side-") || name == "side-" {
 			continue
 		}
-		chats = append(chats, tangma.BaoziChat{
-			TabID:   "baozi:" + slug + ":" + name,
-			BaoziID: slug,
-			Kind:    events.SessionKindSide,
+		chats = append(chats, tangma.CompanionChat{
+			TabID:       "companion:" + slug + ":" + name,
+			CompanionID: slug,
+			Kind:        events.SessionKindSide,
 		})
 	}
 	return chats
 }
 
 func (a *App) selectChat(tabID string) {
-	if a.bot.groups.active != "" {
-		a.resetBotWorkspaceTools()
-		a.bot.groups.active = ""
-	}
 	if tabID == "" {
 		return
 	}
@@ -1027,41 +1187,41 @@ func (a *App) selectChat(tabID string) {
 	th.list.ScrollToEnd()
 }
 
-func (a *App) submitCreateBaozi() {
+func (a *App) submitCreateCompanion() {
 	name := strings.TrimSpace(a.bot.createName)
 	slug := strings.TrimSpace(a.bot.createSlug)
 	if name == "" {
-		a.bot.createErr = "请输入包子名称"
+		a.bot.createErr = "请输入伙伴名称"
 		return
 	}
 	if slug == "" {
-		a.bot.createErr = "请输入包子标识"
+		a.bot.createErr = "请输入伙伴标识"
 		return
 	}
 	if !botSlugRe.MatchString(slug) || !filepath.IsLocal(slug) {
 		a.bot.createErr = "标识只能包含小写字母、数字、连字符和下划线，且须以字母或数字开头（最多 64 字符）"
 		return
 	}
-	root := a.baoziRootDir()
+	root := a.companionRootDir()
 	if root == "" {
-		a.bot.createErr = "未配置数据目录，无法创建包子"
+		a.bot.createErr = "未配置数据目录，无法创建伙伴"
 		return
 	}
-	if a.bot.deletingBaozis[slug] {
-		a.bot.createErr = "同标识的包子正在删除"
+	if a.bot.deletingCompanions[slug] {
+		a.bot.createErr = "同标识的伙伴正在删除"
 		return
 	}
-	for _, bz := range a.bot.baozis {
+	for _, bz := range a.bot.companions {
 		if bz.DisplayName == name {
-			a.bot.createErr = "已存在同名的包子，请换一个名称"
+			a.bot.createErr = "已存在同名的伙伴，请换一个名称"
 			return
 		}
 	}
 	personaPath := filepath.Join(root, slug, "persona.md")
 	if _, err := os.Lstat(personaPath); !errors.Is(err, os.ErrNotExist) {
-		a.bot.createErr = "已存在同标识的包子，请换一个标识"
+		a.bot.createErr = "已存在同标识的伙伴，请换一个标识"
 		if err != nil {
-			a.bot.createErr = "无法检查包子标识：" + localizeBackendError(err)
+			a.bot.createErr = "无法检查伙伴标识：" + localizeBackendError(err)
 		}
 		return
 	}
@@ -1069,14 +1229,14 @@ func (a *App) submitCreateBaozi() {
 		a.bot.createErr = "创建工作区目录失败：" + localizeBackendError(err)
 		return
 	}
-	spec := tangma.BaoziSpec{
+	spec := tangma.CompanionSpec{
 		Avatar:         a.bot.createAvatar,
 		Slug:           slug,
 		Name:           name,
 		PermissionMode: indexdb.Ask,
 		WorkspaceRoots: []string{"workspace"},
 	}
-	content, err := tangma.FormatBaoziPersona(spec)
+	content, err := tangma.FormatCompanionPersona(spec)
 	if err != nil {
 		a.bot.createErr = "生成人设文件失败：" + err.Error()
 		return
@@ -1087,9 +1247,9 @@ func (a *App) submitCreateBaozi() {
 	}
 	a.bot.createModalOpen = false
 	a.bot.createErr = ""
-	a.reloadBaozis()
-	a.selectBaozi(slug)
-	a.Notify("已创建包子「" + name + "」")
+	a.reloadCompanions()
+	a.selectCompanion(slug)
+	a.Notify("已创建伙伴「" + name + "」")
 }
 
 func pathWithinRoot(path, root string) bool {
@@ -1100,31 +1260,31 @@ func pathWithinRoot(path, root string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (a *App) deleteBaozi(slug string) {
-	if tangma.IsBuiltinBaozi(slug) {
+func (a *App) deleteCompanion(slug string) {
+	if tangma.IsBuiltinCompanion(slug) {
 		a.Notify("内置糖包不可删除")
 		return
 	}
-	if len(a.bot.baozis) <= 1 {
-		a.Notify("至少需要保留一个包子")
+	if len(a.bot.companions) <= 1 {
+		a.Notify("至少需要保留一个伙伴")
 		return
 	}
-	root := a.baoziRootDir()
-	if root == "" || !botSlugRe.MatchString(slug) || !filepath.IsLocal(slug) || a.bot.deletingBaozis[slug] {
+	root := a.companionRootDir()
+	if root == "" || !botSlugRe.MatchString(slug) || !filepath.IsLocal(slug) || a.bot.deletingCompanions[slug] {
 		return
 	}
-	if a.bot.pendingBaozis[slug] > 0 {
-		a.Notify("正在读取记忆或创建会话，请等待完成后再删除包子")
+	if a.bot.pendingCompanions[slug] > 0 {
+		a.Notify("正在读取记忆或创建会话，请等待完成后再删除伙伴")
 		return
 	}
-	prefix := "baozi:" + slug + ":"
+	prefix := "companion:" + slug + ":"
 	for tabID, th := range a.bot.threads {
 		if strings.HasPrefix(tabID, prefix) && (th.deleting || th.retracting) {
-			a.Notify("该包子正在清理会话，请等待完成后再删除")
+			a.Notify("该伙伴正在清理会话，请等待完成后再删除")
 			return
 		}
 	}
-	a.bot.deletingBaozis[slug] = true
+	a.bot.deletingCompanions[slug] = true
 	tabs := make(map[string]<-chan struct{})
 	svc := a.deps.Tangma
 	if svc != nil {
@@ -1142,27 +1302,19 @@ func (a *App) deleteBaozi(slug string) {
 			}
 		}
 	}
-	baoziDir := filepath.Join(root, slug)
-	if a.bot.activeBaozi == slug {
+	companionDir := filepath.Join(root, slug)
+	if a.bot.activeCompanion == slug {
 		a.closeBotDrawer()
 	}
-	if pathWithinRoot(a.bot.termCwd, baoziDir) {
+	if pathWithinRoot(a.bot.termCwd, companionDir) {
 		a.stopBotTerminal()
 	}
-	if pathWithinRoot(a.bot.files.projectDir, baoziDir) {
+	if pathWithinRoot(a.bot.files.projectDir, companionDir) {
 		a.bot.files.closePreview()
 		a.bot.files.projectDir = ""
 		a.bot.files.treeLoading = false
 	}
-	if a.deps.Groups != nil {
-		for _, room := range a.bot.groups.rooms {
-			if (room.AdminID == slug || slices.Contains(room.Members, slug)) && a.groupBusy(room.ID) {
-				a.stopAllBotGroup(room.ID)
-			}
-		}
-	}
 	db := a.deps.DB
-	groupsSvc := a.deps.Groups
 	go func() {
 		var err error
 		for tabID, done := range tabs {
@@ -1171,41 +1323,13 @@ func (a *App) deleteBaozi(slug string) {
 			}
 			err = errors.Join(err, stopAndCloseBotSession(svc, tabID, "delete"))
 		}
-		var deletedGroups []string
-		if err == nil && groupsSvc != nil {
-			store := groupsSvc.Store()
-			if rooms, listErr := store.List(); listErr == nil {
-				for _, room := range rooms {
-					if room.AdminID != slug && !slices.Contains(room.Members, slug) {
-						continue
-					}
-					filtered := make([]string, 0, len(room.Members))
-					for _, m := range room.Members {
-						if m != slug {
-							filtered = append(filtered, m)
-						}
-					}
-					if len(filtered) == 0 {
-						err = errors.Join(err, store.Delete(room.ID))
-						deletedGroups = append(deletedGroups, room.ID)
-						continue
-					}
-					room.Members = filtered
-					if room.AdminID == slug {
-						if slices.Contains(filtered, tangma.DefaultBaoziSlug) {
-							room.AdminID = tangma.DefaultBaoziSlug
-						} else {
-							room.AdminID = filtered[0]
-						}
-					}
-					err = errors.Join(err, store.Update(room))
-				}
-			}
+		if err == nil && db != nil {
+			err = db.DeleteGrant(context.Background(), slug)
 		}
 		if err == nil {
 			var rmErr error
 			for attempt := 0; attempt < 3; attempt++ {
-				rmErr = os.RemoveAll(baoziDir)
+				rmErr = os.RemoveAll(companionDir)
 				if rmErr == nil {
 					break
 				}
@@ -1214,50 +1338,29 @@ func (a *App) deleteBaozi(slug string) {
 			err = rmErr
 		}
 		removed := err == nil
-		if removed && db != nil {
-			err = db.DeleteGrant(context.Background(), slug)
-		}
 		a.postBotUI(func() {
-			delete(a.bot.deletingBaozis, slug)
+			delete(a.bot.deletingCompanions, slug)
 			for tabID := range tabs {
 				delete(a.bot.threads, tabID)
 			}
-			for _, gid := range deletedGroups {
-				delete(a.bot.groups.threads, gid)
-				if a.bot.groups.active == gid {
-					a.bot.groups.active = ""
-				}
-			}
-			if groupsSvc != nil {
-				a.reloadBotGroups()
-			}
-			activeGroup := a.bot.groups.active
 			if removed {
 				delete(a.bot.chatsBySlug, slug)
-				if a.bot.activeBaozi == slug {
-					a.bot.activeBaozi, a.bot.activeTabID = "", ""
+				if a.bot.activeCompanion == slug {
+					a.bot.activeCompanion, a.bot.activeTabID = "", ""
 				}
 			}
-			a.reloadBaozis()
-			if activeGroup != "" && a.bot.groups.active == "" {
-				for _, room := range a.bot.groups.rooms {
-					if room.ID == activeGroup {
-						a.bot.groups.active = activeGroup
-						break
-					}
-				}
-			}
+			a.reloadCompanions()
 			if err != nil {
-				a.Notify("删除包子时未能完成清理：" + localizeBackendError(err))
+				a.Notify("删除伙伴时未能完成清理：" + localizeBackendError(err))
 			} else {
-				a.Notify("已删除包子")
+				a.Notify("已删除伙伴")
 			}
 		})
 	}()
 }
 
 func (a *App) createSideChat(slug, sourceTabID, throughMsgID string) {
-	if slug == "" || a.bot.deletingBaozis[slug] {
+	if slug == "" || a.bot.deletingCompanions[slug] {
 		return
 	}
 	if a.deps.Tangma == nil {
@@ -1269,17 +1372,17 @@ func (a *App) createSideChat(slug, sourceTabID, throughMsgID string) {
 		a.Notify("请等待源会话操作完成后再创建分支")
 		return
 	}
-	a.bot.pendingBaozis[slug]++
+	a.bot.pendingCompanions[slug]++
 	go func() {
 		chat, err := svc.CreateSideChat(slug, sourceTabID, throughMsgID)
 		a.postBotUI(func() {
-			a.bot.pendingBaozis[slug]--
+			a.bot.pendingCompanions[slug]--
 			if err != nil {
 				a.Notify("创建侧边会话失败：" + localizeBackendError(err))
 				return
 			}
-			a.reloadChatsForBaozi(slug)
-			if a.bot.activeBaozi == slug {
+			a.reloadChatsForCompanion(slug)
+			if a.bot.activeCompanion == slug {
 				a.selectChat(chat.TabID)
 			}
 			if sourceTabID != "" {
@@ -1298,14 +1401,14 @@ func (a *App) submitRenameChat() {
 		return
 	}
 	tabID := a.bot.renameChatTabID
-	slug, _, ok := parseBaoziTabID(tabID)
-	if !ok || a.bot.deletingBaozis[slug] || (a.bot.threads[tabID] != nil && a.bot.threads[tabID].deleting) {
+	slug, _, ok := parseCompanionTabID(tabID)
+	if !ok || a.bot.deletingCompanions[slug] || (a.bot.threads[tabID] != nil && a.bot.threads[tabID].deleting) {
 		a.bot.renameChatErr = "会话正在删除或不可用"
 		return
 	}
 	root := a.sessionStateRoot()
 	var providerID, model string
-	if bz, ok := a.activeBaoziEntry(); ok {
+	if bz, ok := a.activeCompanionEntry(); ok {
 		providerID = bz.Spec.ProviderID
 		model = bz.Spec.Model
 	}
@@ -1332,12 +1435,12 @@ func (a *App) submitRenameChat() {
 }
 
 func (a *App) deleteOrClearChat(tabID string, isMain bool) {
-	slug, _, ok := parseBaoziTabID(tabID)
-	if !ok || a.bot.deletingBaozis[slug] {
+	slug, _, ok := parseCompanionTabID(tabID)
+	if !ok || a.bot.deletingCompanions[slug] {
 		return
 	}
 	th := a.ensureThread(tabID)
-	if th.deleting || th.retracting || a.bot.pendingBaozis[slug] > 0 {
+	if th.deleting || th.retracting || a.bot.pendingCompanions[slug] > 0 {
 		a.Notify("请等待当前会话或记忆操作完成后再清理")
 		return
 	}
@@ -1361,7 +1464,7 @@ func (a *App) deleteOrClearChat(tabID string, isMain bool) {
 		}
 		a.postBotUI(func() {
 			delete(a.bot.threads, tabID)
-			a.reloadChatsForBaozi(slug)
+			a.reloadChatsForCompanion(slug)
 			if a.bot.activeTabID == tabID && !isMain && err == nil {
 				if chats := a.bot.chatsBySlug[slug]; len(chats) > 0 {
 					a.selectChat(chats[0].TabID)
@@ -1369,7 +1472,7 @@ func (a *App) deleteOrClearChat(tabID string, isMain bool) {
 					a.bot.activeTabID = ""
 				}
 			}
-			a.refreshBaoziLastMessage(slug)
+			a.refreshCompanionLastMessage(slug)
 			if err != nil {
 				a.Notify("清理会话失败：" + localizeBackendError(err))
 			} else if isMain {

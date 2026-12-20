@@ -15,23 +15,76 @@ type Frame struct {
 	Error   string `json:"error,omitempty"`
 }
 
+const maxResolvedEntries = 2048
+
+type waitOutcome struct {
+	decision string
+	err      error
+}
+
 type approvalWait struct {
-	record     Record
-	payload    string
-	result     chan error
-	decision   chan string
-	options    map[string]string
-	optionList []PermissionOption
-	optionByID map[string]PermissionOption
+	record       Record
+	payload      string
+	isPermission bool
+	done         chan waitOutcome
+	options      map[string]string
+	optionList   []PermissionOption
+	optionByID   map[string]PermissionOption
 }
 
 type Service struct {
-	mu       sync.Mutex
-	pending  map[string]*approvalWait
-	resolved map[string]Record
-	store    PersistenceStore
-	Send     func(string) error
-	Timeout  time.Duration
+	mu            sync.Mutex
+	pending       map[string]*approvalWait
+	resolved      map[string]Record
+	resolvedOrder []string
+	maxResolved   int
+	store         PersistenceStore
+	Send          func(string) error
+	Timeout       time.Duration
+}
+
+func (s *Service) resolvedLimitLocked() int {
+	if s.maxResolved > 0 {
+		return s.maxResolved
+	}
+	return maxResolvedEntries
+}
+
+func (s *Service) recordResolvedLocked(id string, rec Record) {
+	if s.resolved == nil {
+		s.resolved = make(map[string]Record)
+	}
+	if _, exists := s.resolved[id]; !exists {
+		limit := s.resolvedLimitLocked()
+		for len(s.resolvedOrder) >= limit {
+			oldest := s.resolvedOrder[0]
+			s.resolvedOrder[0] = ""
+			s.resolvedOrder = s.resolvedOrder[1:]
+			delete(s.resolved, oldest)
+		}
+		if cap(s.resolvedOrder) > limit*2 && len(s.resolvedOrder) <= limit {
+			compacted := make([]string, len(s.resolvedOrder), limit)
+			copy(compacted, s.resolvedOrder)
+			s.resolvedOrder = compacted
+		}
+		s.resolvedOrder = append(s.resolvedOrder, id)
+	}
+	s.resolved[id] = rec
+}
+
+func (s *Service) deleteResolvedLocked(id string) {
+	if _, exists := s.resolved[id]; !exists {
+		return
+	}
+	delete(s.resolved, id)
+	for i, existingID := range s.resolvedOrder {
+		if existingID == id {
+			copy(s.resolvedOrder[i:], s.resolvedOrder[i+1:])
+			s.resolvedOrder[len(s.resolvedOrder)-1] = ""
+			s.resolvedOrder = s.resolvedOrder[:len(s.resolvedOrder)-1]
+			break
+		}
+	}
 }
 
 // SetStore configures an optional durable PersistenceStore (such as *codedb.DB).
@@ -137,12 +190,12 @@ func (s *Service) waitInternal(ctx context.Context, req RequestOptions, timeout 
 	}
 
 	pending := &approvalWait{
-		record:  rec,
-		payload: req.Payload,
+		record:       rec,
+		payload:      req.Payload,
+		isPermission: !frameMode,
+		done:         make(chan waitOutcome, 1),
 	}
-	if frameMode {
-		pending.result = make(chan error, 1)
-	} else {
+	if !frameMode {
 		cp := make(map[string]string, len(req.Options)+len(req.PermissionOptions))
 		for k, v := range req.Options {
 			cp[k] = v
@@ -163,7 +216,6 @@ func (s *Service) waitInternal(ctx context.Context, req RequestOptions, timeout 
 				}
 			}
 		}
-		pending.decision = make(chan string, 1)
 		pending.options = cp
 		pending.optionList = list
 		pending.optionByID = byID
@@ -206,48 +258,25 @@ func (s *Service) waitInternal(ctx context.Context, req RequestOptions, timeout 
 		timerCh = timer.C
 	}
 
-	if frameMode {
-		select {
-		case err := <-pending.result:
-			if err != nil {
-				return id, "", err
-			}
-			return id, "approve", nil
-		case <-timerCh:
-			if s.finalizeTerminal(id, pending, StateExpired, "", "timeout") {
-				return id, "", ErrApprovalExpired
-			}
-			// A concurrent Resolve won the race just as the timer fired.
-			err := <-pending.result
-			if err != nil {
-				return id, "", err
-			}
-			return id, "approve", nil
-		case <-ctx.Done():
-			termState := StateCancelled
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				termState = StateExpired
-			}
-			if s.finalizeTerminal(id, pending, termState, "", "context") {
-				return id, "", ctx.Err()
-			}
-			err := <-pending.result
-			if err != nil {
-				return id, "", err
-			}
+	returnOutcome := func(out waitOutcome) (string, string, error) {
+		if out.err != nil {
+			return id, "", out.err
+		}
+		if frameMode {
 			return id, "approve", nil
 		}
+		return id, out.decision, nil
 	}
 
 	select {
-	case decision := <-pending.decision:
-		return id, decision, nil
+	case out := <-pending.done:
+		return returnOutcome(out)
 	case <-timerCh:
 		if s.finalizeTerminal(id, pending, StateExpired, "", "timeout") {
 			return id, "", ErrApprovalExpired
 		}
 		// A concurrent Resolve won the race just as the timer fired.
-		return id, <-pending.decision, nil
+		return returnOutcome(<-pending.done)
 	case <-ctx.Done():
 		termState := StateCancelled
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -256,7 +285,7 @@ func (s *Service) waitInternal(ctx context.Context, req RequestOptions, timeout 
 		if s.finalizeTerminal(id, pending, termState, "", "context") {
 			return id, "", ctx.Err()
 		}
-		return id, <-pending.decision, nil
+		return returnOutcome(<-pending.done)
 	}
 }
 
@@ -276,17 +305,14 @@ func (s *Service) finalizeTerminal(id string, pending *approvalWait, state State
 	rec.Decision = decision
 	rec.ResolvedBy = actor
 	rec.ResolvedAt = now
-	if s.resolved == nil {
-		s.resolved = make(map[string]Record)
-	}
-	s.resolved[id] = rec
+	s.recordResolvedLocked(id, rec)
 	store := s.store
 	s.mu.Unlock()
 
 	if store != nil {
 		if existing, won, err := store.ResolveApprovalRecord(context.Background(), id, state, decision, actor, now); err == nil && !won {
 			s.mu.Lock()
-			s.resolved[id] = existing
+			s.recordResolvedLocked(id, existing)
 			s.mu.Unlock()
 		}
 	}
@@ -323,35 +349,16 @@ func (s *Service) ResolveWithActor(id, decision, actor string) (Record, error) {
 		selectedOption string
 		finalDecision  string
 		finalState     State
-		isPermission   = pending.decision != nil
+		isPermission   = pending.isPermission
 	)
 
 	if isPermission {
-		var kind string
-		if opt, ok := pending.optionByID[decision]; ok {
-			selectedOption = opt.ID
-			kind = opt.Kind
-		} else {
-			kind = decision
-			switch decision {
-			case "always_allow":
-				kind = "allow_always"
-			case "deny":
-				kind = "reject_once"
-			}
-			option := pending.options[kind]
-			if option == "" && decision == "deny" {
-				option = pending.options["reject_always"]
-				if option != "" {
-					kind = "reject_always"
-				}
-			}
-			if option == "" {
-				s.mu.Unlock()
-				return Record{}, ErrDecisionNotOffered
-			}
-			selectedOption = option
+		opt, kind, ok := resolvePermissionOption(pending, decision)
+		if !ok {
+			s.mu.Unlock()
+			return Record{}, ErrDecisionNotOffered
 		}
+		selectedOption = opt
 		finalDecision = decision
 		switch kind {
 		case "reject_once", "reject_always":
@@ -387,10 +394,7 @@ func (s *Service) ResolveWithActor(id, decision, actor string) (Record, error) {
 	rec.Decision = finalDecision
 	rec.ResolvedBy = actor
 	rec.ResolvedAt = now
-	if s.resolved == nil {
-		s.resolved = make(map[string]Record)
-	}
-	s.resolved[id] = rec
+	s.recordResolvedLocked(id, rec)
 	store := s.store
 	s.mu.Unlock()
 
@@ -398,36 +402,37 @@ func (s *Service) ResolveWithActor(id, decision, actor string) (Record, error) {
 	if store != nil {
 		persisted, won, err := store.ResolveApprovalRecord(context.Background(), id, finalState, finalDecision, actor, now)
 		if err != nil {
-			// Restore pending? No — avoid double execution; surface error.
-			if isPermission {
-				// Unblock waiter on store error? Better to return error directly.
-			}
+			s.mu.Lock()
+			s.deleteResolvedLocked(id)
+			s.mu.Unlock()
+			pending.done <- waitOutcome{err: err}
 			return Record{}, err
 		}
 		if !won {
 			s.mu.Lock()
-			s.resolved[id] = persisted
+			s.recordResolvedLocked(id, persisted)
 			s.mu.Unlock()
+			pending.done <- outcomeForPersisted(pending, persisted)
 			return persisted, errForTerminalState(persisted.State)
 		}
 		rec = persisted
 	}
 
 	if isPermission {
-		pending.decision <- selectedOption
+		pending.done <- waitOutcome{decision: selectedOption}
 		return rec, nil
 	}
 
 	if finalDecision == "approve" {
 		if err := s.send(marshalApproval(Frame{ID: id, State: "running"})); err != nil {
-			pending.result <- err
+			pending.done <- waitOutcome{err: err}
 			return rec, err
 		}
 		if err := s.send(marshalApproval(Frame{ID: id, State: "success"})); err != nil {
-			pending.result <- err
+			pending.done <- waitOutcome{err: err}
 			return rec, err
 		}
-		pending.result <- nil
+		pending.done <- waitOutcome{decision: "approve"}
 		return rec, nil
 	}
 
@@ -435,8 +440,59 @@ func (s *Service) ResolveWithActor(id, decision, actor string) (Record, error) {
 	if sendErr := s.send(marshalApproval(Frame{ID: id, State: "error", Error: err.Error()})); sendErr != nil {
 		err = sendErr
 	}
-	pending.result <- err
+	pending.done <- waitOutcome{err: err}
 	return rec, nil
+}
+
+func resolvePermissionOption(pending *approvalWait, decision string) (selectedOption, kind string, ok bool) {
+	if opt, found := pending.optionByID[decision]; found {
+		return opt.ID, opt.Kind, true
+	}
+	kind = decision
+	switch decision {
+	case "always_allow":
+		kind = "allow_always"
+	case "deny":
+		kind = "reject_once"
+	}
+	option := pending.options[kind]
+	if option == "" && decision == "deny" {
+		option = pending.options["reject_always"]
+		if option != "" {
+			kind = "reject_always"
+		}
+	}
+	if option == "" {
+		return "", "", false
+	}
+	return option, kind, true
+}
+
+func outcomeForPersisted(pending *approvalWait, persisted Record) waitOutcome {
+	switch persisted.State {
+	case StateExpired:
+		return waitOutcome{err: ErrApprovalExpired}
+	case StateCancelled:
+		return waitOutcome{err: ErrApprovalCancelled}
+	case StateApproved:
+		if !pending.isPermission {
+			return waitOutcome{decision: "approve"}
+		}
+		if opt, _, ok := resolvePermissionOption(pending, persisted.Decision); ok {
+			return waitOutcome{decision: opt}
+		}
+		return waitOutcome{err: ErrAlreadyResolved}
+	case StateRejected:
+		if !pending.isPermission {
+			return waitOutcome{err: ErrRejected}
+		}
+		if opt, _, ok := resolvePermissionOption(pending, persisted.Decision); ok {
+			return waitOutcome{decision: opt}
+		}
+		return waitOutcome{err: ErrRejected}
+	default:
+		return waitOutcome{err: errForTerminalState(persisted.State)}
+	}
 }
 
 // marshalApproval keeps all four wire fields and lets encoding/json escape text

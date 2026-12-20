@@ -11,12 +11,17 @@ import (
 	"tangbao/internal/provider/transport"
 )
 
+type writeGate struct {
+	ch   chan struct{}
+	refs int
+}
+
 // WorkspaceWrites serializes mutations per canonical workspace root so parallel
 // tasks in distinct worktrees can proceed concurrently while writes to the same
 // worktree remain serialized.
 type WorkspaceWrites struct {
 	mu    sync.Mutex
-	gates map[string]chan struct{}
+	gates map[string]*writeGate
 }
 
 func canonicalWriteRoot(root string) string {
@@ -37,19 +42,29 @@ func canonicalWriteRoot(root string) string {
 	return cleaned
 }
 
-func (w *WorkspaceWrites) gateFor(root string) chan struct{} {
+func (w *WorkspaceWrites) gateFor(root string) (string, *writeGate) {
 	key := canonicalWriteRoot(root)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.gates == nil {
-		w.gates = make(map[string]chan struct{})
+		w.gates = make(map[string]*writeGate)
 	}
 	gate := w.gates[key]
 	if gate == nil {
-		gate = make(chan struct{}, 1)
+		gate = &writeGate{ch: make(chan struct{}, 1)}
 		w.gates[key] = gate
 	}
-	return gate
+	gate.refs++
+	return key, gate
+}
+
+func (w *WorkspaceWrites) releaseGateRef(key string, gate *writeGate) {
+	w.mu.Lock()
+	gate.refs--
+	if gate.refs == 0 && w.gates[key] == gate {
+		delete(w.gates, key)
+	}
+	w.mu.Unlock()
 }
 
 // Acquire serializes write operations for the given workspace root.
@@ -60,16 +75,23 @@ func (w *WorkspaceWrites) Acquire(ctx context.Context, root string) (func(), err
 	if w == nil {
 		return func() {}, nil
 	}
-	gate := w.gateFor(root)
+	key, gate := w.gateFor(root)
 	select {
-	case gate <- struct{}{}:
-		release := func() { <-gate }
+	case gate.ch <- struct{}{}:
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				<-gate.ch
+				w.releaseGateRef(key, gate)
+			})
+		}
 		if err := ctx.Err(); err != nil {
 			release()
 			return nil, err
 		}
 		return release, nil
 	case <-ctx.Done():
+		w.releaseGateRef(key, gate)
 		return nil, ctx.Err()
 	}
 }
@@ -83,11 +105,11 @@ func (w *WorkspaceWrites) acquire(ctx context.Context, roots ...string) (func(),
 }
 
 type Workspace struct {
-	Roots         []string
-	MediaDir      string
-	Writes        *WorkspaceWrites
-	WebFetch      func(ctx context.Context, rawURL string, maxChars int) (transport.WebPageResult, error)
-	WebSearch     func(ctx context.Context, query string, limit int) ([]transport.WebSearchResult, error)
+	Roots          []string
+	MediaDir       string
+	Writes         *WorkspaceWrites
+	WebFetch       func(ctx context.Context, rawURL string, maxChars int) (transport.WebPageResult, error)
+	WebSearch      func(ctx context.Context, query string, limit int) ([]transport.WebSearchResult, error)
 	GenerateImage  func(ctx context.Context, req provider.ImageGenRequest) (provider.ImageGenResult, error)
 	InspectImage   func(ctx context.Context, req provider.VisionInspectRequest) (provider.VisionInspectResult, error)
 	VisionModelKey func() string

@@ -427,3 +427,177 @@ func TestPersistenceStoreRoundtrip(t *testing.T) {
 		t.Fatalf("replay returned wrong record: %+v", got)
 	}
 }
+
+type failingResolveStore struct {
+	*memStore
+	resolveErr error
+	forceLost  *Record
+}
+
+func (f *failingResolveStore) ResolveApprovalRecord(ctx context.Context, id string, state State, decision, resolvedBy string, resolvedAt int64) (Record, bool, error) {
+	if f.resolveErr != nil {
+		return Record{}, false, f.resolveErr
+	}
+	if f.forceLost != nil {
+		return *f.forceLost, false, nil
+	}
+	return f.memStore.ResolveApprovalRecord(ctx, id, state, decision, resolvedBy, resolvedAt)
+}
+
+func TestResolveWithActorStoreErrorDoesNotDeadlock(t *testing.T) {
+	boom := errors.New("db write failed")
+	for _, tc := range []struct {
+		name      string
+		frameMode bool
+	}{
+		{"permission_mode", false},
+		{"frame_mode", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &failingResolveStore{memStore: newMemStore(), resolveErr: boom}
+			svc := &Service{}
+			svc.SetStore(store)
+
+			idCh := make(chan string, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				req := RequestOptions{
+					ToolName: "bash",
+					Emit:     func(id string) { idCh <- id },
+				}
+				if !tc.frameMode {
+					req.Options = map[string]string{"allow_once": "ok"}
+				}
+				_, _, err := svc.WaitWithTimeout(context.Background(), req, 0)
+				errCh <- err
+			}()
+
+			id := <-idCh
+			decision := "allow_once"
+			if tc.frameMode {
+				decision = "approve"
+			}
+			if _, err := svc.ResolveWithActor(id, decision, "actor"); !errors.Is(err, boom) {
+				t.Fatalf("ResolveWithActor err = %v, want %v", err, boom)
+			}
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, boom) {
+					t.Fatalf("waiter err = %v, want %v", err, boom)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("waiter deadlocked after store.ResolveApprovalRecord error")
+			}
+			if svc.PendingCount() != 0 {
+				t.Fatalf("PendingCount = %d, want 0", svc.PendingCount())
+			}
+		})
+	}
+}
+
+func TestResolveWithActorLostCASWakesWaiter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		frameMode bool
+		persisted Record
+		wantDec   string
+		wantErr   error
+	}{
+		{
+			name:      "permission_expired_elsewhere",
+			frameMode: false,
+			persisted: Record{State: StateExpired, ResolvedBy: "peer"},
+			wantErr:   ErrApprovalExpired,
+		},
+		{
+			name:      "permission_approved_elsewhere",
+			frameMode: false,
+			persisted: Record{State: StateApproved, Decision: "allow_once", ResolvedBy: "peer"},
+			wantDec:   "ok",
+		},
+		{
+			name:      "frame_rejected_elsewhere",
+			frameMode: true,
+			persisted: Record{State: StateRejected, Decision: "reject", ResolvedBy: "peer"},
+			wantErr:   ErrRejected,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			persisted := tc.persisted
+			store := &failingResolveStore{memStore: newMemStore(), forceLost: &persisted}
+			svc := &Service{}
+			svc.SetStore(store)
+
+			idCh := make(chan string, 1)
+			type waitRes struct {
+				dec string
+				err error
+			}
+			resCh := make(chan waitRes, 1)
+			go func() {
+				req := RequestOptions{
+					ToolName: "write",
+					Emit:     func(id string) { idCh <- id },
+				}
+				if !tc.frameMode {
+					req.Options = map[string]string{"allow_once": "ok", "reject_once": "no"}
+				}
+				_, dec, err := svc.WaitWithTimeout(context.Background(), req, 0)
+				resCh <- waitRes{dec: dec, err: err}
+			}()
+
+			id := <-idCh
+			decision := "allow_once"
+			if tc.frameMode {
+				decision = "approve"
+			}
+			gotRec, resolveErr := svc.ResolveWithActor(id, decision, "loser")
+			if !errors.Is(resolveErr, errForTerminalState(persisted.State)) {
+				t.Fatalf("ResolveWithActor err = %v, want %v", resolveErr, errForTerminalState(persisted.State))
+			}
+			if gotRec.ResolvedBy != "peer" {
+				t.Fatalf("gotRec = %+v, want ResolvedBy=peer", gotRec)
+			}
+			select {
+			case got := <-resCh:
+				if !errors.Is(got.err, tc.wantErr) || got.dec != tc.wantDec {
+					t.Fatalf("waiter got dec=%q err=%v, want dec=%q err=%v", got.dec, got.err, tc.wantDec, tc.wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("waiter deadlocked after !won CAS")
+			}
+		})
+	}
+}
+
+func TestResolvedCacheBoundedFIFOEviction(t *testing.T) {
+	svc := &Service{maxResolved: 4}
+	var ids []string
+	for i := 0; i < 10; i++ {
+		var id string
+		_, err := svc.RequestPermission(context.Background(), map[string]string{"allow_once": "ok"}, func(v string) {
+			id = v
+			_ = svc.Resolve(v, "allow_once")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	svc.mu.Lock()
+	resolvedLen := len(svc.resolved)
+	orderLen := len(svc.resolvedOrder)
+	_, hasOldest := svc.resolved[ids[0]]
+	_, hasNewest := svc.resolved[ids[len(ids)-1]]
+	svc.mu.Unlock()
+
+	if resolvedLen != 4 || orderLen != 4 {
+		t.Fatalf("resolved cache not bounded: resolved=%d order=%d want 4", resolvedLen, orderLen)
+	}
+	if hasOldest {
+		t.Fatalf("expected oldest entry %s to be evicted", ids[0])
+	}
+	if !hasNewest {
+		t.Fatalf("expected newest entry %s to remain cached", ids[len(ids)-1])
+	}
+}

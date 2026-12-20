@@ -78,7 +78,14 @@ func (p *Provider) Complete(ctx context.Context, messages []agent.Message, toolS
 			CanInspectImages: canInspectImages,
 			Historical:       historical,
 		})
-		dm := dialect.Message{Role: m.Role, Content: content, Images: m.Images, ToolCallID: m.ToolCallID, Ephemeral: m.Ephemeral}
+		dm := dialect.Message{
+			Role:           m.Role,
+			Content:        content,
+			Images:         m.Images,
+			ToolCallID:     m.ToolCallID,
+			ThinkingBlocks: append([]dialect.ThinkingBlock(nil), m.ThinkingBlocks...),
+			Ephemeral:      m.Ephemeral,
+		}
 		for _, call := range m.ToolCalls {
 			dm.ToolCalls = append(dm.ToolCalls, dialect.ToolCall{ID: call.ID, Name: call.Name, Arguments: call.Input})
 		}
@@ -116,6 +123,13 @@ func (p *Provider) Complete(ctx context.Context, messages []agent.Message, toolS
 			hasReasoning = true
 			// 推理不设时长/长度上限：只要模型还在输出就不截断。
 			return emit(agent.Frame{Type: agent.FrameReasoning, Text: ev.Text})
+		case dialect.KindThinkingBlock:
+			if ev.ThinkingBlock == nil || !ev.ThinkingBlock.Valid() {
+				return nil
+			}
+			hasReasoning = true
+			tb := *ev.ThinkingBlock
+			return emit(agent.Frame{Type: agent.FrameThinkingBlock, ThinkingBlock: &tb})
 		case dialect.KindToolCallStart:
 			call := &agent.ToolCall{ID: ev.ToolCallID, Name: ev.ToolName}
 			inProgress[ev.ToolCallID] = call

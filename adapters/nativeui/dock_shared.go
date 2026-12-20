@@ -3,6 +3,7 @@ package nativeui
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -202,7 +203,7 @@ func (fs *workspaceFilesState) openPreview(a *App, rootDir, rel string, stillAct
 			buf.SetLanguage(lang)
 		}
 		fs.previewEditor = editor.State{
-			Font:     ui.Font{Family: cds.FontMono, Size: cds.TextCaption},
+			Font:     ui.Font{Family: cds.FontMono, Size: cds.TextCode},
 			Buffer:   buf,
 			ReadOnly: true,
 			Label:    rel,
@@ -442,7 +443,7 @@ func renderDockCard(c *ui.Context, pal cds.Palette, cardLabel, icon, title, clos
 						cds.IconView(c, icon, cds.IconSizeSM, pal.TextMuted)
 						ui.Text(c, title).
 							FontSize(cds.TextCaption).
-							FontWeight(600).
+							FontWeight(cds.WeightSemibold).
 							TextColor(pal.TextPrimary).
 							SingleLine().
 							MinWidth(0).
@@ -570,14 +571,163 @@ func terminalThemeEnv(dark bool) []string {
 	return out
 }
 
+func colorSchemeReportSequence(dark bool) []byte {
+	if dark {
+		return []byte("\x1b[?997;1n")
+	}
+	return []byte("\x1b[?997;2n")
+}
+
+type terminalSnapshotModes struct {
+	colorScheme    bool // DEC private mode 2031
+	interactiveTUI bool // Active TUI-only modes (never set by idle cmd/powershell/pwsh/bash)
+}
+
+// inspectTerminalSnapshotModes scans a Ghostty VT snapshot for active DEC
+// private modes and Kitty keyboard flags.
+func inspectTerminalSnapshotModes(snap []byte) terminalSnapshotModes {
+	var decModes [6]bool // 0:2031, 1:5522, 2:2048, 3:1049/1047/47, 4:mouse(1000/1002/1003/1006), 5:kittyKbd
+	kittyStack := 0
+	for i := 0; i+2 < len(snap); i++ {
+		if snap[i] != 0x1b || snap[i+1] != '[' {
+			continue
+		}
+		j := i + 2
+		switch snap[j] {
+		case '?':
+			j++
+			start := j
+			for j < len(snap) && ((snap[j] >= '0' && snap[j] <= '9') || snap[j] == ';') {
+				j++
+			}
+			if j >= len(snap) || (snap[j] != 'h' && snap[j] != 'l') || j == start {
+				continue
+			}
+			on := snap[j] == 'h'
+			val := 0
+			hasDigits := false
+			apply := func(mode int) {
+				switch mode {
+				case 2031:
+					decModes[0] = on
+				case 5522:
+					decModes[1] = on
+				case 2048:
+					decModes[2] = on
+				case 1049, 1047, 47:
+					decModes[3] = on
+				case 1000, 1002, 1003, 1006:
+					decModes[4] = on
+				}
+			}
+			for k := start; k < j; k++ {
+				if snap[k] == ';' {
+					if hasDigits {
+						apply(val)
+						val = 0
+						hasDigits = false
+					}
+					continue
+				}
+				val = val*10 + int(snap[k]-'0')
+				hasDigits = true
+			}
+			if hasDigits {
+				apply(val)
+			}
+			i = j
+		case '>':
+			j++
+			start := j
+			val := 0
+			for j < len(snap) && snap[j] >= '0' && snap[j] <= '9' {
+				val = val*10 + int(snap[j]-'0')
+				j++
+			}
+			if j < len(snap) && snap[j] == 'u' {
+				if j > start && val > 0 {
+					kittyStack++
+					decModes[5] = true
+				}
+				i = j
+			}
+		case '<':
+			j++
+			for j < len(snap) && snap[j] >= '0' && snap[j] <= '9' {
+				j++
+			}
+			if j < len(snap) && snap[j] == 'u' {
+				if kittyStack > 0 {
+					kittyStack--
+				}
+				decModes[5] = kittyStack > 0
+				i = j
+			}
+		}
+	}
+	return terminalSnapshotModes{
+		colorScheme:    decModes[0],
+		interactiveTUI: decModes[1] || decModes[2] || decModes[3] || decModes[4] || decModes[5],
+	}
+}
+
+func applyInitialTerminalTheme(term *myterminal.Terminal, dark bool, accent ui.Color, stamp *terminalThemeStamp) {
+	if term == nil {
+		return
+	}
+	pal := cds.LightPaletteWithAccent(accent)
+	if dark {
+		pal = cds.DarkPaletteWithAccent(accent)
+	}
+	lightTheme, darkTheme := terminalThemePair(pal.Brand)
+	activeTheme := lightTheme
+	if pal.Dark {
+		activeTheme = darkTheme
+	}
+	term.SetTheme(lightTheme, darkTheme)
+	term.UseTheme(activeTheme)
+	if stamp != nil {
+		*stamp = newTerminalThemeStamp(pal)
+	}
+}
+
 func syncTerminalTheme(term *myterminal.Terminal, pal cds.Palette, stamp *terminalThemeStamp) {
+	syncTerminalThemeForOS(term, pal, stamp, runtime.GOOS)
+}
+
+func syncTerminalThemeForOS(term *myterminal.Terminal, pal cds.Palette, stamp *terminalThemeStamp, goos string) {
 	if term == nil || stamp == nil {
 		return
 	}
 	if stamp.synced && stamp.dark == pal.Dark && stamp.bg == pal.SheetBg && stamp.brand == pal.Brand {
 		return
 	}
-	term.UseTheme(cdsTerminalTheme(pal))
+	wasSynced := stamp.synced
+	darkChanged := wasSynced && stamp.dark != pal.Dark
+
+	lightTheme, darkTheme := terminalThemePair(pal.Brand)
+	activeTheme := lightTheme
+	if pal.Dark {
+		activeTheme = darkTheme
+	}
+	// Update both Options.Theme/DarkTheme (used by terminal.View on every frame)
+	// and the active VT theme (applied immediately even for hidden/inactive tabs
+	// and emitting Mode 2031 CSI ? 997 reports when subscribed).
+	term.SetTheme(lightTheme, darkTheme)
+	term.UseTheme(activeTheme)
+
+	// On Windows, legacy ConPTY intercepts DECRQM (?2031$p) with "unrecognized"
+	// (?2031;0$y) and swallows OSC 11 queries, so modern TUIs (e.g. omp/pi-tui)
+	// never send ?2031h even though they actively parse CSI ? 997 ; 1/2 n reports
+	// over ConPTY. Push the report only when an interactive TUI mode is active
+	// (never to idle cmd/powershell/pwsh/bash prompts) and Mode 2031 wasn't
+	// already enabled (avoiding duplicate reports).
+	if darkChanged && goos == "windows" {
+		modes := inspectTerminalSnapshotModes(term.Snapshot())
+		if !modes.colorScheme && modes.interactiveTUI {
+			term.Send(colorSchemeReportSequence(pal.Dark))
+		}
+	}
 	*stamp = newTerminalThemeStamp(pal)
 }
 
@@ -610,8 +760,7 @@ func (a *App) renderTerminalDockCardBody(
 			if loading {
 				ui.Column(c).Fill().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
 					cds.SurfaceCard(c, pal, cds.RadiusCard).FillWidth().Padding(cds.Space4).Gap(cds.Space1).Children(func() {
-						ui.Text(c, "正在初始化终端…").FontSize(cds.TextFootnote).FontWeight(600).TextColor(pal.TextPrimary)
-						ui.Text(c, "正在后台启动本地终端会话，界面保持响应。").FontSize(cds.TextCaption).TextColor(pal.TextMuted)
+						ui.Text(c, "正在初始化终端…").FontSize(cds.TextFootnote).FontWeight(cds.WeightSemibold).TextColor(pal.TextPrimary)
 					})
 				})
 				return
@@ -625,7 +774,7 @@ func (a *App) renderTerminalDockCardBody(
 			}
 			ui.Column(c).Fill().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
 				cds.SurfaceCard(c, pal, cds.RadiusCard).FillWidth().Padding(cds.Space4).Gap(cds.Space2).Children(func() {
-					ui.Text(c, "终端暂不可用").FontSize(cds.TextFootnote).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, "终端暂不可用").FontSize(cds.TextFootnote).FontWeight(cds.WeightSemibold).TextColor(pal.TextPrimary)
 					ui.Scroll(c).FillWidth().MaxHeight(160).MinWidth(0).Children(func() {
 						ui.Text(c, msg).FontSize(cds.TextCaption).TextColor(pal.TextMuted).FillWidth().MinWidth(0).Selectable()
 					})

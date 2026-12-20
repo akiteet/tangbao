@@ -13,7 +13,7 @@ import (
 
 func TestSettingsPluginsSkillsManagement(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	savedSettings := map[string]any{}
@@ -58,13 +58,13 @@ func TestSettingsPluginsSkillsManagement(t *testing.T) {
 	}
 	installedName := res.Skills[0].Name
 
-	// Verify edit modal exposes 装配包子 equip scope even when !skillModalIsNew.
+	// Verify edit modal exposes 装配伙伴 equip scope even when !skillModalIsNew.
 	click(t, tt, "操作 "+installedName)
 	tt.Frame()
 	click(t, tt, "编辑技能")
 	tt.Frame()
-	if !tt.HasText("装配包子") {
-		t.Fatalf("expected edit modal to show 装配包子 scope selector, texts=%v", tt.Texts())
+	if !tt.HasText("装配伙伴") {
+		t.Fatalf("expected edit modal to show 装配伙伴 scope selector, texts=%v", tt.Texts())
 	}
 	click(t, tt, "取消")
 	tt.Frame()
@@ -85,12 +85,12 @@ func TestSettingsPluginsSkillsManagement(t *testing.T) {
 	}
 	click(t, tt, "装配 "+installedName)
 	tt.Frame()
-	bz := app.bot.baozis[0]
+	bz := app.bot.companions[0]
 	rawPersona, err := os.ReadFile(filepath.Clean(bz.PersonaPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := tangma.LoadBaoziSpec(bz.Spec.Slug, string(rawPersona))
+	spec, err := tangma.LoadCompanionSpec(bz.Spec.Slug, string(rawPersona))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,12 +101,12 @@ func TestSettingsPluginsSkillsManagement(t *testing.T) {
 	// Toggle master switch back ON and verify persona.md disabled_skills clears.
 	click(t, tt, "启用技能 "+installedName)
 	tt.Frame()
-	has(t, tt, "全部包子")
+	has(t, tt, "全部伙伴")
 	rawPersona, err = os.ReadFile(filepath.Clean(bz.PersonaPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err = tangma.LoadBaoziSpec(bz.Spec.Slug, string(rawPersona))
+	spec, err = tangma.LoadCompanionSpec(bz.Spec.Slug, string(rawPersona))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,9 +115,9 @@ func TestSettingsPluginsSkillsManagement(t *testing.T) {
 	}
 }
 
-func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
+func TestCompanionDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 	skillSvc := &resources.Service{
@@ -133,31 +133,40 @@ func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 	app.bot.skillsDirty = true
 	app.bot.drawerPluginsDirty = true
 	tt.Frame()
+	waitBotCondition(t, tt, func() bool { return !app.bot.skillsLoading && !app.bot.skillsDirty && len(app.bot.cachedSkills) == 1 })
 
-	if len(app.bot.baozis) == 0 {
-		t.Fatal("expected default baozi entry")
+	if len(app.bot.companions) == 0 {
+		t.Fatal("expected default companion entry")
 	}
-	bz := app.bot.baozis[0]
+	bz := app.bot.companions[0]
 
 	// Composer must NOT show a skill picker icon button; `/` prefix triggers autocomplete directly.
 	if tt.HasText("使用技能 (/skill)") {
 		t.Fatalf("composer must not render skill trigger button, texts=%v", tt.Texts())
 	}
 
-	// 1. Test `/` autocomplete popover above composer when typing `/web` (must NOT show "可用技能" header).
+	// 1. Test `/` autocomplete popover above composer when typing `/web`: compact icon-free rows, zero header clutter.
 	th := app.ensureThread(app.bot.activeTabID)
-	th.draft = "/web"
+	click(t, tt, "输入")
+	tt.Type("/web")
 	tt.Frame()
-	if tt.HasText("可用技能") {
-		t.Fatalf("slash picker must not show 可用技能 header row, texts=%v", tt.Texts())
+	for _, forbidden := range []string{"可用技能", "快捷技能", "↑↓ 选择 · Tab/Enter 确认"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("slash picker must not show cluttered header %q, texts=%v", forbidden, tt.Texts())
+		}
 	}
+	has(t, tt, "web-summary")
+	if tt.HasText("/web-summary") {
+		t.Fatalf("slash picker must strip ugly '/' prefix, texts=%v", tt.Texts())
+	}
+	has(t, tt, "网页精读摘要技能")
 
 	click(t, tt, "技能 web-summary")
 	tt.Frame()
-	if th.draft != "/web-summary " {
-		t.Fatalf("expected clicked skill to complete draft, got %q", th.draft)
+	if len(th.inlineTokens) != 1 || th.inlineTokens[0].Kind != botInlineSkill || th.inlineTokens[0].Name != "web-summary" || th.draft != string(botInlineObjectRune) {
+		t.Fatalf("expected clicked skill to insert inline Skill card, got draft=%q tokens=%+v", th.draft, th.inlineTokens)
 	}
-	th.draft = ""
+	th.clearComposerDraft()
 
 	// Verify split helper keeps clean display text while supplying load_skill instruction.
 	displayTxt, modelInst, matched := app.splitSlashSkillForSend(bz, "/web-summary https://example.com")
@@ -172,20 +181,24 @@ func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 		t.Fatalf("expected MCP UI to be completely removed from drawer, texts=%v", tt.Texts())
 	}
 
-	click(t, tt, "插入 /web-summary")
+	has(t, tt, "web-summary")
+	if tt.HasText("/web-summary") {
+		t.Fatalf("drawer skills must strip ugly '/' prefix, texts=%v", tt.Texts())
+	}
+	click(t, tt, "插入 web-summary")
 	tt.Frame()
-	if th.draft != "/web-summary " {
-		t.Fatalf("expected quick insert button to fill draft, got %q", th.draft)
+	if len(th.inlineTokens) != 1 || th.inlineTokens[0].Kind != botInlineSkill || th.inlineTokens[0].Name != "web-summary" || th.draft != string(botInlineObjectRune) {
+		t.Fatalf("expected quick insert button to insert inline Skill card, got draft=%q tokens=%+v", th.draft, th.inlineTokens)
 	}
 
-	click(t, tt, "包子技能 web-summary")
+	click(t, tt, "伙伴技能 web-summary")
 	tt.Frame()
 
 	rawPersona, err := os.ReadFile(filepath.Clean(bz.PersonaPath))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := tangma.LoadBaoziSpec(bz.Spec.Slug, string(rawPersona))
+	spec, err := tangma.LoadCompanionSpec(bz.Spec.Slug, string(rawPersona))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,20 +206,20 @@ func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 		t.Fatalf("expected disabled_skills to persist web-summary, got %v", spec.DisabledSkills)
 	}
 
-	// 3. Open settings Plugins tab and verify multi-baozi equipping & no vague "当前包子".
+	// 3. Open settings Plugins tab and verify multi-companion equipping & no vague "当前伙伴".
 	app.settingsOpen = true
 	app.settings.category = settingsCatPlugins
 	app.refreshPluginSkills()
 	tt.Frame()
-	if tt.HasText("技能 (Skills)") || tt.HasText("当前包子") {
+	if tt.HasText("技能 (Skills)") || tt.HasText("当前伙伴") {
 		t.Fatalf("settings skills panel still shows old labels: %v", tt.Texts())
 	}
 	click(t, tt, "新建技能")
 	tt.Frame()
-	if tt.HasText("仅当前包子") {
-		t.Fatalf("skill create modal must use multi-baozi selector instead of 仅当前包子: %v", tt.Texts())
+	if tt.HasText("仅当前伙伴") {
+		t.Fatalf("skill create modal must use multi-companion selector instead of 仅当前伙伴: %v", tt.Texts())
 	}
-	click(t, tt, "指定包子")
+	click(t, tt, "指定伙伴")
 	tt.Frame()
 	app.settings.skillModalName = "team-skill"
 	app.settings.skillModalDesc = "团队协作技能"
@@ -214,7 +227,7 @@ func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 	click(t, tt, "保存技能")
 	tt.Frame()
 
-	// Verify skill was saved globally and disabled only for non-selected baozis (none unselected here or active selected).
+	// Verify skill was saved globally and disabled only for non-selected companions (none unselected here or active selected).
 	res, err := skillSvc.CodeResources("")
 	if err != nil {
 		t.Fatal(err)
@@ -232,15 +245,15 @@ func TestBaoziDrawerPluginBindingsAndSlashSkillComposer(t *testing.T) {
 
 func TestSettingsAndDrawerSkillSyncAndExternalUpdateConfirm(t *testing.T) {
 	dir := t.TempDir()
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
-	// Create a second baozi so multi-baozi parity between Settings and Right Sidebar is exercised.
-	secondDir := filepath.Join(dir, "baozis", "helper")
+	// Create a second companion so multi-companion parity between Settings and Right Sidebar is exercised.
+	secondDir := filepath.Join(dir, "companions", "helper")
 	if err := os.MkdirAll(secondDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	secondPersona, err := tangma.FormatBaoziPersona(tangma.BaoziSpec{
+	secondPersona, err := tangma.FormatCompanionPersona(tangma.CompanionSpec{
 		Slug: "helper",
 		Name: "小助手",
 	})
@@ -287,32 +300,32 @@ func TestSettingsAndDrawerSkillSyncAndExternalUpdateConfirm(t *testing.T) {
 	app.bot.drawerPluginsDirty = true
 	tt.Frame()
 
-	if len(app.bot.baozis) != 2 {
-		t.Fatalf("expected 2 baozis, got %d", len(app.bot.baozis))
+	if len(app.bot.companions) != 2 {
+		t.Fatalf("expected 2 companions, got %d", len(app.bot.companions))
 	}
 
 	readDisabledSkills := func(slug string) []string {
 		t.Helper()
-		for _, bz := range app.bot.baozis {
+		for _, bz := range app.bot.companions {
 			if bz.Spec.Slug == slug {
 				raw, rErr := os.ReadFile(filepath.Clean(bz.PersonaPath))
 				if rErr != nil {
 					t.Fatal(rErr)
 				}
-				spec, pErr := tangma.LoadBaoziSpec(slug, string(raw))
+				spec, pErr := tangma.LoadCompanionSpec(slug, string(raw))
 				if pErr != nil {
 					t.Fatal(pErr)
 				}
 				return spec.DisabledSkills
 			}
 		}
-		t.Fatalf("baozi %q not found", slug)
+		t.Fatalf("companion %q not found", slug)
 		return nil
 	}
 
-	activeSlug := app.bot.baozis[0].Spec.Slug
-	otherSlug := app.bot.baozis[1].Spec.Slug
-	app.bot.activeBaozi = activeSlug
+	activeSlug := app.bot.companions[0].Spec.Slug
+	otherSlug := app.bot.companions[1].Spec.Slug
+	app.bot.activeCompanion = activeSlug
 
 	// 1. Open Right Sidebar: legacy settings["disabledSkills"] must NOT mark ext-skill as 全局停用 or disabled.
 	app.openBotDrawer(botDrawerPlugins)
@@ -322,14 +335,14 @@ func TestSettingsAndDrawerSkillSyncAndExternalUpdateConfirm(t *testing.T) {
 	}
 	has(t, tt, "技能 (1/1)")
 
-	// 2. Disable ext-skill for active baozi from Right Sidebar -> only active baozi persona.md updates.
-	click(t, tt, "包子技能 ext-skill")
+	// 2. Disable ext-skill for active companion from Right Sidebar -> only active companion persona.md updates.
+	click(t, tt, "伙伴技能 ext-skill")
 	tt.Frame()
 	if !slices.Contains(readDisabledSkills(activeSlug), "ext-skill") {
-		t.Fatalf("expected active baozi %q to persist ext-skill in disabled_skills", activeSlug)
+		t.Fatalf("expected active companion %q to persist ext-skill in disabled_skills", activeSlug)
 	}
 	if slices.Contains(readDisabledSkills(otherSlug), "ext-skill") {
-		t.Fatalf("expected other baozi %q to remain enabled", otherSlug)
+		t.Fatalf("expected other companion %q to remain enabled", otherSlug)
 	}
 	if app.settings.pluginSkillsLoaded {
 		t.Fatal("expected drawer toggle to invalidate settings pluginSkillsLoaded cache")
@@ -344,29 +357,40 @@ func TestSettingsAndDrawerSkillSyncAndExternalUpdateConfirm(t *testing.T) {
 		t.Fatal("expected clicking 在设置中管理技能 to open Settings")
 	}
 	has(t, tt, "ext-skill")
+	if tt.HasText("/ext-skill") {
+		t.Fatalf("settings skills must strip ugly '/' prefix, texts=%v", tt.Texts())
+	}
+	if slices.Contains(tt.Texts(), "预览") {
+		t.Fatalf("compact settings skill row should click row to preview rather than showing redundant 预览 button, texts=%v", tt.Texts())
+	}
+	click(t, tt, "预览技能 ext-skill")
+	tt.Frame()
+	has(t, tt, "v1 instructions")
+	click(t, tt, "预览技能 ext-skill")
+	tt.Frame()
 	has(t, tt, "装配 1/2")
 
-	// 4. Settings master switch OFF -> disables ext-skill across ALL baozis in persona.md without touching savedSettings.
+	// 4. Settings master switch OFF -> disables ext-skill across ALL companions in persona.md without touching savedSettings.
 	click(t, tt, "启用技能 ext-skill")
 	tt.Frame()
 	has(t, tt, "已安装技能 · 1（已启用 0）")
 	has(t, tt, "未装配")
-	for _, bz := range app.bot.baozis {
+	for _, bz := range app.bot.companions {
 		if !slices.Contains(readDisabledSkills(bz.Spec.Slug), "ext-skill") {
-			t.Fatalf("expected baozi %q disabled_skills to include ext-skill", bz.Spec.Slug)
+			t.Fatalf("expected companion %q disabled_skills to include ext-skill", bz.Spec.Slug)
 		}
 	}
 	if raw := savedSettings["disabledSkills"].([]string); !slices.Equal(raw, []string{"ext-skill"}) {
 		t.Fatalf("expected legacy savedSettings[disabledSkills] to stay untouched, got %v", raw)
 	}
 
-	// 5. Settings master switch ON -> enables ext-skill across ALL baozis in persona.md.
+	// 5. Settings master switch ON -> enables ext-skill across ALL companions in persona.md.
 	click(t, tt, "启用技能 ext-skill")
 	tt.Frame()
-	has(t, tt, "全部包子")
-	for _, bz := range app.bot.baozis {
+	has(t, tt, "全部伙伴")
+	for _, bz := range app.bot.companions {
 		if slices.Contains(readDisabledSkills(bz.Spec.Slug), "ext-skill") {
-			t.Fatalf("expected baozi %q disabled_skills to clear ext-skill", bz.Spec.Slug)
+			t.Fatalf("expected companion %q disabled_skills to clear ext-skill", bz.Spec.Slug)
 		}
 	}
 

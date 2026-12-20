@@ -28,7 +28,7 @@ func TestLoadSkillToolRegistrationAndExecution(t *testing.T) {
 		LoadSkill: func(name string) (string, string, error) {
 			seenName = name
 			if name == "disabled-skill" {
-				return "", "", errors.New(`skill "disabled-skill" is disabled for this baozi`)
+				return "", "", errors.New(`skill "disabled-skill" is disabled for this companion`)
 			}
 			return "# Skill " + name + "\nDo the work.", "/tmp/skills/" + name + "/SKILL.md", nil
 		},
@@ -50,7 +50,7 @@ func TestLoadSkillToolRegistrationAndExecution(t *testing.T) {
 	if errOut, err := tool.Run(context.Background(), json.RawMessage(`{"name":"/"}`)); err != nil || !strings.Contains(errOut, "skill name is required") {
 		t.Fatalf("expected empty slash name error output, got out=%q err=%v", errOut, err)
 	}
-	if errOut, err := tool.Run(context.Background(), json.RawMessage(`{"name":"/disabled-skill"}`)); err != nil || !strings.Contains(errOut, "disabled for this baozi") {
+	if errOut, err := tool.Run(context.Background(), json.RawMessage(`{"name":"/disabled-skill"}`)); err != nil || !strings.Contains(errOut, "disabled for this companion") {
 		t.Fatalf("expected propagated disabled error output, got out=%q err=%v", errOut, err)
 	}
 }

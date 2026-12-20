@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/codedb"
@@ -168,11 +169,15 @@ func (a *App) applyTaskSnapshotToSession(task *codeTask, sess *codeSession, snap
 	}
 	switch snap.Status {
 	case "running":
+		if sess.turnStartedAt.IsZero() {
+			sess.turnStartedAt = time.Now()
+		}
 		sess.running = true
 		sess.starting = false
 	case "idle", "completed", "error", "cancelled":
 		sess.running = false
 		sess.starting = false
+		sess.turnStartedAt = time.Time{}
 	}
 	if snap.StopReason != "" {
 		sess.stopReason = snap.StopReason
@@ -320,7 +325,7 @@ func (a *App) applyCodeWorkspace(projs []codedb.Project, details []codehost.Task
 	infos := make([]ProjectInfo, 0, len(projs))
 	for _, p := range projs {
 		paths[p.ID] = p.RootPath
-		infos = append(infos, ProjectInfo{Path: p.RootPath, Name: p.Name})
+		infos = append(infos, ProjectInfo{Path: p.RootPath, Name: p.Name, BadgeText: p.BadgeText, BadgeColor: p.BadgeColor})
 	}
 	a.code.projects = infos
 	tasks := make([]codeTask, 0, len(details))
@@ -356,7 +361,7 @@ func (a *App) applyCodeWorkspace(projs []codedb.Project, details []codehost.Task
 			}
 		}
 		for j := range ct.Sessions {
-			if ov := a.code.sessionEngineOverrides[ct.Sessions[j].ID]; ov != "" && !isRemovedNativeEngine(ov, "") {
+			if ov := a.code.sessionEngineOverrides[ct.Sessions[j].ID]; ov != "" {
 				ct.Sessions[j].EngineID = ov
 				if ct.Sessions[j].ID == ct.ActiveSessionID || ct.Sessions[j].ID == ct.TabID {
 					ct.EngineID = ov

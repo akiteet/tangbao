@@ -21,77 +21,11 @@ import (
 	"tangbao/internal/winproc"
 )
 
-// Only these engine IDs can cause an npm/bun installation. Package names are
-// never accepted from the renderer or interpolated into a shell command.
-var engineInstallPackages = map[string]string{
-	"claude-code": "@agentclientprotocol/claude-agent-acp",
-	"codex":       "@agentclientprotocol/codex-acp",
-	"omp":         "@oh-my-pi/pi-coding-agent",
-	"pi":          "pi-acp",
-	"codebuddy":   "@tencent-ai/codebuddy-code",
-	"opencode":    "@opencode/cli",
-	"kimi-cli":    "@moonshot-ai/kimi-code",
-	"copilot":     "@github/copilot",
-	"qoder":       "@qoder-ai/qodercli",
-	"gemini":      "@google/gemini-cli",
-	"qodercn":     "@qodercn-ai/qoderclicn",
-}
-
-// All allowlisted npm/bun packages that can back an installed ACP engine.
-var engineAllowedPackages = map[string][]string{
-	"claude-code": {"@agentclientprotocol/claude-agent-acp", "@zed-industries/claude-code-acp"},
-	"codex":       {"@agentclientprotocol/codex-acp", "@zed-industries/codex-acp"},
-	"omp":         {"@oh-my-pi/pi-coding-agent"},
-	"pi":          {"pi-acp", "@earendil-works/pi-coding-agent"},
-	"codebuddy":   {"@tencent-ai/codebuddy-code"},
-	"opencode":    {"@opencode/cli", "opencode-ai"},
-	"kimi-cli":    {"@moonshot-ai/kimi-code"},
-	"copilot":     {"@github/copilot", "@github/copilot-language-server"},
-	"qoder":       {"@qoder-ai/qodercli"},
-	"gemini":      {"@google/gemini-cli"},
-	"qodercn":     {"@qodercn-ai/qoderclicn"},
-}
-
-var packageExecutableNames = map[string]string{
-	"@agentclientprotocol/claude-agent-acp": "claude-agent-acp",
-	"@zed-industries/claude-code-acp":       "claude-code-acp",
-	"@agentclientprotocol/codex-acp":        "codex-acp",
-	"@zed-industries/codex-acp":             "codex-acp",
-	"@oh-my-pi/pi-coding-agent":             "omp",
-	"pi-acp":                                "pi-acp",
-	"@earendil-works/pi-coding-agent":       "pi",
-	"@tencent-ai/codebuddy-code":            "codebuddy",
-	"opencode-ai":                           "opencode",
-	"@opencode/cli":                         "opencode2",
-	"@moonshot-ai/kimi-code":                "kimi",
-	"@github/copilot":                       "copilot",
-	"@github/copilot-language-server":       "copilot-language-server",
-	"@qoder-ai/qodercli":                    "qodercli",
-	"@google/gemini-cli":                    "gemini",
-	"@qodercn-ai/qoderclicn":                "qoderclicn",
-}
-
-var packageACPArgs = map[string][]string{
-	"@oh-my-pi/pi-coding-agent":       {"acp"},
-	"@tencent-ai/codebuddy-code":      {"--acp"},
-	"opencode-ai":                     {"acp"},
-	"@opencode/cli":                   {"acp"},
-	"@moonshot-ai/kimi-code":          {"acp"},
-	"@github/copilot":                 {"--acp"},
-	"@github/copilot-language-server": {"--acp"},
-	"@qoder-ai/qodercli":              {"--acp"},
-	"@google/gemini-cli":              {"--acp"},
-	"@qodercn-ai/qoderclicn":          {"--acp"},
-}
-
 func canInstallEngine(entry EngineInfo) bool {
 	if entry.Custom {
 		return false
 	}
-	if entry.Available && entry.Kind == "acp" {
-		return false
-	}
-	return engineInstallPackages[entry.ID] != ""
+	return len(engineMissingInstallPackages(entry)) > 0
 }
 
 var engineInstallMu sync.Mutex
@@ -105,6 +39,7 @@ type EngineUpdateStatus struct {
 	InstalledVersion string `json:"installedVersion"`
 	LatestVersion    string `json:"latestVersion"`
 	Status           string `json:"status"`
+	Scope            string `json:"scope,omitempty"` // "engine" | "adapter"
 	Message          string `json:"message"`
 }
 
@@ -128,7 +63,8 @@ type engineSource struct {
 }
 
 func enginePackageScope(engineID, pkg string) string {
-	switch strings.TrimSpace(pkg) {
+	trimmed := strings.TrimSpace(pkg)
+	switch trimmed {
 	case "@agentclientprotocol/claude-agent-acp",
 		"@zed-industries/claude-code-acp",
 		"@agentclientprotocol/codex-acp",
@@ -137,12 +73,15 @@ func enginePackageScope(engineID, pkg string) string {
 		"@github/copilot-language-server":
 		return "adapter"
 	}
-	switch strings.ToLower(strings.TrimSpace(engineID)) {
-	case "claude-code":
-		return "adapter"
-	default:
-		return "engine"
+	if e, ok := manifestEngineByID(strings.ToLower(strings.TrimSpace(engineID))); ok {
+		if e.AdapterPackage != nil && strings.EqualFold(strings.TrimSpace(e.AdapterPackage.Name), trimmed) {
+			return "adapter"
+		}
+		if e.CLIPackage != nil && strings.EqualFold(strings.TrimSpace(e.CLIPackage.Name), trimmed) {
+			return "engine"
+		}
 	}
+	return "engine"
 }
 
 var pypiLatestURLBase = "https://pypi.org/pypi"
@@ -184,6 +123,17 @@ func (s *Service) ManagedEngines() (map[string]bool, error) {
 	pm := packageManagersFor(entries)
 	customSpecs := s.customSpecMap()
 	for _, entry := range entries {
+		if entry.AdapterOrphaned && !entry.Custom {
+			src := resolveEngineSource(entry, pm)
+			if src.scope != "" {
+				managed["scope:"+entry.ID+":"+src.scope] = true
+			}
+			if src.manager != "" && src.pkg != "" && src.plan != "" {
+				managed["uninstall:"+entry.ID] = true
+				managed["plan:"+entry.ID+":"+src.plan] = true
+			}
+			continue
+		}
 		if !entry.Available || entry.Kind != "acp" {
 			continue
 		}
@@ -303,7 +253,7 @@ func checkEngineUpdate(entry EngineInfo, pm packageManagers) EngineUpdateStatus 
 	if entry.ID == "antigravity" {
 		installed := readAgyVersion(entry.Path)
 		latest, err := fetchAgyLatestVersion(entry.Path)
-		return buildEngineUpdateStatus(entry.ID, "内置 ACP 服务（agy）", "", installed, latest, err)
+		return buildEngineUpdateStatus(entry.ID, "engine", "内置 ACP 服务（agy）", "", installed, latest, err)
 	}
 	src := resolveEngineSource(entry, pm)
 	if src.manager == "qoder-self" || src.manager == "omp-self" {
@@ -316,7 +266,7 @@ func checkEngineUpdate(entry EngineInfo, pm packageManagers) EngineUpdateStatus 
 		if label == "" {
 			label = builtinEngineLabel(entry.ID)
 		}
-		return buildEngineUpdateStatus(entry.ID, label, "（官方自更新）", installed, latest, err)
+		return buildEngineUpdateStatus(entry.ID, "engine", label, "（官方自更新）", installed, latest, err)
 	}
 	if src.manager == "" || src.pkg == "" {
 		reason := src.reason
@@ -327,7 +277,7 @@ func checkEngineUpdate(entry EngineInfo, pm packageManagers) EngineUpdateStatus 
 		if installed == "" {
 			installed = detectEngineVersion(entry.ID, entry.Path)
 		}
-		return EngineUpdateStatus{ID: entry.ID, InstalledVersion: installed, Status: "unavailable", Message: reason}
+		return EngineUpdateStatus{ID: entry.ID, InstalledVersion: installed, Status: "unavailable", Scope: src.scope, Message: reason}
 	}
 	installed := readPackageVersion(filepath.Join(src.root, filepath.FromSlash(src.pkg), "package.json"))
 	targetPackage := engineUpdatePackage(entry.ID, src.pkg)
@@ -336,7 +286,7 @@ func checkEngineUpdate(entry EngineInfo, pm packageManagers) EngineUpdateStatus 
 	if src.scope == "adapter" {
 		targetLabel = fmt.Sprintf("ACP 适配器（%s）", targetPackage)
 	}
-	return buildEngineUpdateStatus(entry.ID, targetLabel, fmt.Sprintf("（%s）", src.manager), installed, latest, err)
+	return buildEngineUpdateStatus(entry.ID, src.scope, targetLabel, fmt.Sprintf("（%s）", src.manager), installed, latest, err)
 }
 
 func checkCustomEngineUpdate(entry EngineInfo, spec CustomEngineSpec, hasSpec bool, pm packageManagers, httpRT http.RoundTripper) EngineUpdateStatus {
@@ -352,8 +302,10 @@ func checkCustomEngineUpdate(entry EngineInfo, spec CustomEngineSpec, hasSpec bo
 		installed = readPackageVersion(filepath.Join(src.root, filepath.FromSlash(src.pkg), "package.json"))
 	}
 	if installed == "" && len(spec.VersionArgs) > 0 && entry.Path != "" {
-		if out, err := runReadOnlyCommand(entry.Path, spec.VersionArgs, "", 3*time.Second); err == nil {
-			installed = parseSemver(out)
+		if safeArgs, vErr := validateVersionArgs(spec.VersionArgs); vErr == nil && len(safeArgs) > 0 {
+			if out, err := runReadOnlyCommand(entry.Path, safeArgs, "", 3*time.Second); err == nil {
+				installed = parseSemver(out)
+			}
 		}
 	}
 	if installed == "" && (src.manager == "uv" || src.manager == "pip") {
@@ -372,10 +324,10 @@ func checkCustomEngineUpdate(entry EngineInfo, spec CustomEngineSpec, hasSpec bo
 		return EngineUpdateStatus{ID: entry.ID, InstalledVersion: installed, Status: "unavailable", Message: reason}
 	case "npm", "bun":
 		latest, err := fetchLatestVersion(src.manager, src.pkg, src.root, pm)
-		return buildEngineUpdateStatus(entry.ID, fmt.Sprintf("自定义引擎（%s）", src.pkg), fmt.Sprintf("（%s）", src.manager), installed, latest, err)
+		return buildEngineUpdateStatus(entry.ID, "engine", fmt.Sprintf("自定义引擎（%s）", src.pkg), fmt.Sprintf("（%s）", src.manager), installed, latest, err)
 	case "uv", "pip":
 		latest, err := fetchPyPILatestVersion(src.pkg, httpRT)
-		return buildEngineUpdateStatus(entry.ID, fmt.Sprintf("自定义引擎（%s）", src.pkg), fmt.Sprintf("（%s）", src.manager), installed, latest, err)
+		return buildEngineUpdateStatus(entry.ID, "engine", fmt.Sprintf("自定义引擎（%s）", src.pkg), fmt.Sprintf("（%s）", src.manager), installed, latest, err)
 	case "self", "custom-cmd":
 		return EngineUpdateStatus{ID: entry.ID, InstalledVersion: installed, Status: "custom", Message: "支持手动执行更新命令"}
 	default:
@@ -383,7 +335,7 @@ func checkCustomEngineUpdate(entry EngineInfo, spec CustomEngineSpec, hasSpec bo
 	}
 }
 
-func buildEngineUpdateStatus(engineID, targetLabel, sourceNote, installed, latest string, err error) EngineUpdateStatus {
+func buildEngineUpdateStatus(engineID, scope, targetLabel, sourceNote, installed, latest string, err error) EngineUpdateStatus {
 	if err != nil || latest == "" {
 		detail := "未返回版本号"
 		if err != nil {
@@ -393,6 +345,7 @@ func buildEngineUpdateStatus(engineID, targetLabel, sourceNote, installed, lates
 			ID:               engineID,
 			InstalledVersion: installed,
 			Status:           "unavailable",
+			Scope:            scope,
 			Message:          fmt.Sprintf("检查失败：无法获取%s最新版本（%s）", targetLabel, detail),
 		}
 	}
@@ -401,6 +354,7 @@ func buildEngineUpdateStatus(engineID, targetLabel, sourceNote, installed, lates
 			ID:            engineID,
 			LatestVersion: latest,
 			Status:        "unavailable",
+			Scope:         scope,
 			Message:       fmt.Sprintf("%s当前版本未知，最新版本 %s%s", targetLabel, latest, sourceNote),
 		}
 	}
@@ -410,6 +364,7 @@ func buildEngineUpdateStatus(engineID, targetLabel, sourceNote, installed, lates
 			InstalledVersion: installed,
 			LatestVersion:    latest,
 			Status:           "update-available",
+			Scope:            scope,
 			Message:          fmt.Sprintf("%s可更新至 %s（当前 %s）%s", targetLabel, latest, installed, sourceNote),
 		}
 	}
@@ -418,13 +373,14 @@ func buildEngineUpdateStatus(engineID, targetLabel, sourceNote, installed, lates
 		InstalledVersion: installed,
 		LatestVersion:    latest,
 		Status:           "up-to-date",
+		Scope:            scope,
 		Message:          fmt.Sprintf("%s已是最新 %s%s", targetLabel, installed, sourceNote),
 	}
 }
 
 func packageManagersFor(entries []EngineInfo) packageManagers {
 	for _, entry := range entries {
-		if entry.Available && entry.Kind == "acp" {
+		if (entry.Available && entry.Kind == "acp") || entry.AdapterOrphaned {
 			return detectPackageManagers()
 		}
 	}
@@ -488,7 +444,11 @@ func resolveEngineSource(entry EngineInfo, pm packageManagers) engineSource {
 		}
 		return engineSource{reason: "未能识别安装来源：当前通过 npx 缓存运行，非 npm/bun 全局安装"}
 	}
-	if pkg := matchBunPackage(entry.Path, pkgs, pm); pkg != "" {
+	entryPath := strings.TrimSpace(entry.Path)
+	if entryPath == "" {
+		entryPath = strings.TrimSpace(entry.ACPPath)
+	}
+	if pkg := matchBunPackage(entryPath, pkgs, pm); pkg != "" {
 		return engineSource{
 			manager: "bun",
 			pkg:     pkg,
@@ -497,7 +457,7 @@ func resolveEngineSource(entry EngineInfo, pm packageManagers) engineSource {
 			scope:   enginePackageScope(entry.ID, pkg),
 		}
 	}
-	if pkg := matchNpmPackage(entry.Path, pkgs, pm); pkg != "" {
+	if pkg := matchNpmPackage(entryPath, pkgs, pm); pkg != "" {
 		return engineSource{
 			manager: "npm",
 			pkg:     pkg,
@@ -507,12 +467,16 @@ func resolveEngineSource(entry EngineInfo, pm packageManagers) engineSource {
 		}
 	}
 	if isQoderSelfUpdatable(entry) {
-		return engineSource{
+		src := engineSource{
 			manager:  "qoder-self",
 			pkg:      entry.ID,
-			execPath: entry.Path,
+			execPath: entryPath,
 			scope:    "engine",
 		}
+		if paths, err := qoderRemovalPaths(entry.ID, entryPath); err == nil {
+			src.plan = qoderPlan(paths)
+		}
+		return src
 	}
 	if isOmpSelfUpdatable(entry) {
 		return engineSource{
@@ -537,7 +501,19 @@ func isQoderSelfUpdatable(entry EngineInfo) bool {
 		return false
 	}
 	base := strings.ToLower(strings.TrimSuffix(filepath.Base(entry.Path), filepath.Ext(entry.Path)))
-	return base == "qoderclicn" || base == "qodercli"
+	switch entry.ID {
+	case "qodercn":
+		if base != "qoderclicn" && base != "qodercn" {
+			return false
+		}
+	case "qoder":
+		if base != "qodercli" && base != "qoder" {
+			return false
+		}
+	default:
+		return false
+	}
+	return isExecutableLive(entry.Path)
 }
 
 func isOmpSelfUpdatable(entry EngineInfo) bool {
@@ -1043,12 +1019,23 @@ func packageInstallArgs(manager, installed, target string) []string {
 		spec = installed + "@npm:" + spec
 	}
 	if manager == "bun" {
-		if target == "@opencode/cli" {
-			return []string{"add", "-g", "--trust", spec}
-		}
+		// Never pass --trust so untrusted npm/bun postinstall scripts are not executed with elevated trust.
 		return []string{"add", "-g", spec}
 	}
 	return []string{"install", "-g", spec}
+}
+
+func packageInstallArgsForMany(manager string, pkgs []string) []string {
+	specs := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			specs = append(specs, trimmed+"@latest")
+		}
+	}
+	if manager == "bun" {
+		return append([]string{"add", "-g"}, specs...)
+	}
+	return append([]string{"install", "-g"}, specs...)
 }
 
 func fetchLatestVersion(manager, pkg, root string, pm packageManagers) (string, error) {
@@ -1078,6 +1065,7 @@ func runReadOnlyCommand(execPath string, rawArgs []string, dir string, timeout t
 	defer cancel()
 	command, args := AgentLaunchCommand(execPath, rawArgs)
 	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Env = sanitizedProbeEnv(nil)
 	if dir != "" && isDir(dir) {
 		cmd.Dir = dir
 	}
@@ -1199,6 +1187,66 @@ func agyPlan(paths []string) string {
 	return "将删除可执行文件：" + paths[0] + "；将删除安装目录：" + paths[1] + "；执行命令：无（由应用直接删除）。保留安装目录以外的配置与凭据。"
 }
 
+// qoderRemovalPaths identifies the standalone Qoder/QoderCN CLI binary and
+// entry dispatcher stubs under ~/.qoder-cn or ~/.qoder while preserving all
+// user configuration and credentials.
+func qoderRemovalPaths(engineID, execPath string) ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil {
+		return nil, err
+	}
+	absPath, err := filepath.Abs(execPath)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return nil, err
+	}
+	homeSub, cliName, entryName := ".qoder", "qodercli", "qoder"
+	if engineID == "qodercn" {
+		homeSub, cliName, entryName = ".qoder-cn", "qoderclicn", "qodercn"
+	}
+	root := filepath.Join(home, homeSub)
+	if !isWithinDir(root, resolved) {
+		return nil, fmt.Errorf("未位于 %s 官方安装目录内", root)
+	}
+	candidates := []string{
+		filepath.Join(root, "bin", cliName, cliName+".exe"),
+		filepath.Join(root, "bin", cliName, cliName),
+		filepath.Join(root, "bin", cliName, "version.txt"),
+		filepath.Join(root, "entry", entryName+".cmd"),
+		filepath.Join(root, "entry", entryName+"-dispatcher.ps1"),
+		filepath.Join(root, "entry", entryName+".ps1"),
+	}
+	var paths []string
+	seen := make(map[string]bool)
+	for _, cand := range candidates {
+		info, statErr := os.Lstat(cand)
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		key := strings.ToLower(filepath.Clean(cand))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		paths = append(paths, cand)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("未找到可安全删除的 %s 文件", cliName)
+	}
+	return paths, nil
+}
+
+func qoderPlan(paths []string) string {
+	return "将删除文件：" + strings.Join(paths, "、") + "；执行命令：无（由应用直接删除）。保留用户配置与凭据。"
+}
+
 func (s *Service) manageEngine(engineID, action, plan string) (EngineInstallResult, error) {
 	if !engineInstallMu.TryLock() {
 		return EngineInstallResult{}, fmt.Errorf("已有引擎安装正在进行")
@@ -1265,6 +1313,7 @@ func (s *Service) manageEngineLocked(engineID, action, plan string) (EngineInsta
 			if err := os.Remove(paths[1]); err != nil {
 				return EngineInstallResult{}, fmt.Errorf("可执行文件已删除，但无法删除安装目录：%w", err)
 			}
+			s.pruneDisabledOnlyOverrides(engineID)
 			return EngineInstallResult{Output: agyPlan(paths)}, nil
 		}
 		command, args := AgentLaunchCommand(selected.Path, []string{"update"})
@@ -1337,23 +1386,47 @@ func (s *Service) manageEngineLocked(engineID, action, plan string) (EngineInsta
 	var pkg, managerExec string
 	var rawArgs []string
 	if action == "install" {
-		var ok bool
-		pkg, ok = engineInstallPackages[engineID]
-		if !ok {
+		if _, ok := engineInstallPackages[engineID]; !ok {
 			return EngineInstallResult{}, fmt.Errorf("不支持安装此引擎")
 		}
+		pkgs := engineMissingInstallPackages(*selected)
+		if len(pkgs) == 0 {
+			return EngineInstallResult{}, fmt.Errorf("该引擎已完整安装，无需重复安装")
+		}
+		pkg = strings.Join(pkgs, " ")
 		if npm := FindAgentExecutable("npm"); npm != "" {
 			managerExec = npm
-			rawArgs = packageInstallArgs("npm", pkg, pkg)
+			rawArgs = packageInstallArgsForMany("npm", pkgs)
 		} else if bun := FindAgentExecutable("bun"); bun != "" {
 			managerExec = bun
-			rawArgs = packageInstallArgs("bun", pkg, pkg)
+			rawArgs = packageInstallArgsForMany("bun", pkgs)
 		} else {
 			return EngineInstallResult{}, fmt.Errorf("未找到 npm 或 bun，请先安装 Node.js/npm 或 Bun 并确保位于 PATH 中")
 		}
 	} else {
 		pm := detectPackageManagers()
 		src := resolveEngineSource(*selected, pm)
+		if src.manager == "qoder-self" && action == "uninstall" {
+			entryPath := strings.TrimSpace(selected.Path)
+			if entryPath == "" {
+				entryPath = strings.TrimSpace(selected.ACPPath)
+			}
+			paths, err := qoderRemovalPaths(engineID, entryPath)
+			if err != nil {
+				return EngineInstallResult{}, err
+			}
+			if qoderPlan(paths) != plan {
+				return EngineInstallResult{}, fmt.Errorf("卸载计划已变化，请重新检测并确认")
+			}
+			for _, p := range paths {
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					return EngineInstallResult{}, fmt.Errorf("卸载失败（无法删除 %s）：%w", p, err)
+				}
+			}
+			removed = true
+			s.pruneDisabledOnlyOverrides(engineID)
+			return EngineInstallResult{Output: qoderPlan(paths)}, nil
+		}
 		if (src.manager == "qoder-self" || src.manager == "omp-self") && action == "update" {
 			command, args := AgentLaunchCommand(selected.Path, []string{"update"})
 			cmd := exec.Command(command, args...)
@@ -1427,43 +1500,12 @@ func (s *Service) manageEngineLocked(engineID, action, plan string) (EngineInsta
 		return EngineInstallResult{}, fmt.Errorf("%s %s 失败：%s", action, pkg, detail)
 	}
 	removed = action == "uninstall"
-	if !removed {
-		name := packageExecutableNames[pkg]
-		if name == "" {
-			name = "claude-agent-acp"
-			if engineID == "codex" {
-				name = "codex-acp"
-			}
-		}
-		label := builtinEngineLabel(engineID)
-		acpArgs := append([]string(nil), packageACPArgs[pkg]...)
-		path := FindAgentExecutable(name)
-		var launchArgs []string
-		if path != "" {
-			launchArgs = acpArgs
-		} else {
-			path = FindAgentExecutable("npx")
-			launchArgs = append([]string{"--offline", "--no-install", pkg}, acpArgs...)
-		}
-		if path != "" {
-			command, args := AgentLaunchCommand(path, launchArgs)
-			installed = &EngineInfo{
-				ID:          engineID,
-				Label:       label,
-				Kind:        "acp",
-				Available:   true,
-				Path:        path,
-				DefaultPath: path,
-				Command:     command,
-				Args:        args,
-				LaunchArgs:  append([]string(nil), launchArgs...),
-				DefaultArgs: append([]string(nil), launchArgs...),
-				Version:     detectEngineVersion(engineID, path),
-				InstallHint: builtinEngineInstallHint(engineID),
-				CanInstall:  false,
-			}
-		}
+	if removed {
+		s.pruneDisabledOnlyOverrides(engineID)
 	}
+	// Do not inject a synthetic half-populated EngineInfo here: EndEngineChange
+	// clears detectedAt so the subsequent DetectAll() performs real two-layer
+	// discovery and version probing for both Agent CLI and ACP adapter.
 	return EngineInstallResult{Output: strings.TrimSpace(output.String())}, nil
 }
 

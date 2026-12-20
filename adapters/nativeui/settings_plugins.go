@@ -24,21 +24,19 @@ type pluginSettingsState struct {
 	pluginSkillsErr    string
 	skillSearch          string
 	skillFilter          string // ""/"all" | "enabled" | "disabled"
-	expandedSkillPath    string
-	expandedSkillBody    string
-	expandedSkillErr     string
-	skillAvatars         map[string]ui.ImageSource
-	skillAvatarFailed    map[string]bool
-	pluginEquipPopover   string
+	expandedSkillPath  string
+	expandedSkillBody  string
+	expandedSkillErr   string
+	pluginEquipPopover string
 
 	// Skill create / edit modal.
 	skillModalOpen      bool
 	skillModalIsNew     bool
-	skillModalScope     string // "global" | "baozi" | "project" (legacy edit support)
+	skillModalScope     string // "global" | "companion" | "project" (legacy edit support)
 	skillModalOwner     string
 	skillModalOrigPath  string
-	skillModalAllBaozis bool
-	skillModalBaozis    map[string]bool
+	skillModalAllCompanions bool
+	skillModalCompanions    map[string]bool
 	skillModalName      string
 	skillModalDesc      string
 	skillModalBody      string
@@ -48,14 +46,14 @@ type pluginSettingsState struct {
 	skillImportModalOpen bool
 	skillImportKind      string // "zip" | "dir"
 	skillImportPath      string
-	skillImportAllBaozis bool
-	skillImportBaozis    map[string]bool
+	skillImportAllCompanions bool
+	skillImportCompanions    map[string]bool
 	skillImportErr       string
 
 	// Skill URL / Git import modal.
 	skillURLModalOpen bool
-	skillURLAllBaozis bool
-	skillURLBaozis    map[string]bool
+	skillURLAllCompanions bool
+	skillURLCompanions    map[string]bool
 	skillURLDraft     string
 	skillURLErr       string
 
@@ -100,11 +98,11 @@ func (a *App) refreshPluginSkills() {
 		s.pluginSkills = nil
 		return
 	}
-	slugs := make([]string, 0, len(a.bot.baozis))
-	for _, bz := range a.bot.baozis {
+	slugs := make([]string, 0, len(a.bot.companions))
+	for _, bz := range a.bot.companions {
 		slugs = append(slugs, bz.Spec.Slug)
 	}
-	set, err := a.deps.Skills.CodeResourcesAllBaozis("", slugs)
+	set, err := a.deps.Skills.CodeResourcesAllCompanions("", slugs)
 	if err != nil {
 		s.pluginSkillsErr = err.Error()
 		return
@@ -159,13 +157,13 @@ func settingsImportSkillArchive(a *App, c *ui.Context) {
 				}
 			}
 		}
-		if len(a.bot.baozis) > 1 {
+		if len(a.bot.companions) > 1 {
 			return func() {
 				s.skillImportModalOpen = true
 				s.skillImportKind = "zip"
 				s.skillImportPath = archivePath
-				s.skillImportAllBaozis = true
-				s.skillImportBaozis = nil
+				s.skillImportAllCompanions = true
+				s.skillImportCompanions = nil
 				s.skillImportErr = ""
 			}
 		}
@@ -177,7 +175,7 @@ func settingsImportSkillArchive(a *App, c *ui.Context) {
 			}
 			s.skillUpdatesChecked = false
 			a.refreshPluginSkills()
-			a.refreshAllBaoziSkillsInSessions()
+			a.refreshAllCompanionSkillsInSessions()
 			a.Notify("已导入技能 " + sk.Name)
 		}
 	})
@@ -199,13 +197,13 @@ func settingsImportSkillDir(a *App, c *ui.Context) {
 				}
 			}
 		}
-		if len(a.bot.baozis) > 1 {
+		if len(a.bot.companions) > 1 {
 			return func() {
 				s.skillImportModalOpen = true
 				s.skillImportKind = "dir"
 				s.skillImportPath = dirPath
-				s.skillImportAllBaozis = true
-				s.skillImportBaozis = nil
+				s.skillImportAllCompanions = true
+				s.skillImportCompanions = nil
 				s.skillImportErr = ""
 			}
 		}
@@ -217,29 +215,29 @@ func settingsImportSkillDir(a *App, c *ui.Context) {
 			}
 			s.skillUpdatesChecked = false
 			a.refreshPluginSkills()
-			a.refreshAllBaoziSkillsInSessions()
+			a.refreshAllCompanionSkillsInSessions()
 			a.Notify("已导入技能 " + sk.Name)
 		}
 	})
 }
 
-func (a *App) initDefaultBaoziSelection(m *map[string]bool) {
+func (a *App) initDefaultCompanionSelection(m *map[string]bool) {
 	if *m != nil {
 		return
 	}
-	sel := make(map[string]bool, len(a.bot.baozis))
-	if a.bot.activeBaozi != "" {
-		sel[a.bot.activeBaozi] = true
+	sel := make(map[string]bool, len(a.bot.companions))
+	if a.bot.activeCompanion != "" {
+		sel[a.bot.activeCompanion] = true
 	} else {
-		for _, bz := range a.bot.baozis {
+		for _, bz := range a.bot.companions {
 			sel[bz.Spec.Slug] = true
 		}
 	}
 	*m = sel
 }
 
-func (a *App) baoziDisplayName(slug string) string {
-	for _, bz := range a.bot.baozis {
+func (a *App) companionDisplayName(slug string) string {
+	for _, bz := range a.bot.companions {
 		if bz.Spec.Slug == slug {
 			return bz.DisplayName
 		}
@@ -247,35 +245,35 @@ func (a *App) baoziDisplayName(slug string) string {
 	return slug
 }
 
-func (a *App) baoziPluginEquipped(bz botBaoziEntry, itemKey string) bool {
+func (a *App) companionPluginEquipped(bz botCompanionEntry, itemKey string) bool {
 	return !slices.Contains(bz.Spec.DisabledSkills, itemKey)
 }
 
-func (a *App) baoziSkillEquipped(bz botBaoziEntry, sk resources.CodeSkill) bool {
-	if sk.Source == "baozi" && sk.OwnerBaozi != "" && bz.Spec.Slug != sk.OwnerBaozi {
+func (a *App) companionSkillEquipped(bz botCompanionEntry, sk resources.CodeSkill) bool {
+	if sk.Source == "companion" && sk.OwnerCompanion != "" && bz.Spec.Slug != sk.OwnerCompanion {
 		return false
 	}
 	return !slices.Contains(bz.Spec.DisabledSkills, sk.Name)
 }
 
-func (a *App) equippedBaoziCountForSkill(sk resources.CodeSkill) (equipped, total int) {
-	total = len(a.bot.baozis)
-	for _, bz := range a.bot.baozis {
-		if a.baoziSkillEquipped(bz, sk) {
+func (a *App) equippedCompanionCountForSkill(sk resources.CodeSkill) (equipped, total int) {
+	total = len(a.bot.companions)
+	for _, bz := range a.bot.companions {
+		if a.companionSkillEquipped(bz, sk) {
 			equipped++
 		}
 	}
 	return equipped, total
 }
 
-func (a *App) promoteLegacyBaoziSkillIfNeeded(sk resources.CodeSkill, selectedSlugs map[string]bool) bool {
-	if sk.Source != "baozi" || a.deps.Skills == nil {
+func (a *App) promoteLegacyCompanionSkillIfNeeded(sk resources.CodeSkill, selectedSlugs map[string]bool) bool {
+	if sk.Source != "companion" || a.deps.Skills == nil {
 		return true
 	}
 	// If only the original owner is selected (or none), no promotion needed unless expanding.
 	needsPromote := false
 	for slug, want := range selectedSlugs {
-		if want && slug != sk.OwnerBaozi {
+		if want && slug != sk.OwnerCompanion {
 			needsPromote = true
 			break
 		}
@@ -283,31 +281,31 @@ func (a *App) promoteLegacyBaoziSkillIfNeeded(sk resources.CodeSkill, selectedSl
 	if !needsPromote {
 		return true
 	}
-	if _, err := a.deps.Skills.PromoteBaoziSkillToGlobal(sk.Path); err != nil {
+	if _, err := a.deps.Skills.PromoteCompanionSkillToGlobal(sk.Path); err != nil {
 		a.settings.pluginSkillsErr = "切换技能范围失败：" + err.Error()
 		return false
 	}
 	return true
 }
 
-func (a *App) applySkillBaoziSelection(sk resources.CodeSkill, selectedSlugs map[string]bool) {
-	if !a.promoteLegacyBaoziSkillIfNeeded(sk, selectedSlugs) {
+func (a *App) applySkillCompanionSelection(sk resources.CodeSkill, selectedSlugs map[string]bool) {
+	if !a.promoteLegacyCompanionSkillIfNeeded(sk, selectedSlugs) {
 		return
 	}
-	a.applyPluginBaoziSelection(sk.Name, selectedSlugs)
+	a.applyPluginCompanionSelection(sk.Name, selectedSlugs)
 }
 
-func (a *App) applyPluginBaoziSelection(itemKey string, selectedSlugs map[string]bool) {
+func (a *App) applyPluginCompanionSelection(itemKey string, selectedSlugs map[string]bool) {
 	if strings.TrimSpace(itemKey) == "" {
 		return
 	}
 	changed := false
-	for _, bz := range a.bot.baozis {
+	for _, bz := range a.bot.companions {
 		if bz.PersonaPath == "" {
 			continue
 		}
 		want := selectedSlugs[bz.Spec.Slug]
-		was := a.baoziPluginEquipped(bz, itemKey)
+		was := a.companionPluginEquipped(bz, itemKey)
 		if want == was {
 			continue
 		}
@@ -319,7 +317,7 @@ func (a *App) applyPluginBaoziSelection(itemKey string, selectedSlugs map[string
 			slices.Sort(list)
 		}
 		updated.DisabledSkills = list
-		content, err := tangma.FormatBaoziPersona(updated)
+		content, err := tangma.FormatCompanionPersona(updated)
 		if err != nil {
 			a.settings.pluginSkillsErr = "保存技能装配失败：" + err.Error()
 			return
@@ -328,8 +326,8 @@ func (a *App) applyPluginBaoziSelection(itemKey string, selectedSlugs map[string
 			a.settings.pluginSkillsErr = "写入 persona.md 失败：" + err.Error()
 			return
 		}
-		a.updateBaoziEntry(updated)
-		a.refreshBaoziSkillsInSessions(bz.Spec.Slug)
+		a.updateCompanionEntry(updated)
+		a.refreshCompanionSkillsInSessions(bz.Spec.Slug)
 		changed = true
 	}
 	if changed {
@@ -339,9 +337,9 @@ func (a *App) applyPluginBaoziSelection(itemKey string, selectedSlugs map[string
 	}
 }
 
-func (a *App) renderBaoziSelectionChecklist(c *ui.Context, pal cds.Palette, selected map[string]bool, disabled bool) {
-	if len(a.bot.baozis) == 0 {
-		ui.Text(c, "暂无可用包子").FontSize(cds.TextMicro).TextColor(pal.TextMuted)
+func (a *App) renderCompanionSelectionChecklist(c *ui.Context, pal cds.Palette, selected map[string]bool, disabled bool) {
+	if len(a.bot.companions) == 0 {
+		ui.Text(c, "暂无可用伙伴").FontSize(cds.TextMicro).TextColor(pal.TextMuted)
 		return
 	}
 	ui.Scroll(c).
@@ -353,7 +351,7 @@ func (a *App) renderBaoziSelectionChecklist(c *ui.Context, pal cds.Palette, sele
 		Border(1, pal.Border).
 		Gap(2).
 		Children(func() {
-			for _, bz := range a.bot.baozis {
+			for _, bz := range a.bot.companions {
 				entry := bz
 				c.Key("sel-bz:" + entry.Spec.Slug)
 				checked := selected[entry.Spec.Slug]
@@ -366,7 +364,7 @@ func (a *App) renderBaoziSelectionChecklist(c *ui.Context, pal cds.Palette, sele
 					Justify(ui.SpaceBetween).
 					Gap(cds.Space2).
 					Disabled(disabled).
-					Label("装配包子 " + entry.DisplayName)
+					Label("装配伙伴 " + entry.DisplayName)
 				bg := ui.Transparent
 				if checked {
 					bg = pal.BrandSubtle
@@ -376,7 +374,7 @@ func (a *App) renderBaoziSelectionChecklist(c *ui.Context, pal cds.Palette, sele
 				cds.InteractiveCursor(row)
 				row.Background(bg).Children(func() {
 					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-						baoziAvatarSized(c, pal, entry.Spec.Avatar, entry.Spec.Slug, entry.DisplayName, 20)
+						companionAvatarSized(c, pal, entry.Spec.Avatar, entry.Spec.Slug, entry.DisplayName, 20)
 						ui.Text(c, entry.DisplayName).
 							FontSize(cds.TextCaption).
 							FontWeight(boolWeight(checked)).
@@ -395,10 +393,10 @@ func (a *App) renderBaoziSelectionChecklist(c *ui.Context, pal cds.Palette, sele
 }
 
 func (a *App) isSkillEffectivelyEnabled(sk resources.CodeSkill) bool {
-	if len(a.bot.baozis) == 0 {
+	if len(a.bot.companions) == 0 {
 		return true
 	}
-	equipped, _ := a.equippedBaoziCountForSkill(sk)
+	equipped, _ := a.equippedCompanionCountForSkill(sk)
 	return equipped > 0
 }
 
@@ -417,33 +415,33 @@ func skillSourceBadgeText(sk resources.CodeSkill) string {
 	}
 }
 
-func (a *App) renderPluginBaoziEquipPicker(c *ui.Context, pal cds.Palette, popoverKey string, itemKey string, skill *resources.CodeSkill) {
-	if len(a.bot.baozis) == 0 {
+func (a *App) renderPluginCompanionEquipPicker(c *ui.Context, pal cds.Palette, popoverKey string, itemKey string, skill *resources.CodeSkill) {
+	if len(a.bot.companions) == 0 {
 		return
 	}
 	s := &a.settings
 	equipped := 0
-	for _, bz := range a.bot.baozis {
+	for _, bz := range a.bot.companions {
 		if skill != nil {
-			if a.baoziSkillEquipped(bz, *skill) {
+			if a.companionSkillEquipped(bz, *skill) {
 				equipped++
 			}
-		} else if a.baoziPluginEquipped(bz, itemKey) {
+		} else if a.companionPluginEquipped(bz, itemKey) {
 			equipped++
 		}
 	}
-	total := len(a.bot.baozis)
+	total := len(a.bot.companions)
 	lbl := fmt.Sprintf("装配 %d/%d", equipped, total)
 	if equipped == total {
-		lbl = "全部包子"
+		lbl = "全部伙伴"
 	} else if equipped == 0 {
 		lbl = "未装配"
 	}
 	open := s.pluginEquipPopover == popoverKey
 	btn := ui.ButtonBase(c).
 		Height(cds.ButtonHeightXS).
-		Padding(0, 8).
-		Radius(cds.RadiusBtnXS).
+		Padding(0, 9).
+		Radius(cds.RadiusPill).
 		AlignItems(ui.Center).
 		Gap(4).
 		Shrink(0).
@@ -494,39 +492,39 @@ func (a *App) renderPluginBaoziEquipPicker(c *ui.Context, pal cds.Palette, popov
 			Border(1, pal.BorderStrong).
 			Shadow(0, 12, 32, 0, pal.ShadowLG).
 			Clip().
-			Label("选择装配包子")
+			Label("选择装配伙伴")
 
 		ui.Row(c).FillWidth().Padding(2, 4).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Text(c, "装配包子").FontSize(cds.TextMicro).FontWeight(600).TextColor(pal.TextMuted).SingleLine()
+			ui.Text(c, "装配伙伴").FontSize(cds.TextMicro).FontWeight(600).TextColor(pal.TextMuted).SingleLine()
 			ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
 				if cds.ButtonSized(c, pal, "全选", cds.ButtonGhost, cds.ButtonXS).Clicked() {
-					all := make(map[string]bool, len(a.bot.baozis))
-					for _, bz := range a.bot.baozis {
+					all := make(map[string]bool, len(a.bot.companions))
+					for _, bz := range a.bot.companions {
 						all[bz.Spec.Slug] = true
 					}
 					if skill != nil {
-						a.applySkillBaoziSelection(*skill, all)
+						a.applySkillCompanionSelection(*skill, all)
 					} else {
-						a.applyPluginBaoziSelection(itemKey, all)
+						a.applyPluginCompanionSelection(itemKey, all)
 					}
 				}
 				if cds.ButtonSized(c, pal, "清空", cds.ButtonGhost, cds.ButtonXS).Clicked() {
 					if skill != nil {
-						a.applySkillBaoziSelection(*skill, map[string]bool{})
+						a.applySkillCompanionSelection(*skill, map[string]bool{})
 					} else {
-						a.applyPluginBaoziSelection(itemKey, map[string]bool{})
+						a.applyPluginCompanionSelection(itemKey, map[string]bool{})
 					}
 				}
 			})
 		})
 		cds.Divider(c, pal)
 		ui.Scroll(c).FillWidth().MaxHeight(220).Gap(2).Children(func() {
-			for _, bz := range a.bot.baozis {
+			for _, bz := range a.bot.companions {
 				entry := bz
 				c.Key("equip:" + popoverKey + ":" + entry.Spec.Slug)
-				on := a.baoziPluginEquipped(entry, itemKey)
+				on := a.companionPluginEquipped(entry, itemKey)
 				if skill != nil {
-					on = a.baoziSkillEquipped(entry, *skill)
+					on = a.companionSkillEquipped(entry, *skill)
 				}
 				row := ui.ButtonBase(c).
 					FillWidth().
@@ -546,7 +544,7 @@ func (a *App) renderPluginBaoziEquipPicker(c *ui.Context, pal cds.Palette, popov
 				cds.InteractiveCursor(row)
 				row.Background(rbg).Children(func() {
 					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-						baoziAvatarSized(c, pal, entry.Spec.Avatar, entry.Spec.Slug, entry.DisplayName, 20)
+						companionAvatarSized(c, pal, entry.Spec.Avatar, entry.Spec.Slug, entry.DisplayName, 20)
 						ui.Text(c, entry.DisplayName).
 							FontSize(cds.TextCaption).
 							FontWeight(boolWeight(on)).
@@ -558,20 +556,20 @@ func (a *App) renderPluginBaoziEquipPicker(c *ui.Context, pal cds.Palette, popov
 					}
 				})
 				if row.Clicked() {
-					next := make(map[string]bool, len(a.bot.baozis))
-					for _, item := range a.bot.baozis {
+					next := make(map[string]bool, len(a.bot.companions))
+					for _, item := range a.bot.companions {
 						if item.Spec.Slug == entry.Spec.Slug {
 							next[item.Spec.Slug] = !on
 						} else if skill != nil {
-							next[item.Spec.Slug] = a.baoziSkillEquipped(item, *skill)
+							next[item.Spec.Slug] = a.companionSkillEquipped(item, *skill)
 						} else {
-							next[item.Spec.Slug] = a.baoziPluginEquipped(item, itemKey)
+							next[item.Spec.Slug] = a.companionPluginEquipped(item, itemKey)
 						}
 					}
 					if skill != nil {
-						a.applySkillBaoziSelection(*skill, next)
+						a.applySkillCompanionSelection(*skill, next)
 					} else {
-						a.applyPluginBaoziSelection(itemKey, next)
+						a.applyPluginCompanionSelection(itemKey, next)
 					}
 				}
 			}
@@ -580,68 +578,6 @@ func (a *App) renderPluginBaoziEquipPicker(c *ui.Context, pal cds.Palette, popov
 	if !popOpen {
 		s.pluginEquipPopover = ""
 	}
-}
-
-func (a *App) renderSkillLeadingTile(c *ui.Context, pal cds.Palette, owner string, active bool) {
-	s := &a.settings
-	owner = strings.TrimSpace(owner)
-	tileBg := pal.Surface0
-	tileFg := pal.TextMuted
-	if active {
-		tileBg = pal.BrandSubtle
-		tileFg = pal.Brand
-	}
-	if owner != "" {
-		if s.skillAvatars != nil {
-			if img, ok := s.skillAvatars[owner]; ok && img != nil {
-				ui.Box(c).
-					Size(32, 32).
-					Radius(cds.RadiusBtn).
-					Shrink(0).
-					Clip().
-					Background(pal.Surface1).
-					Border(1, pal.Border).
-					Children(func() {
-						ui.Image(c, img).Size(32, 32).Fit(ui.Cover)
-					})
-				return
-			}
-		}
-		jobKey := "skill-avatar:" + owner
-		if (s.skillAvatarFailed == nil || !s.skillAvatarFailed[owner]) && !s.busy[jobKey] && a.deps.DownloadBytes != nil {
-			dl := a.deps.DownloadBytes
-			avatarURL := "https://github.com/" + owner + ".png?size=64"
-			a.settingsJob(c, jobKey, func() func() {
-				data, err := dl(context.Background(), avatarURL)
-				var img ui.ImageSource
-				if err == nil && len(data) > 0 {
-					if bmp, decErr := ui.DecodeBitmap(data); decErr == nil {
-						img = bmp
-					}
-				}
-				return func() {
-					if img != nil {
-						if s.skillAvatars == nil {
-							s.skillAvatars = make(map[string]ui.ImageSource)
-						}
-						s.skillAvatars[owner] = img
-					} else {
-						if s.skillAvatarFailed == nil {
-							s.skillAvatarFailed = make(map[string]bool)
-						}
-						s.skillAvatarFailed[owner] = true
-					}
-				}
-			})
-		}
-		ui.Box(c).Size(32, 32).Radius(cds.RadiusBtn).Center().Shrink(0).Background(tileBg).Children(func() {
-			cds.IconView(c, "globe", cds.IconSizeMD, tileFg)
-		})
-		return
-	}
-	ui.Box(c).Size(32, 32).Radius(cds.RadiusBtn).Center().Shrink(0).Background(tileBg).Children(func() {
-		cds.IconView(c, "book-open", cds.IconSizeMD, tileFg)
-	})
 }
 
 func (a *App) checkAllSkillUpdatesAsync(c *ui.Context, silent bool) {
@@ -653,8 +589,8 @@ func (a *App) checkAllSkillUpdatesAsync(c *ui.Context, silent bool) {
 	if !silent {
 		s.skillUpdateErr = ""
 	}
-	slugs := make([]string, 0, len(a.bot.baozis))
-	for _, bz := range a.bot.baozis {
+	slugs := make([]string, 0, len(a.bot.companions))
+	for _, bz := range a.bot.companions {
 		slugs = append(slugs, bz.Spec.Slug)
 	}
 	skillsSvc := a.deps.Skills
@@ -721,7 +657,7 @@ func (a *App) applySkillUpdateAsync(c *ui.Context, skillPath, skillName string, 
 				delete(s.skillUpdates, skillPath)
 			}
 			a.refreshPluginSkills()
-			a.refreshAllBaoziSkillsInSessions()
+			a.refreshAllCompanionSkillsInSessions()
 			a.checkAllSkillUpdatesAsync(c, true)
 			a.Notify("已更新技能 " + sk.Name)
 		}
@@ -751,8 +687,8 @@ func (a *App) settingsPlugins(c *ui.Context, pal cds.Palette) {
 				s.skillModalScope = "global"
 				s.skillModalOwner = ""
 				s.skillModalOrigPath = ""
-				s.skillModalAllBaozis = true
-				s.skillModalBaozis = nil
+				s.skillModalAllCompanions = true
+				s.skillModalCompanions = nil
 				s.skillModalName = ""
 				s.skillModalDesc = ""
 				s.skillModalBody = ""
@@ -770,8 +706,8 @@ func (a *App) settingsPlugins(c *ui.Context, pal cds.Palette) {
 				m.Separator()
 				if m.Item("从 URL / Git 仓库安装…").Chosen() {
 					s.skillURLModalOpen = true
-					s.skillURLAllBaozis = true
-					s.skillURLBaozis = nil
+					s.skillURLAllCompanions = true
+					s.skillURLCompanions = nil
 					s.skillURLDraft = ""
 					s.skillURLErr = ""
 				}
@@ -821,7 +757,7 @@ func (a *App) renderSettingsSkillsTab(c *ui.Context, pal cds.Palette) {
 					FontSize(cds.TextHeading).
 					FontWeight(600).
 					TextColor(pal.TextPrimary)
-				cds.HelpTipButton(c, pal, "可通过「装配包子」随时调整每个技能对哪些包子生效；在单个包子右栏「技能」也可快速单独开关。")
+				cds.HelpTipButton(c, pal, "可通过「装配伙伴」随时调整每个技能对哪些伙伴生效；在单个伙伴右栏「技能」也可快速单独开关。")
 			})
 		})
 
@@ -877,251 +813,273 @@ func (a *App) renderSettingsSkillsTab(c *ui.Context, pal cds.Palette) {
 				filtered = append(filtered, sk)
 			}
 
-			cds.SettingsTableCard(c, pal, func() {
-				if len(filtered) == 0 {
+			if len(filtered) == 0 {
+				cds.SettingsTableCard(c, pal, func() {
 					settingsEmptyState(c, pal, "没有符合筛选条件的技能。", "", nil)
-					return
-				}
-				ui.Scroll(c).FillWidth().MaxHeight(360).Dividers(1, pal.Border).Children(func() {
-					for _, sk := range filtered {
-						skill := sk
-						enabled := a.isSkillEffectivelyEnabled(skill)
-						upd, hasUpd := s.skillUpdates[skill.Path]
-						updating := s.busy["skill-update:"+skill.Path]
-						expanded := s.expandedSkillPath == skill.Path
-						c.Key("installed-skill:" + skill.Path)
+				})
+				return
+			}
+			cds.SettingsTableCard(c, pal, func() {
+				for _, sk := range filtered {
+					skill := sk
+					enabled := a.isSkillEffectivelyEnabled(skill)
+					upd, hasUpd := s.skillUpdates[skill.Path]
+					updating := s.busy["skill-update:"+skill.Path]
+					expanded := s.expandedSkillPath == skill.Path
+					desc := strings.TrimSpace(skill.Description)
+					c.Key("installed-skill:" + skill.Path)
 
-						ui.Column(c).FillWidth().Padding(14, 0).Gap(cds.Space2).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space3).Children(func() {
-								ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(cds.Space3).Children(func() {
-									a.renderSkillLeadingTile(c, pal, skill.GitHubOwner, enabled)
-									ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-										ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(cds.Space2).Children(func() {
-											ui.Text(c, skill.Name).
-												FontSize(cds.TextFootnote).
-												FontWeight(600).
-												TextColor(pal.TextPrimary).
-												SingleLine()
-											ui.Text(c, "/"+skill.Name).
+					var metaParts []string
+					if skill.GitHubOwner != "" {
+						metaParts = append(metaParts, "@"+skill.GitHubOwner)
+					}
+					if srcBadge := skillSourceBadgeText(skill); srcBadge != "" {
+						metaParts = append(metaParts, srcBadge)
+					}
+					if skill.CommitSHA != "" && len(skill.CommitSHA) >= 7 {
+						metaParts = append(metaParts, skill.CommitSHA[:7])
+					}
+
+					ui.Column(c).FillWidth().Padding(9, 0).Gap(cds.Space2).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space3).Children(func() {
+							infoBtn := ui.ButtonBase(c).
+								Grow(1).
+								MinWidth(0).
+								Padding(2, 4).
+								Radius(cds.RadiusBtnSM).
+								Justify(ui.Start).
+								AlignItems(ui.Center).
+								Expanded(expanded).
+								Label("预览技能 " + skill.Name)
+							if desc != "" {
+								infoBtn.Tooltip(desc)
+							}
+							cds.InteractiveCursor(infoBtn)
+							if infoBtn.Hovered() {
+								infoBtn.Background(pal.SurfaceHover.Alpha(0.6))
+							}
+							infoBtn.Transition(cds.ColorTransition(c)).Children(func() {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+									ui.Row(c).FillWidth().AlignItems(ui.Center).Wrap().Gap(6).Children(func() {
+										nameCol := pal.TextMuted
+										if enabled {
+											nameCol = pal.TextPrimary
+										}
+										ui.Text(c, skill.Name).
+											Font(cds.FontSans).
+											FontSize(cds.TextFootnote).
+											FontWeight(cds.UIWeight(cds.WeightSemibold)).
+											TextColor(nameCol).
+											SingleLine()
+										if len(metaParts) > 0 {
+											ui.Text(c, strings.Join(metaParts, " · ")).
 												Font(cds.FontMono).
-												FontSize(cds.TextMicro).
-												TextColor(pal.Brand).
+												FontSize(cds.TextBadge).
+												TextColor(pal.TextMuted).
 												SingleLine()
-											if skill.GitHubOwner != "" {
-												ui.Text(c, "@"+skill.GitHubOwner).
-													FontSize(cds.TextMicro).
-													TextColor(pal.TextMuted).
-													SingleLine()
+										}
+										if skill.LocalModified || (hasUpd && upd.LocalModified) {
+											cds.Badge(c, pal, "已本地修改", cds.ToneWarning)
+										}
+										if skill.Source == "companion" {
+											ownerLabel := a.companionDisplayName(skill.OwnerCompanion)
+											if ownerLabel != "" {
+												cds.Badge(c, pal, "仅 "+ownerLabel, cds.ToneNeutral)
 											}
-											if srcBadge := skillSourceBadgeText(skill); srcBadge != "" {
-												cds.Badge(c, pal, srcBadge, cds.ToneNeutral)
-											}
-											if skill.CommitSHA != "" && len(skill.CommitSHA) >= 7 {
-												cds.Badge(c, pal, skill.CommitSHA[:7], cds.ToneNeutral)
-											}
-											if skill.LocalModified || (hasUpd && upd.LocalModified) {
-												cds.Badge(c, pal, "已本地修改", cds.ToneWarning)
-											}
-											if skill.Source == "baozi" {
-												ownerLabel := a.baoziDisplayName(skill.OwnerBaozi)
-												if ownerLabel != "" {
-													cds.Badge(c, pal, "仅 "+ownerLabel, cds.ToneNeutral)
-												}
-											} else if skill.Source == "project" {
-												cds.Badge(c, pal, "项目", cds.ToneNeutral)
-											}
-										})
-										if desc := strings.TrimSpace(skill.Description); desc != "" {
-											ui.Text(c, desc).
-												FontSize(cds.TextCaption).
-												LineHeight(1.42).
-												TextColor(pal.TextSecondary).
-												MaxLines(2).
-												Ellipsis("…")
+										} else if skill.Source == "project" {
+											cds.Badge(c, pal, "项目", cds.ToneNeutral)
 										}
 									})
-								})
-
-								ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
-									if hasUpd && upd.HasUpdate {
-										updLbl := "有更新"
-										if updating {
-											updLbl = "更新中…"
+									if desc != "" {
+										descCol := pal.TextMuted
+										if enabled {
+											descCol = pal.TextSecondary
 										}
-										if cds.LabeledIconButton(c, pal, "download", updLbl, cds.ButtonPrimary, cds.ButtonXS).
-											Label("更新技能 " + skill.Name).
-											Disabled(updating).
-											Clicked() {
-											if upd.LocalModified || skill.LocalModified {
-												s.skillConfirmUpdatePath = skill.Path
-												s.skillConfirmUpdateName = skill.Name
-											} else {
-												a.applySkillUpdateAsync(c, skill.Path, skill.Name, false)
-											}
-										}
+										ui.Text(c, desc).
+											Font(cds.FontSans).
+											FontSize(cds.TextMicro).
+											TextColor(descCol).
+											SingleLine().
+											Ellipsis("…")
 									}
-									a.renderPluginBaoziEquipPicker(c, pal, "skill:"+skill.Path, skill.Name, &skill)
-									if ui.Switch(c, &enabled).Label("启用技能 " + skill.Name).Changed() {
-										a.toggleEffectiveSkill(skill, !enabled)
-									}
-									previewLbl := "预览"
-									if expanded {
-										previewLbl = "收起"
-									}
-									if cds.ButtonSized(c, pal, previewLbl, cds.ButtonSecondary, cds.ButtonXS).Clicked() {
-										if expanded {
-											s.expandedSkillPath = ""
-											s.expandedSkillBody = ""
-											s.expandedSkillErr = ""
-										} else {
-											s.expandedSkillPath = skill.Path
-											doc, err := resources.ReadSkillDocument(skill.Path)
-											if err != nil {
-												s.expandedSkillBody = ""
-												s.expandedSkillErr = err.Error()
-											} else {
-												s.expandedSkillBody = doc.Body
-												s.expandedSkillErr = ""
-											}
-										}
-									}
-									settingsMoreMenuButton(c, pal, "操作 "+skill.Name, func(m *ui.Menu) {
-										if m.Item("编辑技能").Chosen() {
-											doc, err := resources.ReadSkillDocument(skill.Path)
-											if err != nil {
-												s.pluginSkillsErr = "读取 SKILL.md 失败：" + err.Error()
-											} else {
-												s.skillModalOpen = true
-												s.skillModalIsNew = false
-												s.skillModalOrigPath = skill.Path
-												s.skillModalScope = skill.Source
-												s.skillModalOwner = skill.OwnerBaozi
-												equippedCount, totalCount := a.equippedBaoziCountForSkill(skill)
-												s.skillModalAllBaozis = totalCount > 0 && equippedCount == totalCount
-												s.skillModalBaozis = make(map[string]bool, len(a.bot.baozis))
-												for _, bz := range a.bot.baozis {
-													s.skillModalBaozis[bz.Spec.Slug] = a.baoziSkillEquipped(bz, skill)
-												}
-												s.skillModalName = doc.Name
-												s.skillModalDesc = doc.Description
-												s.skillModalBody = doc.Body
-												s.skillModalErr = ""
-											}
-										}
-										if skill.SourceType != "" && skill.SourceType != "manual" {
-											if m.Item("检查更新").Disabled(s.busy["skill-check-updates"]).Chosen() {
-												st := a.deps.Skills.CheckSkillUpdate(context.Background(), skill.Path, a.deps.DownloadBytes)
-												if s.skillUpdates == nil {
-													s.skillUpdates = make(map[string]resources.SkillUpdateStatus)
-												}
-												s.skillUpdates[skill.Path] = st
-												if st.Error != "" {
-													s.skillUpdateErr = fmt.Sprintf("检查「%s」更新失败：%s", skill.Name, st.Error)
-												} else if st.HasUpdate {
-													a.Notify("技能「" + skill.Name + "」有可用更新")
-												} else {
-													a.Notify("技能「" + skill.Name + "」已是最新版本")
-												}
-											}
-										}
-										if a.deps.ShowInFolder != nil && skill.Dir != "" {
-											if m.Item("打开目录").Chosen() {
-												_ = a.deps.ShowInFolder(skill.Dir)
-											}
-										}
-										if m.Item("复制路径").Chosen() {
-											c.WriteClipboard(skill.Path)
-											a.Notify("已复制技能路径")
-										}
-										m.Separator()
-										if m.Item("删除技能").Chosen() {
-											s.skillConfirmDeletePath = skill.Path
-											s.skillConfirmDeleteName = skill.Name
-										}
-									})
 								})
 							})
-
-							if expanded {
-								ui.Column(c).FillWidth().Padding(cds.Space3).Radius(cds.RadiusPanel).Background(pal.Surface0).Border(1, pal.Border).Gap(cds.Space2).Children(func() {
-									ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space2).Children(func() {
-										ui.Text(c, skill.Path).Font(cds.FontMono).FontSize(cds.TextMicro).TextColor(pal.TextMuted).Grow(1).MinWidth(0).SingleLine()
-										if cds.ButtonSized(c, pal, "复制路径", cds.ButtonGhost, cds.ButtonXS).Clicked() {
-											c.WriteClipboard(skill.Path)
-											a.Notify("已复制技能路径")
-										}
-									})
-									if s.expandedSkillErr != "" {
-										ui.Text(c, "读取正文失败："+s.expandedSkillErr).FontSize(cds.TextMicro).TextColor(pal.Danger)
+							if infoBtn.Clicked() {
+								if expanded {
+									s.expandedSkillPath = ""
+									s.expandedSkillBody = ""
+									s.expandedSkillErr = ""
+								} else {
+									s.expandedSkillPath = skill.Path
+									doc, err := resources.ReadSkillDocument(skill.Path)
+									if err != nil {
+										s.expandedSkillBody = ""
+										s.expandedSkillErr = err.Error()
 									} else {
-										ui.Scroll(c).FillWidth().MaxHeight(160).Children(func() {
-											bodyText := strings.TrimSpace(s.expandedSkillBody)
-											if bodyText == "" {
-												bodyText = "正文为空"
+										s.expandedSkillBody = doc.Body
+										s.expandedSkillErr = ""
+									}
+								}
+							}
+
+							ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(cds.Space2).Children(func() {
+								if hasUpd && upd.HasUpdate {
+									updLbl := "有更新"
+									if updating {
+										updLbl = "更新中…"
+									}
+									if cds.LabeledIconButton(c, pal, "download", updLbl, cds.ButtonPrimary, cds.ButtonXS).
+										Label("更新技能 " + skill.Name).
+										Disabled(updating).
+										Clicked() {
+										if upd.LocalModified || skill.LocalModified {
+											s.skillConfirmUpdatePath = skill.Path
+											s.skillConfirmUpdateName = skill.Name
+										} else {
+											a.applySkillUpdateAsync(c, skill.Path, skill.Name, false)
+										}
+									}
+								}
+								a.renderPluginCompanionEquipPicker(c, pal, "skill:"+skill.Path, skill.Name, &skill)
+								if ui.Switch(c, &enabled).Label("启用技能 " + skill.Name).Changed() {
+									a.toggleEffectiveSkill(skill, !enabled)
+								}
+								settingsMoreMenuButton(c, pal, "操作 "+skill.Name, func(m *ui.Menu) {
+									if m.Item("编辑技能").Chosen() {
+										doc, err := resources.ReadSkillDocument(skill.Path)
+										if err != nil {
+											s.pluginSkillsErr = "读取 SKILL.md 失败：" + err.Error()
+										} else {
+											s.skillModalOpen = true
+											s.skillModalIsNew = false
+											s.skillModalOrigPath = skill.Path
+											s.skillModalScope = skill.Source
+											s.skillModalOwner = skill.OwnerCompanion
+											equippedCount, totalCount := a.equippedCompanionCountForSkill(skill)
+											s.skillModalAllCompanions = totalCount > 0 && equippedCount == totalCount
+											s.skillModalCompanions = make(map[string]bool, len(a.bot.companions))
+											for _, bz := range a.bot.companions {
+												s.skillModalCompanions[bz.Spec.Slug] = a.companionSkillEquipped(bz, skill)
 											}
-											ui.Text(c, bodyText).Font(cds.FontMono).FontSize(cds.TextMicro).LineHeight(1.45).TextColor(pal.TextSecondary).Selectable()
-										})
+											s.skillModalName = doc.Name
+											s.skillModalDesc = doc.Description
+											s.skillModalBody = doc.Body
+											s.skillModalErr = ""
+										}
+									}
+									if skill.SourceType != "" && skill.SourceType != "manual" {
+										if m.Item("检查更新").Disabled(s.busy["skill-check-updates"]).Chosen() {
+											st := a.deps.Skills.CheckSkillUpdate(context.Background(), skill.Path, a.deps.DownloadBytes)
+											if s.skillUpdates == nil {
+												s.skillUpdates = make(map[string]resources.SkillUpdateStatus)
+											}
+											s.skillUpdates[skill.Path] = st
+											if st.Error != "" {
+												s.skillUpdateErr = fmt.Sprintf("检查「%s」更新失败：%s", skill.Name, st.Error)
+											} else if st.HasUpdate {
+												a.Notify("技能「" + skill.Name + "」有可用更新")
+											} else {
+												a.Notify("技能「" + skill.Name + "」已是最新版本")
+											}
+										}
+									}
+									if a.deps.ShowInFolder != nil && skill.Dir != "" {
+										if m.Item("打开目录").Chosen() {
+											_ = a.deps.ShowInFolder(skill.Dir)
+										}
+									}
+									if m.Item("复制路径").Chosen() {
+										c.WriteClipboard(skill.Path)
+										a.Notify("已复制技能路径")
+									}
+									m.Separator()
+									if m.Item("删除技能").Chosen() {
+										s.skillConfirmDeletePath = skill.Path
+										s.skillConfirmDeleteName = skill.Name
 									}
 								})
-							}
+							})
+						})
 
-							if s.skillConfirmDeletePath == skill.Path {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(cds.Space2, cds.Space3).Radius(cds.RadiusBtn).Background(pal.DangerSubtle).Gap(cds.Space2).Children(func() {
-									ui.Text(c, "确认永久删除技能「"+skill.Name+"」目录？").
-										FontSize(cds.TextCaption).
-										TextColor(pal.Danger).
-										Grow(1).
-										MinWidth(0)
-									ui.Row(c).Shrink(0).Gap(cds.Space1).Children(func() {
-										if settingsButton(c, pal, "取消", cds.ButtonGhost, false) {
+						if expanded {
+							ui.Column(c).FillWidth().Padding(10, 12).Radius(cds.RadiusPanel).Background(pal.Surface0).Border(1, pal.Border).Gap(cds.Space2).Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(cds.Space2).Children(func() {
+									ui.Text(c, skill.Path).Font(cds.FontMono).FontSize(cds.TextMicro).TextColor(pal.TextMuted).Grow(1).MinWidth(0).SingleLine()
+									if cds.ButtonSized(c, pal, "复制路径", cds.ButtonGhost, cds.ButtonXS).Clicked() {
+										c.WriteClipboard(skill.Path)
+										a.Notify("已复制技能路径")
+									}
+								})
+								if s.expandedSkillErr != "" {
+									ui.Text(c, "读取正文失败："+s.expandedSkillErr).FontSize(cds.TextMicro).TextColor(pal.Danger)
+								} else {
+									ui.Scroll(c).FillWidth().MaxHeight(200).Children(func() {
+										bodyText := strings.TrimSpace(s.expandedSkillBody)
+										if bodyText == "" {
+											bodyText = "正文为空"
+										}
+										ui.Text(c, bodyText).Font(cds.FontMono).FontSize(cds.TextMicro).LineHeight(1.5).TextColor(pal.TextSecondary).Selectable()
+									})
+								}
+							})
+						}
+
+						if s.skillConfirmDeletePath == skill.Path {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(cds.Space2, cds.Space3).Radius(cds.RadiusBtn).Background(pal.DangerSubtle).Gap(cds.Space2).Children(func() {
+								ui.Text(c, "确认永久删除技能「"+skill.Name+"」目录？").
+									FontSize(cds.TextCaption).
+									TextColor(pal.Danger).
+									Grow(1).
+									MinWidth(0)
+								ui.Row(c).Shrink(0).Gap(cds.Space1).Children(func() {
+									if settingsButton(c, pal, "取消", cds.ButtonGhost, false) {
+										s.skillConfirmDeletePath = ""
+										s.skillConfirmDeleteName = ""
+									}
+									if settingsButton(c, pal, "确认删除", cds.ButtonDanger, false) {
+										if err := a.deps.Skills.DeleteSkill(skill.Path); err != nil {
+											s.pluginSkillsErr = "删除失败：" + err.Error()
+										} else {
 											s.skillConfirmDeletePath = ""
 											s.skillConfirmDeleteName = ""
-										}
-										if settingsButton(c, pal, "确认删除", cds.ButtonDanger, false) {
-											if err := a.deps.Skills.DeleteSkill(skill.Path); err != nil {
-												s.pluginSkillsErr = "删除失败：" + err.Error()
-											} else {
-												s.skillConfirmDeletePath = ""
-												s.skillConfirmDeleteName = ""
-												if s.expandedSkillPath == skill.Path {
-													s.expandedSkillPath = ""
-													s.expandedSkillBody = ""
-												}
-												a.refreshPluginSkills()
-												a.refreshAllBaoziSkillsInSessions()
-												a.Notify("已删除技能 " + skill.Name)
+											if s.expandedSkillPath == skill.Path {
+												s.expandedSkillPath = ""
+												s.expandedSkillBody = ""
 											}
+											a.refreshPluginSkills()
+											a.refreshAllCompanionSkillsInSessions()
+											a.Notify("已删除技能 " + skill.Name)
 										}
-									})
+									}
 								})
-							}
-						})
-					}
-				})
+							})
+						}
+					})
+				}
 			})
 		}
 	})
 }
 
 func (a *App) toggleEffectiveSkill(sk resources.CodeSkill, disable bool) {
-	if len(a.bot.baozis) == 0 {
+	if len(a.bot.companions) == 0 {
 		a.refreshPluginSkills()
-		a.refreshAllBaoziSkillsInSessions()
+		a.refreshAllCompanionSkillsInSessions()
 		return
 	}
 	if disable {
-		a.applySkillBaoziSelection(sk, map[string]bool{})
+		a.applySkillCompanionSelection(sk, map[string]bool{})
 		return
 	}
-	sel := make(map[string]bool, len(a.bot.baozis))
-	if sk.Source == "baozi" && sk.OwnerBaozi != "" {
-		sel[sk.OwnerBaozi] = true
+	sel := make(map[string]bool, len(a.bot.companions))
+	if sk.Source == "companion" && sk.OwnerCompanion != "" {
+		sel[sk.OwnerCompanion] = true
 	} else {
-		for _, bz := range a.bot.baozis {
+		for _, bz := range a.bot.companions {
 			sel[bz.Spec.Slug] = true
 		}
 	}
-	a.applySkillBaoziSelection(sk, sel)
+	a.applySkillCompanionSelection(sk, sel)
 }
 
 func (a *App) renderSkillEditModal(c *ui.Context, pal cds.Palette) {
@@ -1136,21 +1094,21 @@ func (a *App) renderSkillEditModal(c *ui.Context, pal cds.Palette) {
 	open := s.skillModalOpen
 	cds.ModalShellSized(c, pal, &open, title, 600, 620, func() {
 		ui.Column(c).FillWidth().Gap(cds.Space3).Children(func() {
-			if len(a.bot.baozis) > 0 {
+			if len(a.bot.companions) > 0 {
 				ui.Column(c).FillWidth().Gap(cds.Space2).Children(func() {
-					ui.Text(c, "装配包子").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, "装配伙伴").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
 					cds.SegmentedTrack(c, pal, func() {
-						if cds.SegmentedOption(c, pal, "全部包子", s.skillModalAllBaozis, false).Clicked() {
-							s.skillModalAllBaozis = true
+						if cds.SegmentedOption(c, pal, "全部伙伴", s.skillModalAllCompanions, false).Clicked() {
+							s.skillModalAllCompanions = true
 						}
-						if cds.SegmentedOption(c, pal, "指定包子", !s.skillModalAllBaozis, false).Clicked() {
-							s.skillModalAllBaozis = false
-							a.initDefaultBaoziSelection(&s.skillModalBaozis)
+						if cds.SegmentedOption(c, pal, "指定伙伴", !s.skillModalAllCompanions, false).Clicked() {
+							s.skillModalAllCompanions = false
+							a.initDefaultCompanionSelection(&s.skillModalCompanions)
 						}
 					})
-					if !s.skillModalAllBaozis {
-						a.initDefaultBaoziSelection(&s.skillModalBaozis)
-						a.renderBaoziSelectionChecklist(c, pal, s.skillModalBaozis, false)
+					if !s.skillModalAllCompanions {
+						a.initDefaultCompanionSelection(&s.skillModalCompanions)
+						a.renderCompanionSelectionChecklist(c, pal, s.skillModalCompanions, false)
 					}
 				})
 			}
@@ -1198,26 +1156,26 @@ func (a *App) renderSkillEditModal(c *ui.Context, pal cds.Palette) {
 				if pluginLabeledAction(c, pal, "save", "保存技能", cds.ButtonPrimary, a.deps.Skills == nil) {
 					scope := s.skillModalScope
 					target := ""
-					if !s.skillModalIsNew && scope == "baozi" {
+					if !s.skillModalIsNew && scope == "companion" {
 						target = s.skillModalOwner
 						if target == "" {
-							target = a.bot.activeBaozi
+							target = a.bot.activeCompanion
 						}
 					} else if scope != "project" {
 						scope = "global"
 					}
-					selectedSlugs := make(map[string]bool, len(a.bot.baozis))
-					if s.skillModalAllBaozis {
-						for _, bz := range a.bot.baozis {
+					selectedSlugs := make(map[string]bool, len(a.bot.companions))
+					if s.skillModalAllCompanions {
+						for _, bz := range a.bot.companions {
 							selectedSlugs[bz.Spec.Slug] = true
 						}
 					} else {
-						for _, bz := range a.bot.baozis {
-							selectedSlugs[bz.Spec.Slug] = s.skillModalBaozis[bz.Spec.Slug]
+						for _, bz := range a.bot.companions {
+							selectedSlugs[bz.Spec.Slug] = s.skillModalCompanions[bz.Spec.Slug]
 						}
 					}
-					if !s.skillModalIsNew && scope == "baozi" && s.skillModalOrigPath != "" {
-						expand := s.skillModalAllBaozis
+					if !s.skillModalIsNew && scope == "companion" && s.skillModalOrigPath != "" {
+						expand := s.skillModalAllCompanions
 						if !expand {
 							for slug, want := range selectedSlugs {
 								if want && slug != s.skillModalOwner {
@@ -1227,7 +1185,7 @@ func (a *App) renderSkillEditModal(c *ui.Context, pal cds.Palette) {
 							}
 						}
 						if expand {
-							promoted, err := a.deps.Skills.PromoteBaoziSkillToGlobal(s.skillModalOrigPath)
+							promoted, err := a.deps.Skills.PromoteCompanionSkillToGlobal(s.skillModalOrigPath)
 							if err != nil {
 								s.skillModalErr = err.Error()
 								return
@@ -1244,14 +1202,14 @@ func (a *App) renderSkillEditModal(c *ui.Context, pal cds.Palette) {
 						s.skillModalErr = err.Error()
 						return
 					}
-					if len(a.bot.baozis) > 0 {
-						a.applyPluginBaoziSelection(sk.Name, selectedSlugs)
+					if len(a.bot.companions) > 0 {
+						a.applyPluginCompanionSelection(sk.Name, selectedSlugs)
 					}
 					s.skillModalOpen = false
 					s.skillModalErr = ""
 					s.skillModalOrigPath = ""
 					a.refreshPluginSkills()
-					a.refreshAllBaoziSkillsInSessions()
+					a.refreshAllCompanionSkillsInSessions()
 					a.Notify("已保存技能 " + sk.Name)
 				}
 			})
@@ -1282,21 +1240,21 @@ func (a *App) renderSkillLocalImportModal(c *ui.Context, pal cds.Palette) {
 				MaxLines(2).
 				Ellipsis("…")
 
-			if len(a.bot.baozis) > 0 {
+			if len(a.bot.companions) > 0 {
 				ui.Column(c).FillWidth().Gap(cds.Space2).Children(func() {
-					ui.Text(c, "装配包子").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, "装配伙伴").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
 					cds.SegmentedTrack(c, pal, func() {
-						if cds.SegmentedOption(c, pal, "全部包子", s.skillImportAllBaozis, busy).Clicked() {
-							s.skillImportAllBaozis = true
+						if cds.SegmentedOption(c, pal, "全部伙伴", s.skillImportAllCompanions, busy).Clicked() {
+							s.skillImportAllCompanions = true
 						}
-						if cds.SegmentedOption(c, pal, "指定包子", !s.skillImportAllBaozis, busy).Clicked() {
-							s.skillImportAllBaozis = false
-							a.initDefaultBaoziSelection(&s.skillImportBaozis)
+						if cds.SegmentedOption(c, pal, "指定伙伴", !s.skillImportAllCompanions, busy).Clicked() {
+							s.skillImportAllCompanions = false
+							a.initDefaultCompanionSelection(&s.skillImportCompanions)
 						}
 					})
-					if !s.skillImportAllBaozis {
-						a.initDefaultBaoziSelection(&s.skillImportBaozis)
-						a.renderBaoziSelectionChecklist(c, pal, s.skillImportBaozis, busy)
+					if !s.skillImportAllCompanions {
+						a.initDefaultCompanionSelection(&s.skillImportCompanions)
+						a.renderCompanionSelectionChecklist(c, pal, s.skillImportCompanions, busy)
 					}
 				})
 			}
@@ -1317,10 +1275,10 @@ func (a *App) renderSkillLocalImportModal(c *ui.Context, pal cds.Palette) {
 				if pluginLabeledAction(c, pal, "upload", lbl, cds.ButtonPrimary, busy || a.deps.Skills == nil) {
 					kind := s.skillImportKind
 					importPath := s.skillImportPath
-					allBaozis := s.skillImportAllBaozis
-					selectedBaozis := make(map[string]bool, len(s.skillImportBaozis))
-					for k, v := range s.skillImportBaozis {
-						selectedBaozis[k] = v
+					allCompanions := s.skillImportAllCompanions
+					selectedCompanions := make(map[string]bool, len(s.skillImportCompanions))
+					for k, v := range s.skillImportCompanions {
+						selectedCompanions[k] = v
 					}
 					skillsSvc := a.deps.Skills
 					s.skillImportErr = ""
@@ -1337,15 +1295,15 @@ func (a *App) renderSkillLocalImportModal(c *ui.Context, pal cds.Palette) {
 								s.skillImportErr = err.Error()
 								return
 							}
-							if !allBaozis {
-								a.applyPluginBaoziSelection(sk.Name, selectedBaozis)
+							if !allCompanions {
+								a.applyPluginCompanionSelection(sk.Name, selectedCompanions)
 							}
 							s.skillImportModalOpen = false
 							s.skillImportErr = ""
 							s.skillImportPath = ""
 							s.skillUpdatesChecked = false
 							a.refreshPluginSkills()
-							a.refreshAllBaoziSkillsInSessions()
+							a.refreshAllCompanionSkillsInSessions()
 							a.Notify("已导入技能 " + sk.Name)
 						}
 					})
@@ -1367,21 +1325,21 @@ func (a *App) renderSkillURLModal(c *ui.Context, pal cds.Palette) {
 	busy := s.busy["skill-url-import"]
 	cds.ModalShellSized(c, pal, &open, "从 URL / Git 仓库安装技能", 540, 420, func() {
 		ui.Column(c).FillWidth().Gap(cds.Space3).Children(func() {
-			if len(a.bot.baozis) > 0 {
+			if len(a.bot.companions) > 0 {
 				ui.Column(c).FillWidth().Gap(cds.Space2).Children(func() {
-					ui.Text(c, "装配包子").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, "装配伙伴").FontSize(cds.TextCaption).FontWeight(600).TextColor(pal.TextPrimary)
 					cds.SegmentedTrack(c, pal, func() {
-						if cds.SegmentedOption(c, pal, "全部包子", s.skillURLAllBaozis, busy).Clicked() {
-							s.skillURLAllBaozis = true
+						if cds.SegmentedOption(c, pal, "全部伙伴", s.skillURLAllCompanions, busy).Clicked() {
+							s.skillURLAllCompanions = true
 						}
-						if cds.SegmentedOption(c, pal, "指定包子", !s.skillURLAllBaozis, busy).Clicked() {
-							s.skillURLAllBaozis = false
-							a.initDefaultBaoziSelection(&s.skillURLBaozis)
+						if cds.SegmentedOption(c, pal, "指定伙伴", !s.skillURLAllCompanions, busy).Clicked() {
+							s.skillURLAllCompanions = false
+							a.initDefaultCompanionSelection(&s.skillURLCompanions)
 						}
 					})
-					if !s.skillURLAllBaozis {
-						a.initDefaultBaoziSelection(&s.skillURLBaozis)
-						a.renderBaoziSelectionChecklist(c, pal, s.skillURLBaozis, busy)
+					if !s.skillURLAllCompanions {
+						a.initDefaultCompanionSelection(&s.skillURLCompanions)
+						a.renderCompanionSelectionChecklist(c, pal, s.skillURLCompanions, busy)
 					}
 				})
 			}
@@ -1409,10 +1367,10 @@ func (a *App) renderSkillURLModal(c *ui.Context, pal cds.Palette) {
 				}
 				if pluginLabeledAction(c, pal, "download", lbl, cds.ButtonPrimary, busy || a.deps.Skills == nil) {
 					rawURL := strings.TrimSpace(s.skillURLDraft)
-					allBaozis := s.skillURLAllBaozis
-					selectedBaozis := make(map[string]bool, len(s.skillURLBaozis))
-					for k, v := range s.skillURLBaozis {
-						selectedBaozis[k] = v
+					allCompanions := s.skillURLAllCompanions
+					selectedCompanions := make(map[string]bool, len(s.skillURLCompanions))
+					for k, v := range s.skillURLCompanions {
+						selectedCompanions[k] = v
 					}
 					skillsSvc := a.deps.Skills
 					dl := a.deps.DownloadBytes
@@ -1424,15 +1382,15 @@ func (a *App) renderSkillURLModal(c *ui.Context, pal cds.Palette) {
 								s.skillURLErr = err.Error()
 								return
 							}
-							if !allBaozis {
-								a.applyPluginBaoziSelection(sk.Name, selectedBaozis)
+							if !allCompanions {
+								a.applyPluginCompanionSelection(sk.Name, selectedCompanions)
 							}
 							s.skillURLModalOpen = false
 							s.skillURLErr = ""
 							s.skillURLDraft = ""
 							s.skillUpdatesChecked = false
 							a.refreshPluginSkills()
-							a.refreshAllBaoziSkillsInSessions()
+							a.refreshAllCompanionSkillsInSessions()
 							a.Notify("已安装远程技能 " + sk.Name)
 						}
 					})

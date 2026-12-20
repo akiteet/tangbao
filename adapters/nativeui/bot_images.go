@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	maxBotImageBytes        = 12 << 20
-	maxBotImageCacheEntries = 48
+	maxBotImageBytes         = 12 << 20
+	maxBotImageCacheEntries  = 48
+	botImageNegativeCacheTTL = 30 * time.Second
 )
 
 type botCachedImage struct {
@@ -28,6 +29,7 @@ type botCachedImage struct {
 	localPath string
 	rawBytes  []byte
 	err       error
+	expiresAt time.Time
 }
 
 type botImageCacheEntry struct {
@@ -40,6 +42,7 @@ type botImageCache struct {
 	cap     int
 	order   *list.List
 	entries map[string]*list.Element
+	now     func() time.Time
 }
 
 func newBotImageCache(capacity int) *botImageCache {
@@ -50,15 +53,29 @@ func newBotImageCache(capacity int) *botImageCache {
 		cap:     capacity,
 		order:   list.New(),
 		entries: make(map[string]*list.Element, capacity),
+		now:     time.Now,
 	}
+}
+
+func (c *botImageCache) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *botImageCache) get(key string) (botCachedImage, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.entries[key]; ok {
+		entry := el.Value.(*botImageCacheEntry)
+		if !entry.val.expiresAt.IsZero() && !c.currentTime().Before(entry.val.expiresAt) {
+			c.order.Remove(el)
+			delete(c.entries, key)
+			return botCachedImage{}, false
+		}
 		c.order.MoveToFront(el)
-		return el.Value.(*botImageCacheEntry).val, true
+		return entry.val, true
 	}
 	return botCachedImage{}, false
 }
@@ -82,6 +99,53 @@ func (c *botImageCache) put(key string, val botCachedImage) botCachedImage {
 		delete(c.entries, oldest.Value.(*botImageCacheEntry).key)
 	}
 	return val
+}
+
+func (c *botImageCache) delete(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.entries[key]; ok {
+		c.order.Remove(el)
+		delete(c.entries, key)
+	}
+}
+
+func isRemoteImageURL(rawURL string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+func remoteImageHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err == nil {
+		if host := strings.TrimSpace(u.Hostname()); host != "" {
+			return host
+		}
+	}
+	return "未知来源"
+}
+
+func (a *App) isRemoteImageApproved(rawURL string) bool {
+	key := strings.TrimSpace(rawURL)
+	if key == "" {
+		return false
+	}
+	a.bot.approvedImagesMu.RLock()
+	defer a.bot.approvedImagesMu.RUnlock()
+	return a.bot.approvedRemoteImages[key]
+}
+
+func (a *App) approveRemoteImage(rawURL string) {
+	key := strings.TrimSpace(rawURL)
+	if key == "" {
+		return
+	}
+	a.bot.approvedImagesMu.Lock()
+	if a.bot.approvedRemoteImages == nil {
+		a.bot.approvedRemoteImages = make(map[string]bool)
+	}
+	a.bot.approvedRemoteImages[key] = true
+	a.bot.approvedImagesMu.Unlock()
 }
 
 func decodeBotImageBytes(data []byte, nameHint string) (ui.ImageSource, error) {
@@ -138,41 +202,154 @@ func decodeBotDataImage(rawURL string) (ui.ImageSource, []byte, error) {
 	return src, data, err
 }
 
-func (a *App) resolveBotLocalImagePath(rawURL string) string {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return ""
+func isUNCOrDevicePath(p string) bool {
+	if p == "" {
+		return false
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
-		if u, err := url.Parse(trimmed); err == nil {
-			p := filepath.FromSlash(u.Path)
-			// Windows file:///C:/... leaves a leading slash before drive letter.
-			if len(p) >= 3 && (p[0] == '\\' || p[0] == '/') && p[2] == ':' {
-				p = p[1:]
-			}
-			trimmed = p
-		} else {
-			trimmed = strings.TrimPrefix(trimmed, "file://")
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) || strings.HasPrefix(p, `/\`) || strings.HasPrefix(p, `\/`) {
+		return true
+	}
+	if vol := filepath.VolumeName(p); vol != "" {
+		if strings.HasPrefix(vol, `\\`) || strings.HasPrefix(vol, `//`) || len(vol) != 2 || vol[1] != ':' {
+			return true
 		}
 	}
-	cand := filepath.FromSlash(trimmed)
-	if filepath.IsAbs(cand) {
-		return filepath.Clean(cand)
+	return false
+}
+
+func isPathWithinDir(target, dir string) bool {
+	rel, err := filepath.Rel(dir, target)
+	if err != nil {
+		return false
 	}
-	var roots []string
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func canonicalRootPair(root string) (clean, eval string, ok bool) {
+	clean = filepath.Clean(strings.TrimSpace(root))
+	if clean == "" || clean == "." {
+		return "", "", false
+	}
+	eval, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		eval = clean
+	}
+	return clean, eval, true
+}
+
+func (a *App) managedBotImageRoots() (workspaceRoots, absRoots []string) {
+	seen := make(map[string]bool)
+	add := func(list *[]string, raw string) {
+		c := filepath.Clean(strings.TrimSpace(raw))
+		if c == "" || c == "." || seen[c] {
+			return
+		}
+		seen[c] = true
+		*list = append(*list, c)
+	}
 	if cwd := a.resolveTerminalCwd(); cwd != "" {
-		roots = append(roots, cwd)
+		add(&workspaceRoots, cwd)
 	}
 	if a.deps.Dir != "" {
-		roots = append(roots, a.deps.Dir, filepath.Join(a.deps.Dir, "media"))
+		add(&workspaceRoots, a.deps.Dir)
+		add(&workspaceRoots, filepath.Join(a.deps.Dir, "media"))
 	}
-	for _, root := range roots {
-		joined := filepath.Join(root, cand)
-		if info, err := os.Stat(joined); err == nil && info.Mode().IsRegular() {
+	absRoots = append(absRoots, workspaceRoots...)
+	if tmp := os.TempDir(); tmp != "" {
+		add(&absRoots, tmp)
+	}
+	return workspaceRoots, absRoots
+}
+
+func (a *App) resolveBotLocalImagePath(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || isUNCOrDevicePath(trimmed) {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		u, err := url.Parse(trimmed)
+		if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Host != "" {
+			return ""
+		}
+		if strings.HasPrefix(u.Path, "//") || strings.HasPrefix(u.Path, `\\`) || strings.HasPrefix(u.Path, `/\`) || strings.HasPrefix(u.Path, `\/`) {
+			return ""
+		}
+		p := filepath.FromSlash(u.Path)
+		// Windows file:///C:/... leaves a leading slash before drive letter.
+		if len(p) >= 3 && (p[0] == '\\' || p[0] == '/') && p[2] == ':' {
+			p = p[1:]
+		}
+		if isUNCOrDevicePath(p) {
+			return ""
+		}
+		trimmed = p
+	} else if strings.Contains(trimmed, "://") {
+		return ""
+	}
+	cand := filepath.FromSlash(trimmed)
+	if isUNCOrDevicePath(cand) {
+		return ""
+	}
+
+	workspaceRoots, absRoots := a.managedBotImageRoots()
+	if filepath.IsAbs(cand) {
+		cleanCand := filepath.Clean(cand)
+		containedPre := false
+		for _, root := range absRoots {
+			cleanRoot, _, ok := canonicalRootPair(root)
+			if ok && isPathWithinDir(cleanCand, cleanRoot) {
+				containedPre = true
+				break
+			}
+		}
+		if !containedPre {
+			return ""
+		}
+		if _, err := os.Lstat(cleanCand); err != nil {
+			return ""
+		}
+		evalCand, err := filepath.EvalSymlinks(cleanCand)
+		if err != nil {
+			return ""
+		}
+		containedPost := false
+		for _, root := range absRoots {
+			_, evalRoot, ok := canonicalRootPair(root)
+			if ok && isPathWithinDir(evalCand, evalRoot) {
+				containedPost = true
+				break
+			}
+		}
+		if !containedPost {
+			return ""
+		}
+		if info, err := os.Stat(evalCand); err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+		return cleanCand
+	}
+
+	for _, root := range workspaceRoots {
+		cleanRoot, evalRoot, ok := canonicalRootPair(root)
+		if !ok {
+			continue
+		}
+		joined := filepath.Join(cleanRoot, cand)
+		if !isPathWithinDir(joined, cleanRoot) {
+			continue
+		}
+		evalJoined, err := filepath.EvalSymlinks(joined)
+		if err != nil || !isPathWithinDir(evalJoined, evalRoot) {
+			continue
+		}
+		if info, err := os.Stat(evalJoined); err == nil && info.Mode().IsRegular() {
 			return joined
 		}
 	}
-	return cand
+	return ""
 }
 
 func (a *App) ensureBotImageCache() *botImageCache {
@@ -196,7 +373,10 @@ func (a *App) resolveBotMarkdownImage(rawURL string) botCachedImage {
 	case strings.HasPrefix(strings.ToLower(key), "data:"):
 		src, rawBytes, err := decodeBotDataImage(key)
 		res = botCachedImage{src: src, rawBytes: rawBytes, err: err}
-	case strings.HasPrefix(strings.ToLower(key), "http://") || strings.HasPrefix(strings.ToLower(key), "https://"):
+	case isRemoteImageURL(key):
+		if !a.isRemoteImageApproved(key) {
+			return botCachedImage{err: errors.New("remote image requires explicit user approval")}
+		}
 		if a.deps.DownloadBytes == nil {
 			res = botCachedImage{err: errors.New("image download unavailable")}
 			break
@@ -212,6 +392,10 @@ func (a *App) resolveBotMarkdownImage(rawURL string) botCachedImage {
 		res = botCachedImage{src: src, rawBytes: data, err: decErr}
 	default:
 		localPath := a.resolveBotLocalImagePath(key)
+		if localPath == "" {
+			res = botCachedImage{err: os.ErrNotExist}
+			break
+		}
 		info, err := os.Stat(localPath)
 		if err != nil || !info.Mode().IsRegular() {
 			res = botCachedImage{err: os.ErrNotExist}
@@ -232,11 +416,40 @@ func (a *App) resolveBotMarkdownImage(rawURL string) botCachedImage {
 	if res.err == nil && res.src != nil {
 		return cache.put(key, res)
 	}
+	if res.err != nil {
+		res.expiresAt = cache.currentTime().Add(botImageNegativeCacheTTL)
+		return cache.put(key, res)
+	}
 	return res
 }
 
+func (a *App) startBotRemoteImageLoad(rawURL string) {
+	key := strings.TrimSpace(rawURL)
+	if key == "" || !a.isRemoteImageApproved(key) {
+		return
+	}
+	if a.bot.loadingImages == nil {
+		a.bot.loadingImages = make(map[string]bool)
+	}
+	if a.bot.loadingImages[key] {
+		return
+	}
+	a.bot.loadingImages[key] = true
+	go func() {
+		_ = a.resolveBotMarkdownImage(key)
+		a.postBotUI(func() {
+			delete(a.bot.loadingImages, key)
+			a.bot.mdServices.Invalidate()
+		})
+	}()
+}
+
 func (a *App) loadBotMarkdownImage(rawURL string) (ui.ImageSource, error) {
-	res := a.resolveBotMarkdownImage(rawURL)
+	key := strings.TrimSpace(rawURL)
+	if isRemoteImageURL(key) && !a.isRemoteImageApproved(key) {
+		return nil, errors.New("remote image requires explicit user approval")
+	}
+	res := a.resolveBotMarkdownImage(key)
 	if res.err != nil {
 		return nil, res.err
 	}
@@ -250,6 +463,9 @@ func (a *App) openBotImageLightbox(rawURL, alt string) {
 	}
 	cached, ok := a.ensureBotImageCache().get(key)
 	if !ok || cached.src == nil {
+		if isRemoteImageURL(key) && !a.isRemoteImageApproved(key) {
+			return
+		}
 		cached = a.resolveBotMarkdownImage(key)
 	}
 	if cached.src == nil {
@@ -276,6 +492,29 @@ func (a *App) saveBotImageBytes(defaultName string, raw []byte) {
 		return
 	}
 	a.Notify("已保存图片：" + filepath.Base(target))
+}
+
+func renderBotImageActionPill(c *ui.Context, pal cds.Palette, icon, label, tooltip string) ui.Element {
+	btn := ui.ButtonBase(c).
+		Padding(cds.Space2, cds.Space3).
+		Radius(cds.RadiusPanel).
+		Background(pal.Surface0).
+		Border(1, pal.Border).
+		Label(label)
+	if tooltip != "" {
+		btn.Tooltip(tooltip)
+	}
+	if btn.Hovered() {
+		btn.Border(1, pal.BorderStrong)
+	}
+	cds.InteractiveCursor(btn)
+	btn.Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			cds.IconView(c, icon, cds.IconSizeSM, pal.TextMuted)
+			ui.Text(c, label).FontSize(cds.TextCaption).TextColor(pal.TextMuted).SingleLine()
+		})
+	})
+	return btn
 }
 
 func (a *App) renderBotImageBlock(c *ui.Context, d *parser.Document, i int) bool {
@@ -320,46 +559,64 @@ func (a *App) renderBotImageBlock(c *ui.Context, d *parser.Document, i int) bool
 			item := it
 			c.Key(item.dest + "#" + string(rune('0'+idx)))
 			cached, ok := cache.get(item.dest)
-			if !ok {
-				// Trigger async preload without blocking UI; non-blocking local files decode quickly on UI if small,
-				// or let markdown.Options.LoadImage load asynchronously via cache.
-				if !strings.HasPrefix(strings.ToLower(item.dest), "http://") && !strings.HasPrefix(strings.ToLower(item.dest), "https://") {
+			if isRemoteImageURL(item.dest) {
+				if !ok || (cached.src == nil && cached.err == nil) {
+					host := remoteImageHost(item.dest)
+					if !a.isRemoteImageApproved(item.dest) {
+						lbl := "加载外部图片 (" + host + ")"
+						btn := renderBotImageActionPill(c, pal, "eye", lbl, "点击从 "+host+" 加载外部图片")
+						if btn.Clicked() {
+							a.approveRemoteImage(item.dest)
+							cache.delete(item.dest)
+							a.startBotRemoteImageLoad(item.dest)
+						}
+						continue
+					}
+					a.startBotRemoteImageLoad(item.dest)
+					lbl := item.alt
+					if lbl == "" {
+						lbl = "正在加载图片…"
+					}
+					ui.Row(c).
+						Padding(cds.Space2, cds.Space3).
+						Radius(cds.RadiusPanel).
+						Background(pal.Surface0).
+						Border(1, pal.Border).
+						AlignItems(ui.Center).
+						Gap(6).
+						Children(func() {
+							cds.IconView(c, "eye", cds.IconSizeSM, pal.TextMuted)
+							ui.Text(c, lbl).FontSize(cds.TextCaption).TextColor(pal.TextMuted).SingleLine()
+						})
+					continue
+				}
+				if cached.err != nil || cached.src == nil {
+					host := remoteImageHost(item.dest)
+					lbl := "图片加载失败，点击重试 (" + host + ")"
+					btn := renderBotImageActionPill(c, pal, "refresh", lbl, cached.err.Error())
+					if btn.Clicked() {
+						cache.delete(item.dest)
+						a.startBotRemoteImageLoad(item.dest)
+					}
+					continue
+				}
+			} else {
+				if !ok {
 					cached = a.resolveBotMarkdownImage(item.dest)
-					ok = cached.src != nil
-				} else {
-					if a.bot.loadingImages == nil {
-						a.bot.loadingImages = make(map[string]bool)
-					}
-					if !a.bot.loadingImages[item.dest] {
-						a.bot.loadingImages[item.dest] = true
-						urlCopy := item.dest
-						go func() {
-							_ = a.resolveBotMarkdownImage(urlCopy)
-							a.postBotUI(func() {
-								delete(a.bot.loadingImages, urlCopy)
-								a.bot.mdServices.Invalidate()
-							})
-						}()
-					}
 				}
-			}
-			if !ok || cached.src == nil {
-				lbl := item.alt
-				if lbl == "" {
-					lbl = "正在加载图片…"
+				if cached.err != nil || cached.src == nil {
+					lbl := "图片加载失败，点击重试"
+					tooltip := ""
+					if cached.err != nil {
+						tooltip = cached.err.Error()
+					}
+					btn := renderBotImageActionPill(c, pal, "refresh", lbl, tooltip)
+					if btn.Clicked() {
+						cache.delete(item.dest)
+						a.bot.mdServices.Invalidate()
+					}
+					continue
 				}
-				ui.Row(c).
-					Padding(cds.Space2, cds.Space3).
-					Radius(cds.RadiusPanel).
-					Background(pal.Surface0).
-					Border(1, pal.Border).
-					AlignItems(ui.Center).
-					Gap(6).
-					Children(func() {
-						cds.IconView(c, "eye", cds.IconSizeSM, pal.TextMuted)
-						ui.Text(c, lbl).FontSize(cds.TextCaption).TextColor(pal.TextMuted).SingleLine()
-					})
-				continue
 			}
 
 			var iw, ih float32

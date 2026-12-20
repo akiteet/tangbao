@@ -161,7 +161,7 @@ func combineNormalizedArgs(prefix, existing []string) []string {
 
 // NormalizeCommandAndArgs ensures rawCmd is a pure executable token without
 // inline CLI flags. If rawCmd does not point to an existing file on disk as-is
-// and contains multiple tokens (e.g. "codebuddy --acp" or "\"C:\\Program Files\\app.exe\" --acp"),
+// and contains multiple tokens (e.g. "workbuddy" CLI "codebuddy --acp" or "\"C:\\Program Files\\app.exe\" --acp"),
 // the leading executable is separated and trailing tokens are prepended to existingArgs.
 func NormalizeCommandAndArgs(rawCmd string, existingArgs []string) (string, []string) {
 	trimmed := strings.TrimSpace(rawCmd)
@@ -479,6 +479,47 @@ func (s *Service) recycleIdleEngineIfUnused(engineID string) {
 	}
 }
 
+// pruneDisabledOnlyOverrides removes stale overrides that only record
+// `disabled: true` (no custom command/args/env) for engines confirmed
+// unavailable on disk or just uninstalled.
+func (s *Service) pruneDisabledOnlyOverrides(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.overrideMu.Lock()
+	defer s.overrideMu.Unlock()
+	if err := s.ensureBuiltinOverridesLoadedLocked(); err != nil || len(s.builtinOverrides) == 0 {
+		return
+	}
+	var toRemove []string
+	for _, rawID := range ids {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		if id == "" {
+			continue
+		}
+		ov, ok := s.builtinOverrides[id]
+		if ok && ov.Disabled && !hasLaunchOverride(ov) {
+			toRemove = append(toRemove, id)
+		}
+	}
+	if len(toRemove) == 0 {
+		return
+	}
+	next := make(map[string]BuiltinEngineOverride, len(s.builtinOverrides)-len(toRemove))
+	removeSet := make(map[string]bool, len(toRemove))
+	for _, id := range toRemove {
+		removeSet[id] = true
+	}
+	for k, v := range s.builtinOverrides {
+		if !removeSet[k] {
+			next[k] = cloneBuiltinEngineOverride(v)
+		}
+	}
+	if err := s.persistBuiltinOverridesLocked(next); err == nil {
+		s.builtinOverrides = next
+	}
+}
+
 // SetEngineEnabled enables or disables any built-in or custom ACP engine.
 // Disabling an engine hides it from ADE pickers/default resolution and recycles
 // idle pools, while preserving all launch overrides and keeping it visible in
@@ -611,17 +652,23 @@ func applyBuiltinOverrideToEntry(entry EngineInfo, ov BuiltinEngineOverride, wit
 	entry.HasOverride = true
 
 	resolved := resolveCustomCommandPath(rawCmd)
-	if resolved != "" {
+	if resolved != "" && isExecutableLive(resolved) {
 		entry.Kind = "acp"
 		entry.ChatUIUnsupportedReason = ""
 		entry.Path = resolved
 		entry.Command, entry.Args = AgentLaunchCommand(resolved, rawArgs)
 		entry.SupportsACP = true
+		entry.ACPInstalled = true
+		entry.ACPPath = resolved
 		entry.ACPCommand = entry.Command
 		entry.ACPArgs = append([]string(nil), entry.Args...)
-		entry.Version = ""
+		entry.AdapterOrphaned = false
+		entry.ACPVersion = ""
 		if withVersion {
-			entry.Version = detectEngineVersion(entry.ID, resolved)
+			entry.ACPVersion = detectEngineVersion(entry.ID, resolved)
+		}
+		if entry.ACPMode == ACPModeBuiltin && entry.CLIPath != "" && strings.EqualFold(filepath.Clean(resolved), filepath.Clean(entry.CLIPath)) && entry.CLIVersion == "" {
+			entry.CLIVersion = entry.ACPVersion
 		}
 	} else {
 		entry.Kind = "interactive"
@@ -629,8 +676,12 @@ func applyBuiltinOverrideToEntry(entry EngineInfo, ov BuiltinEngineOverride, wit
 		entry.Command = ""
 		entry.Args = nil
 		entry.SupportsACP = false
+		entry.ACPInstalled = false
+		entry.ACPPath = ""
 		entry.ACPCommand = ""
 		entry.ACPArgs = nil
+		entry.ACPVersion = ""
+		entry.AdapterOrphaned = false
 		entry.Version = ""
 	}
 
@@ -649,25 +700,65 @@ func applyBuiltinOverrideToEntry(entry EngineInfo, ov BuiltinEngineOverride, wit
 				tuiArgs = splitTUIArgs
 			}
 		}
-		if resolvedTUI := resolveCustomCommandPath(tuiCmd); resolvedTUI != "" {
+		if tuiArgs == nil {
+			tuiArgs = []string{}
+		}
+		if resolvedTUI := resolveCustomCommandPath(tuiCmd); resolvedTUI != "" && isExecutableLive(resolvedTUI) {
 			entry.SupportsTUI = true
-			entry.TUICommand = resolvedTUI
-			entry.TUIArgs = tuiArgs
+			entry.CLIInstalled = true
+			entry.CLIPath = resolvedTUI
+			entry.TUICommand, entry.TUIArgs = AgentLaunchCommand(resolvedTUI, tuiArgs)
+			entry.TUILaunchArgs = append([]string(nil), tuiArgs...)
+			if withVersion {
+				entry.CLIVersion = detectEngineVersion(entry.ID, resolvedTUI)
+			}
 		} else {
 			entry.SupportsTUI = false
+			entry.CLIInstalled = false
+			entry.CLIPath = ""
+			entry.CLIVersion = ""
 			entry.TUICommand = tuiCmd
-			entry.TUIArgs = tuiArgs
+			entry.TUIArgs = append([]string(nil), tuiArgs...)
+			entry.TUILaunchArgs = append([]string(nil), tuiArgs...)
 		}
 	} else if ov.TUIArgs != nil {
-		entry.TUIArgs = tuiArgs
+		if tuiArgs == nil {
+			tuiArgs = []string{}
+		}
+		entry.TUILaunchArgs = append([]string(nil), tuiArgs...)
+		baseTUI := strings.TrimSpace(entry.CLIPath)
+		if baseTUI == "" {
+			baseTUI = strings.TrimSpace(entry.DefaultTUICommand)
+		}
+		if baseTUI != "" {
+			if resolvedTUI := resolveCustomCommandPath(baseTUI); resolvedTUI != "" && isExecutableLive(resolvedTUI) {
+				entry.TUICommand, entry.TUIArgs = AgentLaunchCommand(resolvedTUI, tuiArgs)
+			} else if entry.SupportsTUI {
+				entry.TUICommand, entry.TUIArgs = AgentLaunchCommand(baseTUI, tuiArgs)
+			} else {
+				entry.TUIArgs = append([]string(nil), tuiArgs...)
+			}
+		} else {
+			entry.TUIArgs = append([]string(nil), tuiArgs...)
+		}
+	} else if entry.TUILaunchArgs == nil {
+		entry.TUILaunchArgs = append([]string(nil), entry.DefaultTUIArgs...)
 	}
 
 	entry.Available = entry.SupportsACP || entry.SupportsTUI
 	if !entry.SupportsACP && entry.SupportsTUI {
 		entry.Kind = "interactive"
-		if withVersion && entry.Version == "" && entry.TUICommand != "" {
-			entry.Version = detectEngineVersion(entry.ID, entry.TUICommand)
+		if withVersion && entry.CLIVersion == "" && entry.CLIPath != "" {
+			entry.CLIVersion = detectEngineVersion(entry.ID, entry.CLIPath)
 		}
+	}
+	// Legacy Version field: never conflate an external adapter version with the Agent CLI version.
+	if entry.CLIVersion != "" {
+		entry.Version = entry.CLIVersion
+	} else if entry.ACPMode != ACPModeAdapter && entry.ACPVersion != "" {
+		entry.Version = entry.ACPVersion
+	} else {
+		entry.Version = ""
 	}
 	entry.CanInstall = canInstallEngine(entry)
 	return entry

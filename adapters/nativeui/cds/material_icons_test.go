@@ -158,38 +158,50 @@ func TestFileTreeIconRendersInUI(t *testing.T) {
 func TestSlashSkillSpanCompactFontStyling(t *testing.T) {
 	pal := LightPalette()
 	span := SlashSkillSpan(pal, "review")
-	if span.Text != "/review" {
-		t.Fatalf("SlashSkillSpan text = %q, want /review", span.Text)
+	if span.Text != "review" {
+		t.Fatalf("SlashSkillSpan text = %q, want review (stripped leading '/')", span.Text)
 	}
-	if span.Size <= 0 || span.Size >= TextUserBubble {
-		t.Fatalf("SlashSkillSpan size = %v, want strictly smaller than TextUserBubble (%v)", span.Size, TextUserBubble)
+	if span.Size != TextConversation {
+		t.Fatalf("SlashSkillSpan size = %v, want TextConversation (%v)", span.Size, TextConversation)
+	}
+	if span.BaselineShift != 0 {
+		t.Fatalf("SlashSkillSpan BaselineShift = %v, want 0 (native baseline alignment)", span.BaselineShift)
 	}
 	if span.Color != pal.Brand {
 		t.Fatalf("SlashSkillSpan color = %v, want pal.Brand (%v)", span.Color, pal.Brand)
 	}
-	if span.Background.A == 0 || span.Radius <= 0 {
-		t.Fatalf("SlashSkillSpan expected subtle rounded highlight, got bg=%v radius=%v", span.Background, span.Radius)
+	if span.Weight != UIWeight(WeightSemibold) {
+		t.Fatalf("SlashSkillSpan weight = %d, want %d", span.Weight, UIWeight(WeightSemibold))
+	}
+	if span.Background.A != 0 || span.Radius != 0 {
+		t.Fatalf("SlashSkillSpan must not render a boxed background pill, got bg=%v radius=%v", span.Background, span.Radius)
 	}
 }
 
 func TestComposerSlashHighlightCompactFontAndPill(t *testing.T) {
 	pal := LightPalette()
 	ranges := ComposerSlashHighlightRanges(pal, "/review fix lint")
-	if len(ranges) != 2 {
-		t.Fatalf("expected 2 TextRanges (compact style + atomic trailing space), got %+v", ranges)
+	if len(ranges) != 3 {
+		t.Fatalf("expected 3 TextRanges (muted '/', brand cmdName, atomic trailing space), got %+v", ranges)
 	}
-	styled, atomic := ranges[0], ranges[1]
-	if styled.Start != 0 || styled.End != len("/review") {
-		t.Fatalf("styled range = [%d,%d), want [0,%d)", styled.Start, styled.End, len("/review"))
+	slashRange, nameRange, atomic := ranges[0], ranges[1], ranges[2]
+	if slashRange.Start != 0 || slashRange.End != 1 {
+		t.Fatalf("slash range = [%d,%d), want [0,1)", slashRange.Start, slashRange.End)
 	}
-	if styled.Size != SlashSkillFontSize || styled.Size >= TextConversation {
-		t.Fatalf("styled Size = %v, want SlashSkillFontSize (%v) < TextConversation (%v)", styled.Size, SlashSkillFontSize, TextConversation)
+	if slashRange.Background.A != 0 || slashRange.Radius != 0 {
+		t.Fatalf("slash range must not paint background box, got bg=%v radius=%v", slashRange.Background, slashRange.Radius)
 	}
-	if styled.Weight != 600 || styled.Color != pal.Brand {
-		t.Fatalf("styled weight/color = (%d, %v), want (600, %v)", styled.Weight, styled.Color, pal.Brand)
+	if nameRange.Start != 1 || nameRange.End != len("/review") {
+		t.Fatalf("name range = [%d,%d), want [1,%d)", nameRange.Start, nameRange.End, len("/review"))
 	}
-	if styled.Background != pal.BrandSubtle || styled.Radius <= 0 {
-		t.Fatalf("styled pill = (bg=%v, radius=%v), want BrandSubtle + positive radius", styled.Background, styled.Radius)
+	if nameRange.Size != TextConversation || nameRange.BaselineShift != 0 {
+		t.Fatalf("name Size/BaselineShift = (%v, %v), want (%v, 0)", nameRange.Size, nameRange.BaselineShift, TextConversation)
+	}
+	if nameRange.Weight != UIWeight(WeightSemibold) || nameRange.Color != pal.Brand {
+		t.Fatalf("name weight/color = (%d, %v), want (%d, %v)", nameRange.Weight, nameRange.Color, UIWeight(WeightSemibold), pal.Brand)
+	}
+	if nameRange.Background.A != 0 || nameRange.Radius != 0 {
+		t.Fatalf("name range must not paint background box, got bg=%v radius=%v", nameRange.Background, nameRange.Radius)
 	}
 	if !atomic.Atomic || atomic.Start != 0 || atomic.End != len("/review ") {
 		t.Fatalf("atomic range = %+v, want atomic [0,%d)", atomic, len("/review "))

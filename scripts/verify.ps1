@@ -15,12 +15,12 @@ if ($fmt) {
 }
 Write-Host 'gofmt clean.'
 
-Write-Host '=== 2/4 go vet -mod=vendor ./... ==='
-& go vet -mod=vendor ./...
+Write-Host '=== 2/4 go vet -mod=readonly ./... ==='
+& go vet -mod=readonly ./...
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
 
-Write-Host '=== 3/4 go test -mod=vendor -count=1 ./... ==='
-& go test -mod=vendor -count=1 ./...
+Write-Host '=== 3/4 go test -mod=readonly -count=1 ./... ==='
+& go test -mod=readonly -count=1 ./...
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
 
 Write-Host '=== 4/4 check-contracts.ps1 ==='

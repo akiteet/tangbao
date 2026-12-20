@@ -9,7 +9,7 @@ import (
 func TestADEWidgetAndCardEventsRoundTrip(t *testing.T) {
 	widgetEnv := validEnvelope()
 	widgetEv, err := New(widgetEnv, WidgetAttached{
-		TabID: "baozi:tangbao:main",
+		TabID: "companion:tangbao:main",
 		MsgID: "call-1",
 		Widget: WidgetRef{
 			Kind:      WidgetKindADETask,
@@ -113,7 +113,7 @@ func TestADEEventValidationAndUserSubmittedSource(t *testing.T) {
 		t.Fatalf("unexpected decoded UserSubmitted: %#v", decoded.Payload)
 	}
 
-	legacyRaw := `{"type":"user_submitted","sessionId":"s1","sessionKind":"main","runId":"r1","lane":"deep","replyToMsgId":"","baoziId":"b1","mentions":[],"seq":1,"payload":{"text":"legacy","messageId":"m0"}}`
+	legacyRaw := `{"type":"user_submitted","sessionId":"s1","sessionKind":"main","runId":"r1","lane":"deep","replyToMsgId":"","companionId":"b1","mentions":[],"seq":1,"payload":{"text":"legacy","messageId":"m0"}}`
 	var legacy Event
 	if err := json.Unmarshal([]byte(legacyRaw), &legacy); err != nil {
 		t.Fatalf("legacy UserSubmitted unmarshal failed: %v", err)

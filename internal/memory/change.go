@@ -21,7 +21,7 @@ type Target string
 
 const (
 	TargetUser  Target = "user"
-	TargetBaozi Target = "baozi"
+	TargetCompanion Target = "companion"
 )
 
 type RememberRequest struct {
@@ -65,9 +65,9 @@ func (s *Session) Remember(request RememberRequest) (RememberResult, error) {
 		return RememberResult{}, errors.New("memory text must be nonempty UTF-8 text")
 	}
 	if request.Target == "" {
-		request.Target = TargetBaozi
+		request.Target = TargetCompanion
 	}
-	if request.Target != TargetBaozi && request.Target != TargetUser {
+	if request.Target != TargetCompanion && request.Target != TargetUser {
 		return RememberResult{}, fmt.Errorf("invalid memory target %q", request.Target)
 	}
 
@@ -82,7 +82,7 @@ func (s *Session) Remember(request RememberRequest) (RememberResult, error) {
 
 	if request.Topic != "" {
 		if request.Target == TargetUser || !validSlug(request.Topic) || strings.HasPrefix(request.Topic, "epoch-") {
-			return RememberResult{}, fmt.Errorf("invalid Baozi topic %q for target %q", request.Topic, request.Target)
+			return RememberResult{}, fmt.Errorf("invalid Companion topic %q for target %q", request.Topic, request.Target)
 		}
 		name := s.path("topics", request.Topic+".md")
 		before, err := e.readText(name)
@@ -111,7 +111,7 @@ func (s *Session) Remember(request RememberRequest) (RememberResult, error) {
 	}
 
 	name := s.path("MEMORY.md")
-	prefix, quota := byte('B'), e.quotas.BaoziQuotaBytes
+	prefix, quota := byte('B'), e.quotas.CompanionQuotaBytes
 	if request.Target == TargetUser {
 		name, prefix, quota = userFile, 'U', e.quotas.UserQuotaBytes
 	}
@@ -222,19 +222,19 @@ func (s *Session) forgetWithSource(request ForgetRequest, source string) error {
 	return fmt.Errorf("memory %s: %w", id, os.ErrNotExist)
 }
 
-// ForgetEntry removes a short-ID entry from USER.md or baozis/<baozi>/MEMORY.md
+// ForgetEntry removes a short-ID entry from USER.md or companions/<companion>/MEMORY.md
 // with full audit logging and index update.
-func (e *Engine) ForgetEntry(baozi, id string) error {
-	s, err := e.StartSession(baozi, SessionKindBaozi, "")
+func (e *Engine) ForgetEntry(companion, id string) error {
+	s, err := e.StartSession(companion, SessionKindCompanion, "")
 	if err != nil {
 		return err
 	}
 	return s.forgetWithSource(ForgetRequest{ID: id}, "user")
 }
 
-// DeleteTopic removes a user-facing topic file for a Baozi with audit logging and index update.
-func (e *Engine) DeleteTopic(baozi, slug string) error {
-	s, err := e.StartSession(baozi, SessionKindBaozi, "")
+// DeleteTopic removes a user-facing topic file for a Companion with audit logging and index update.
+func (e *Engine) DeleteTopic(companion, slug string) error {
+	s, err := e.StartSession(companion, SessionKindCompanion, "")
 	if err != nil {
 		return err
 	}
@@ -243,14 +243,14 @@ func (e *Engine) DeleteTopic(baozi, slug string) error {
 
 // PruneMemory deduplicates short-ID entries and collapses excess blank lines in
 // MEMORY.md or USER.md, returning the number of removed duplicate entries.
-func (e *Engine) PruneMemory(baozi string, target Target) (int, error) {
+func (e *Engine) PruneMemory(companion string, target Target) (int, error) {
 	if target == "" {
-		target = TargetBaozi
+		target = TargetCompanion
 	}
-	if target != TargetBaozi && target != TargetUser {
+	if target != TargetCompanion && target != TargetUser {
 		return 0, fmt.Errorf("invalid memory target %q", target)
 	}
-	s, err := e.StartSession(baozi, SessionKindBaozi, "")
+	s, err := e.StartSession(companion, SessionKindCompanion, "")
 	if err != nil {
 		return 0, err
 	}
@@ -279,10 +279,10 @@ func (e *Engine) PruneMemory(baozi string, target Target) (int, error) {
 	return removed, nil
 }
 
-// RecentChanges returns up to limit recent audit records for a Baozi, newest first.
-func (e *Engine) RecentChanges(baozi string, limit int) ([]ChangeRecord, error) {
-	if !validSlug(baozi) {
-		return nil, fmt.Errorf("invalid Baozi slug %q", baozi)
+// RecentChanges returns up to limit recent audit records for a Companion, newest first.
+func (e *Engine) RecentChanges(companion string, limit int) ([]ChangeRecord, error) {
+	if !validSlug(companion) {
+		return nil, fmt.Errorf("invalid Companion slug %q", companion)
 	}
 	if limit <= 0 {
 		limit = 20
@@ -290,7 +290,7 @@ func (e *Engine) RecentChanges(baozi string, limit int) ([]ChangeRecord, error) 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var all []ChangeRecord
-	journalPath := filepath.Join("baozis", baozi, "journal.jsonl")
+	journalPath := filepath.Join("companions", companion, "journal.jsonl")
 	if err := e.visitJournalRecords(journalPath, func(rec ChangeRecord) error {
 		all = append(all, rec)
 		return nil
@@ -451,7 +451,7 @@ func pruneMemoryMarkdown(text string) (string, int) {
 }
 
 // Short IDs stay stable across deletes and restarts. USER.md is shared, so
-// its ID history includes the journal of every Baozi that changed it.
+// its ID history includes the journal of every Companion that changed it.
 func (s *Session) nextID(prefix byte, text string) (string, error) {
 	var highest uint64
 	record := func(id string) error {
@@ -469,16 +469,16 @@ func (s *Session) nextID(prefix byte, text string) (string, error) {
 			}
 		}
 	}
-	baozis := []string{s.baozi}
+	companions := []string{s.companion}
 	if prefix == 'U' {
 		var err error
-		baozis, err = s.engine.baoziSlugs()
+		companions, err = s.engine.companionSlugs()
 		if err != nil {
 			return "", err
 		}
 	}
-	for _, baozi := range baozis {
-		if err := s.engine.visitJournal(filepath.Join("baozis", baozi, "journal.jsonl"), record); err != nil {
+	for _, companion := range companions {
+		if err := s.engine.visitJournal(filepath.Join("companions", companion, "journal.jsonl"), record); err != nil {
 			return "", err
 		}
 	}
@@ -590,4 +590,27 @@ func (e *Engine) replaceText(name string, data []byte) error {
 		return err
 	}
 	return e.root.Rename(temp, name)
+}
+
+// ReadUser returns the shared USER.md text; a missing file reads as empty.
+func (e *Engine) ReadUser() (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	data, err := e.readText(userFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return string(data), err
+}
+
+// WriteUser replaces the shared USER.md text atomically and refreshes its index.
+func (e *Engine) WriteUser(text string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.replaceText(userFile, []byte(text)); err != nil {
+		return err
+	}
+	delete(e.indexed, userFile)
+	e.indexChangedText(context.Background(), userFile, false)
+	return nil
 }

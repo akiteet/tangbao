@@ -166,6 +166,15 @@ func TestBrandCatalogAndSearchableIconPickerAndBuiltinOverrideModal(t *testing.T
 	if builtinArgsRect.Y <= builtinCmdRect.Y || math.Abs(float64(builtinArgsRect.X-builtinCmdRect.X)) > 2 || math.Abs(float64(builtinArgsRect.W-builtinCmdRect.W)) > 2 {
 		t.Fatalf("expected built-in command & args on separate full-width rows, cmd=%+v args=%+v", builtinCmdRect, builtinArgsRect)
 	}
+	builtinTUICmdRect := findRect(t, modalView, "内置引擎终端启动命令")
+	builtinTUIArgsRect := findRect(t, modalView, "内置引擎终端启动参数")
+	if builtinTUIArgsRect.Y <= builtinTUICmdRect.Y ||
+		math.Abs(float64(builtinTUICmdRect.X-builtinCmdRect.X)) > 2 ||
+		math.Abs(float64(builtinTUICmdRect.W-builtinCmdRect.W)) > 2 ||
+		math.Abs(float64(builtinTUIArgsRect.X-builtinCmdRect.X)) > 2 ||
+		math.Abs(float64(builtinTUIArgsRect.W-builtinCmdRect.W)) > 2 {
+		t.Fatalf("expected built-in TUI command & args vertically stacked matching ACP width, acp=%+v tuiCmd=%+v tuiArgs=%+v", builtinCmdRect, builtinTUICmdRect, builtinTUIArgsRect)
+	}
 
 	app.settings.acpCustomArgs = "--dangerously-skip-permissions"
 	modalView.Frame()
@@ -204,6 +213,15 @@ func TestBrandCatalogAndSearchableIconPickerAndBuiltinOverrideModal(t *testing.T
 	customArgsRect := findRect(t, modalView, "自定义引擎参数")
 	if customArgsRect.Y <= customCmdRect.Y || math.Abs(float64(customArgsRect.X-customCmdRect.X)) > 2 || math.Abs(float64(customArgsRect.W-customCmdRect.W)) > 2 {
 		t.Fatalf("expected custom command & args on separate full-width rows, cmd=%+v args=%+v", customCmdRect, customArgsRect)
+	}
+	customTUICmdRect := findRect(t, modalView, "自定义引擎终端启动命令")
+	customTUIArgsRect := findRect(t, modalView, "自定义引擎终端启动参数")
+	if customTUIArgsRect.Y <= customTUICmdRect.Y ||
+		math.Abs(float64(customTUICmdRect.X-customCmdRect.X)) > 2 ||
+		math.Abs(float64(customTUICmdRect.W-customCmdRect.W)) > 2 ||
+		math.Abs(float64(customTUIArgsRect.X-customCmdRect.X)) > 2 ||
+		math.Abs(float64(customTUIArgsRect.W-customCmdRect.W)) > 2 {
+		t.Fatalf("expected custom TUI command & args vertically stacked matching ACP width, acp=%+v tuiCmd=%+v tuiArgs=%+v", customCmdRect, customTUICmdRect, customTUIArgsRect)
 	}
 	click(t, modalView, "选择图标")
 	has(t, modalView, "搜索图标")
@@ -389,7 +407,7 @@ func TestEngineUninstallConfirmationDistinguishesAdapterVsCLI(t *testing.T) {
 
 	app.settings.confirm = "uninstall-acp"
 	app.settings.confirmID = "codebuddy"
-	app.settings.confirmLabel = "CodeBuddy"
+	app.settings.confirmLabel = "WorkBuddy"
 	app.settings.confirmPlan = "npm uninstall -g @tencent-ai/codebuddy-code"
 	app.settings.confirmScope = "engine"
 

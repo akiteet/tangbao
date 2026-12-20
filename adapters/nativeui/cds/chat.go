@@ -58,12 +58,12 @@ func ThinkingAccordion(c *ui.Context, pal Palette, open *bool, streaming bool, t
 	root.Children(func() {
 		trigger := ui.ButtonBase(c).
 			FillWidth().
-			Height(20).
+			Height(26).
 			Padding(0, 4).
-			Radius(4).
+			Radius(6).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
-			Gap(5).
+			Gap(6).
 			Role(ui.RoleDisclosure).
 			Expanded(isOpen).
 			Label(triggerLabel)
@@ -94,29 +94,32 @@ func ThinkingAccordion(c *ui.Context, pal Palette, open *bool, streaming bool, t
 		})
 
 		trigger.Children(func() {
-			iconColor := pal.TextMuted
 			textColor := pal.TextMuted
-			if streaming {
-				iconColor = pal.Brand
-				textColor = pal.TextSecondary
-			} else if hovered {
+			if streaming || hovered {
 				textColor = pal.TextSecondary
 			}
-			if streaming {
-				Spinner(c, pal, IconSizeXS, pal.Brand)
-			} else {
-				IconView(c, "context", IconSizeXS, iconColor)
-			}
-			ui.Text(c, triggerLabel).
-				FontSize(TextMicro).
-				FontWeight(400).
-				TextColor(textColor).
-				SingleLine()
 			chev := "chevron-right"
 			if isOpen {
 				chev = "chevron-down"
 			}
-			IconView(c, chev, IconSizeXS, pal.TextMuted.Alpha(0.75))
+			if streaming {
+				Spinner(c, pal, IconSizeXS, pal.Brand)
+				ui.Text(c, triggerLabel).
+					Font(FontSans).
+					FontSize(TextCaption).
+					FontWeight(WeightMedium).
+					TextColor(textColor).
+					SingleLine()
+				IconView(c, chev, IconSizeXS, pal.TextMuted.Alpha(0.75))
+			} else {
+				IconView(c, chev, IconSizeXS, pal.TextMuted)
+				ui.Text(c, triggerLabel).
+					Font(FontSans).
+					FontSize(TextCaption).
+					FontWeight(WeightMedium).
+					TextColor(textColor).
+					SingleLine()
+			}
 		})
 
 		if trigger.Clicked() && open != nil {
@@ -125,32 +128,56 @@ func ThinkingAccordion(c *ui.Context, pal Palette, open *bool, streaming bool, t
 		}
 
 		if isOpen && strings.TrimSpace(text) != "" {
-			if scrollState != nil && prevLen != nil && *prevLen != len(text) {
-				if streaming || *prevLen < 0 || scrollState.Y >= scrollState.MaxY-4 {
-					scrollState.Y = math.MaxFloat32
+			trimmed := strings.TrimSpace(text)
+			if len(trimmed) > 600 {
+				if scrollState != nil && prevLen != nil && *prevLen != len(text) {
+					if streaming || *prevLen < 0 || scrollState.Y >= scrollState.MaxY-4 {
+						scrollState.Y = math.MaxFloat32
+					}
+					*prevLen = len(text)
 				}
-				*prevLen = len(text)
+				ui.Box(c).FillWidth().Padding(2, 0, 2, 8).Children(func() {
+					sc := ui.Scroll(c).
+						FillWidth().
+						MinWidth(0).
+						MaxHeight(240).
+						Padding(4, 10, 4, 12).
+						BorderWidth(0, 0, 0, 2).
+						BorderColor(pal.Border).
+						Transition(EnterAccordion(c)).
+						Label("思考内容框")
+					if scrollState != nil {
+						sc.TrackScroll(scrollState)
+					}
+					sc.Children(func() {
+						ui.Text(c, trimmed).
+							Font(FontSans).
+							FontSize(TextCaption).
+							LineHeight(LineHeightUI).
+							TextColor(pal.TextMuted).
+							Selectable()
+					})
+				})
+			} else {
+				ui.Box(c).FillWidth().Padding(2, 0, 2, 8).Children(func() {
+					ui.Column(c).
+						FillWidth().
+						MinWidth(0).
+						Padding(4, 10, 4, 12).
+						BorderWidth(0, 0, 0, 2).
+						BorderColor(pal.Border).
+						Transition(EnterAccordion(c)).
+						Label("思考内容框").
+						Children(func() {
+							ui.Text(c, trimmed).
+								Font(FontSans).
+								FontSize(TextCaption).
+								LineHeight(LineHeightUI).
+								TextColor(pal.TextMuted).
+								Selectable()
+						})
+				})
 			}
-			sc := ui.Scroll(c).
-				FillWidth().
-				MaxHeight(120).
-				Margin(1, 0, 2, 6).
-				Padding(4, 8, 4, 10).
-				BorderWidth(0, 0, 0, 2).
-				BorderColor(pal.Border).
-				Transition(EnterAccordion(c)).
-				Label("思考内容框")
-			if scrollState != nil {
-				sc.TrackScroll(scrollState)
-			}
-			sc.Children(func() {
-				ui.Text(c, strings.TrimSpace(text)).
-					Font(FontSans).
-					FontSize(TextMicro).
-					LineHeight(1.45).
-					TextColor(pal.TextMuted).
-					Selectable()
-			})
 		}
 	})
 	return root
@@ -263,7 +290,7 @@ func ToolRow(c *ui.Context, pal Palette, name, status, summary string) ui.Elemen
 	return ToolRowCollapsible(c, pal, name, status, summary, false, false)
 }
 
-// ToolRowCollapsible renders a compact 20px inline tool step with disclosure
+// ToolRowCollapsible renders a calm 26px inline tool step with disclosure
 // state when expandable is true, flipping the chevron when expanded.
 func ToolRowCollapsible(c *ui.Context, pal Palette, name, status, summary string, expandable, expanded bool) ui.Element {
 	kind := ParseStatus(status)
@@ -273,9 +300,9 @@ func ToolRowCollapsible(c *ui.Context, pal Palette, name, status, summary string
 
 	row := ui.ButtonBase(c).
 		FillWidth().
-		Height(20).
-		Padding(0, 4).
-		Radius(4).
+		Height(26).
+		Padding(0, 6).
+		Radius(6).
 		Gap(6).
 		AlignItems(ui.Center).
 		Justify(ui.Start).
@@ -308,8 +335,8 @@ func ToolRowCollapsible(c *ui.Context, pal Palette, name, status, summary string
 			actionColor = pal.TextPrimary
 		}
 		ui.Text(c, action).
-			FontSize(TextMicro).
-			FontWeight(400).
+			FontSize(TextCaption).
+			FontWeight(500).
 			TextColor(actionColor).
 			SingleLine().
 			Shrink(0)
@@ -376,7 +403,7 @@ func ApprovalCardWithOptions(c *ui.Context, pal Palette, title, toolName, argsJS
 		root := ui.Column(c).FillWidth()
 		open := ui.Local(root, "approvalDetails", func() bool { return false })
 		root.Children(func() {
-			btn := ui.ButtonBase(c).Height(20).FillWidth().Padding(0, 4).Radius(4).Gap(6).AlignItems(ui.Center).Justify(ui.Start).Label(title + " " + stateLabel)
+			btn := ui.ButtonBase(c).Height(26).FillWidth().Padding(0, 6).Radius(6).Gap(6).AlignItems(ui.Center).Justify(ui.Start).Label(title + " " + stateLabel)
 			if btn.Hovered() {
 				btn.Background(pal.SurfaceHover)
 			}
@@ -384,7 +411,7 @@ func ApprovalCardWithOptions(c *ui.Context, pal Palette, title, toolName, argsJS
 			btn.Transition(ColorTransition(c))
 			btn.Children(func() {
 				IconView(c, "shield", IconSizeXS, pal.TextMuted)
-				ui.Text(c, title).SingleLine().MinWidth(0).FontSize(TextMicro).TextColor(pal.TextSecondary)
+				ui.Text(c, title).SingleLine().MinWidth(0).FontSize(TextCaption).TextColor(pal.TextSecondary)
 				ui.Text(c, stateLabel).FontSize(TextMicro).TextColor(StatusColor(pal, dotStatus)).SingleLine()
 				chev := "chevron-right"
 				if *open {
@@ -402,7 +429,7 @@ func ApprovalCardWithOptions(c *ui.Context, pal Palette, title, toolName, argsJS
 		return root
 	}
 
-	card := SurfaceCard(c, pal, RadiusPanel).
+	card := SurfaceCard(c, pal, 12).
 		FillWidth().
 		Padding(Space3, Space4).
 		Gap(Space3)
@@ -413,24 +440,25 @@ func ApprovalCardWithOptions(c *ui.Context, pal Palette, title, toolName, argsJS
 			AlignItems(ui.Center).
 			Justify(ui.SpaceBetween).
 			Gap(Space2).
-			Wrap().
 			Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(Space2).Shrink(0).Children(func() {
-					StatusDot(c, pal, dotStatus)
-					IconView(c, "shield", IconSizeMD, StatusColor(pal, dotStatus))
+				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(Space2).Children(func() {
+					IconView(c, "shield", IconSizeSM, StatusColor(pal, dotStatus))
 					ui.Text(c, title).
-						FontSize(TextConversation).
-						FontWeight(600).
+						FontSize(TextFootnote).
+						FontWeight(UIWeight(WeightSemibold)).
 						TextColor(pal.TextPrimary).
-						SingleLine()
-				})
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-					Chip(c, pal, "权限审批", ToneNeutral)
-					if toolName != "" {
-						ChipWithIcon(c, pal, "terminal", toolName, ToneNeutral)
+						SingleLine().
+						MinWidth(0)
+					if toolName != "" && !strings.EqualFold(toolName, title) {
+						ui.Text(c, toolName).
+							Font(FontMono).
+							FontSize(TextMicro).
+							TextColor(pal.TextMuted).
+							SingleLine().
+							Shrink(0)
 					}
-					Badge(c, pal, stateLabel, stateTone)
 				})
+				Badge(c, pal, stateLabel, stateTone)
 			})
 
 		if argsJSON != "" {
@@ -438,9 +466,10 @@ func ApprovalCardWithOptions(c *ui.Context, pal Palette, title, toolName, argsJS
 				FillWidth().
 				MaxHeight(220).
 				MinWidth(0).
-				Padding(8, 10).
+				Padding(8, 12).
 				Radius(RadiusBtn).
 				Background(pal.Surface0).
+				Border(1, pal.Border.Alpha(0.75)).
 				Children(func() {
 					ui.Text(c, argsJSON).
 						Font(FontMono).
@@ -565,7 +594,7 @@ func EmptyState(c *ui.Context, pal Palette, title, hint string) ui.Element {
 				})
 			ui.Text(c, title).
 				FontSize(TextHeading).
-				FontWeight(600).
+				FontWeight(UIWeight(WeightSemibold)).
 				TextColor(pal.TextPrimary).
 				TextAlign(ui.Center)
 			if hint != "" {
@@ -669,46 +698,45 @@ func UserBubbleWidthWithAttachments(c *ui.Context, pal Palette, text string, att
 	col := ui.Column(c).Selectable().
 		AlignSelf(ui.End).
 		MaxWidth(width.UserBubbleMaxWidth()).
-		Padding(10, 14).
+		Padding(11, 15).
 		Gap(6).
-		Radius(16, 16, 4, 16).
+		Radius(16).
 		Background(pal.UserBubble).
-		Border(1, pal.Border).
-		Shadow(0, 1, 2, 0, pal.ShadowSM)
-	quoteBg := pal.Surface0.Alpha(0.7)
-	if pal.Dark {
-		quoteBg = pal.Surface3.Alpha(0.6)
-	}
+		Border(1, pal.Border.Alpha(0.55))
 	return col.Children(func() {
 		if len(attachments) > 0 {
 			renderMessageAttachments(c, pal, col, attachments)
 		}
-		for _, q := range quotes {
+		if len(quotes) > 0 {
 			ui.Row(c).
-				Padding(4, 8, 4, 6).
-				Gap(7).
-				AlignItems(ui.Stretch).
-				Radius(RadiusBtnXS).
-				Background(quoteBg).
-				Clip().
+				Wrap().
+				AlignItems(ui.Center).
+				Gap(8).
 				Children(func() {
-					ui.Box(c).
-						Width(2.5).
-						Radius(2).
-						Background(pal.Brand.Alpha(0.75)).
-						Shrink(0)
-					ui.Scroll(c).
-						MaxHeight(72).
-						MinWidth(0).
-						Shrink(1).
-						Children(func() {
-							ui.Text(c, q).
-								Font(FontSans).
-								FontSize(TextMicro).
-								LineHeight(1.42).
-								TextColor(pal.TextSecondary).
-								Selectable()
-						})
+					for _, q := range quotes {
+						preview := strings.Join(strings.Fields(q), " ")
+						ui.Row(c).
+							AlignItems(ui.Center).
+							Gap(6).
+							Tooltip(q).
+							Children(func() {
+								ui.Box(c).
+									Width(2.5).
+									Height(14).
+									Radius(1.25).
+									Background(pal.Brand.Alpha(0.65)).
+									Shrink(0)
+								ui.Text(c, preview).
+									Font(FontSans).
+									FontSize(TextConversation).
+									LineHeight(LineHeightUI).
+									TextColor(pal.TextSecondary).
+									SingleLine().
+									Ellipsis("…").
+									MaxWidth(280).
+									Selectable()
+							})
+					}
 				})
 		}
 		if body != "" || (len(quotes) == 0 && len(attachments) == 0) {
@@ -718,14 +746,14 @@ func UserBubbleWidthWithAttachments(c *ui.Context, pal Palette, text string, att
 					spans = append(spans, ui.Span{Text: rest})
 				}
 				ui.RichText(c, spans...).
-					Font(FontSans).FontSize(TextUserBubble).
-					LineHeight(LineHeightConversation).
+					Font(FontSans).FontSize(TextBody).
+					LineHeight(LineHeightBody).
 					TextColor(pal.TextPrimary).
 					Selectable()
 			} else {
 				ui.Text(c, body).
-					Font(FontSans).FontSize(TextUserBubble).
-					LineHeight(LineHeightConversation).
+					Font(FontSans).FontSize(TextBody).
+					LineHeight(LineHeightBody).
 					TextColor(pal.TextPrimary).
 					Selectable()
 			}
@@ -952,26 +980,34 @@ func JumpToLatest(c *ui.Context, pal Palette, padX float32, onClick func()) ui.E
 		})
 }
 
-// AssistantBubble renders a compact Telegram-style incoming assistant bubble using
+const (
+	assistantBubblePadY float32 = 13
+	assistantBubblePadX float32 = 17
+)
+
+// AssistantBubble renders a refined warm uniform-radius assistant bubble using
 // ChatWidthMedium defaults.
 func AssistantBubble(c *ui.Context, pal Palette, body func()) ui.Element {
 	return AssistantBubbleWidth(c, pal, ChatWidthMedium, body)
 }
 
-// AssistantBubbleWidth wraps a Bot assistant reply in a Telegram-style incoming chat bubble
-// that shrink-wraps compact messages while capping wide blocks cleanly at width.AssistantBubbleMaxWidth().
+// AssistantBubbleWidth wraps a Bot assistant reply in a clean, uniform-radius
+// warm tonal bubble with comfortable padding and subtle hairline separation.
 func AssistantBubbleWidth(c *ui.Context, pal Palette, width ChatWidth, body func()) ui.Element {
+	borderCol := pal.Border.Alpha(0.72)
+	if pal.Dark {
+		borderCol = pal.Border.Alpha(0.84)
+	}
 	col := ui.Column(c).
 		AlignSelf(ui.Start).
 		MaxWidth(width.AssistantBubbleMaxWidth()).
 		MinWidth(0).
 		Clip().
-		Padding(10, 14).
-		Gap(Space2).
-		Radius(4, 16, 16, 16).
+		Padding(assistantBubblePadY, assistantBubblePadX).
+		Gap(Space3).
+		Radius(RadiusCard).
 		Background(pal.AssistantBubble).
-		Border(1, pal.Border).
-		Shadow(0, 1, 2, 0, pal.ShadowSM)
+		Border(1, borderCol)
 	if body != nil {
 		col.Children(body)
 	}

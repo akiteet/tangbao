@@ -17,8 +17,8 @@ const (
 // desktopPetOptions configures the frameless entrance Bot mascot perched on the
 // top-right edge of the Bot chat composer.
 type desktopPetOptions struct {
-	Avatar       tangma.BaoziAvatar
-	State        BaoziState
+	Avatar       tangma.CompanionAvatar
+	State        CompanionState
 	Slug         string
 	Name         string
 	Label        string // interactive hit-box accessibility label
@@ -84,12 +84,12 @@ func (m petMetrics) oval(at petPoint, w, h float32) ui.Rect {
 }
 
 // sampleDesktopPetPose returns the animated pose at tSec for state.
-func sampleDesktopPetPose(state BaoziState, tSec float64, hovered bool, pendingCount int) petPose {
+func sampleDesktopPetPose(state CompanionState, tSec float64, hovered bool, pendingCount int) petPose {
 	return composeDesktopPetPose(state, tSec, hovered, pendingCount, -1, true)
 }
 
 // staticDesktopPetPose returns the ReduceMotion static pose for state.
-func staticDesktopPetPose(state BaoziState, hovered bool, pendingCount int) petPose {
+func staticDesktopPetPose(state CompanionState, hovered bool, pendingCount int) petPose {
 	return composeDesktopPetPose(state, 0, hovered, pendingCount, -1, false)
 }
 
@@ -130,11 +130,11 @@ func idleCuriosity(t float64) float32 {
 	return float32(dir * env)
 }
 
-func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending int, clickAge float64, moving bool) petPose {
+func composeDesktopPetPose(state CompanionState, t float64, hovered bool, pending int, clickAge float64, moving bool) petPose {
 	if math.IsNaN(t) || math.IsInf(t, 0) {
 		t = 0
 	}
-	state = normalizeBaoziState(state)
+	state = normalizeCompanionState(state)
 	// Wrap phase cleanly at 1000s so frequencies stay numerically stable.
 	phase := math.Mod(t, 1000) * (2 * math.Pi)
 	wave := func(hz float64) float32 {
@@ -144,14 +144,14 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		return float32(math.Sin(phase * hz))
 	}
 	if pending > 0 {
-		state = BaoziStateConfused
+		state = CompanionStateConfused
 	}
 
 	// Calm, natural base rhythm (slow 0.22Hz breathing, grounded stance).
 	breath := wave(0.22)
 	sway := wave(0.18)
 	blink := float32(0)
-	if moving && state != BaoziStateSleeping {
+	if moving && state != CompanionStateSleeping {
 		blink = naturalBlink(t)
 	}
 
@@ -161,7 +161,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 	scarfWave := float32(0.35 * wave(0.45))
 
 	p := petPose{
-		alert: state == BaoziStateConfused,
+		alert: state == CompanionStateConfused,
 		pulse: 0.5 + 0.5*wave(0.9),
 		blink: blink,
 	}
@@ -174,7 +174,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 	fk, ff := petPoint{3.8, -5.0}, petPoint{5.2, -2.0}
 
 	switch state {
-	case BaoziStateIdle:
+	case CompanionStateIdle:
 		// Calm and grounded: gentle breathing + natural blink + rare curiosity tilt.
 		// Strictly zero vertical lift and zero repetitive toe-tapping.
 		cur := float32(0)
@@ -194,7 +194,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 			bh = petPoint{-6.0 - 1.0*ac, 5.5 - 2.6*ac}
 		}
 
-	case BaoziStateWorking:
+	case CompanionStateWorking:
 		beat, bounce := wave(2.6), wave(5.2)
 		dy, lean, tilt = 0.8+0.55*bounce, 2.4, 6.5+1.8*bounce
 		be, bh = petPoint{1.2, 3.8}, petPoint{7.5, 3.4 - 2.3*beat}
@@ -203,7 +203,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		scarfWave = 0.75 * wave(1.4)
 		p.cue, p.cueStrength = petTap, 0.45+0.35*beat
 
-	case BaoziStateThinking:
+	case CompanionStateThinking:
 		lean, tilt = -0.8, -7.2+3.2*sway
 		dy = -0.35 * breath
 		be, bh = petPoint{-4.5, 4.2}, petPoint{-1.8, 6.8}
@@ -211,7 +211,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		p.handOverHead = true
 		p.cue, p.cueStrength = petThink, 0.45+0.3*wave(0.55)
 
-	case BaoziStateSearching:
+	case CompanionStateSearching:
 		scan := wave(0.45)
 		lean, tilt, dx = 3.2, 7.5+3.5*scan, 1.3*scan
 		lookX = scan
@@ -220,7 +220,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		bk.x, fk.x = -4.4+0.9*scan, 4.8+0.9*scan
 		p.handOverHead = true
 
-	case BaoziStateConfused:
+	case CompanionStateConfused:
 		wiggle := wave(1.6)
 		dy, lean, tilt = -0.6-0.5*wave(1.6), -0.6, -5.5+2.2*wiggle
 		be, bh = petPoint{-4.5, 2.8}, petPoint{-6.5, 1.4}
@@ -228,7 +228,7 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		scarfWave = 0.65 * wiggle
 		p.cue, p.cueStrength = petWave, 0.55+0.25*wiggle
 
-	case BaoziStateHappy, BaoziStateDone:
+	case CompanionStateHappy, CompanionStateDone:
 		// Celebratory brief hop (entry mascot settles back to Idle after ~3.5s).
 		apex := (1 + wave(1.2)) * 0.5
 		lift = 3.8 * apex * apex
@@ -240,14 +240,14 @@ func composeDesktopPetPose(state BaoziState, t float64, hovered bool, pending in
 		scarfWave = 1.1 * apex
 		p.cue, p.cueStrength = petSparkle, 0.5+0.4*apex
 
-	case BaoziStateFailed:
+	case CompanionStateFailed:
 		sigh := wave(0.32)
 		dy, lean, tilt = 2.4-0.45*sigh, -1.6, -10.8+1.6*sigh
 		be, bh = petPoint{-2.4, 4.8}, petPoint{-1.8, 8.8}
 		fe, fh = petPoint{2.4, 5.2}, petPoint{1.8, 9.2}
 		bk.x, fk.x = -5.0, 5.0
 
-	case BaoziStateSleeping:
+	case CompanionStateSleeping:
 		slow := wave(0.16)
 		dx, dy, lean = 0.3*slow, 4.2-0.55*slow, -1.5
 		tilt, stretch = -10.5+2.0*slow, 0.016*slow
@@ -333,7 +333,7 @@ func drawDesktopPetFigure(
 	pal cds.Palette,
 	bmp *ui.Bitmap,
 	accent ui.Color,
-	state BaoziState,
+	state CompanionState,
 	pose petPose,
 	activeCount, pendingCount int,
 ) {
@@ -401,15 +401,15 @@ func drawDesktopPetFigure(
 	ellipse(pose.torso, 11.4, 11.2, tunic)
 
 	limb(pose.frontLeg, ink, true)
-	// Cozy scarf tail + collar wrap in Baozi's accent color.
+	// Cozy scarf tail + collar wrap in Companion's accent color.
 	line(pose.neck.add(-2.0, 1.4), pose.neck.add(-5.2, 2.8), pose.scarfTip, 2.8, accent)
 	line(pose.neck.add(-4.4, 1.4), pose.neck.add(0, 2.6), pose.neck.add(4.4, 1.2), 3.0, accent)
 	limb(pose.frontArm, ink, false)
 
-	// Enlarged frameless Baozi PNG head pivoted at the neck.
+	// Enlarged frameless Companion PNG head pivoted at the neck.
 	if bmp != nil {
 		pivot := m.point(pose.head.add(0, 15.5))
-		drawBaoziHeadFrameless(p, bmp, m.oval(pose.head, 38, 38), pivot[0], pivot[1], pose.headSX, pose.headSY, pose.headTilt, 0, 0)
+		drawCompanionHeadFrameless(p, bmp, m.oval(pose.head, 38, 38), pivot[0], pivot[1], pose.headSX, pose.headSY, pose.headTilt, 0, 0)
 		if pose.handOverHead {
 			j := pose.frontArm
 			pts := [2][2]float32{m.point(j.bend), m.point(j.tip)}
@@ -443,7 +443,7 @@ func drawDesktopPetFigure(
 
 	// Minimal frameless floating status cue (NO boxed pill or frame).
 	badge := petPoint{-18.5, -43.5}
-	if pendingCount > 0 || pose.alert || state == BaoziStateConfused {
+	if pendingCount > 0 || pose.alert || state == CompanionStateConfused {
 		dot(badge, 13.0+1.4*pose.pulse, pal.Warning.Alpha(0.22+0.12*pose.pulse))
 		dot(badge, 10.0, ui.RGB(255, 193, 87))
 		mark := ui.RGB(75, 45, 25)
@@ -457,7 +457,7 @@ func drawDesktopPetFigure(
 
 // renderDesktopPetMascot renders the frameless entrance Bot mascot (transparent
 // hit-box, zero outer pill/box frame, enlarged chibi proportions paired with
-// the frameless Baozi PNG head).
+// the frameless Companion PNG head).
 func renderDesktopPetMascot(c *ui.Context, pal cds.Palette, opts desktopPetOptions) ui.Element {
 	w := opts.Width
 	if w <= 0 {
@@ -467,12 +467,12 @@ func renderDesktopPetMascot(c *ui.Context, pal cds.Palette, opts desktopPetOptio
 	if h <= 0 {
 		h = desktopPetDefaultH
 	}
-	state := normalizeBaoziState(opts.State)
+	state := normalizeCompanionState(opts.State)
 	if opts.PendingCount > 0 {
-		state = BaoziStateConfused
+		state = CompanionStateConfused
 	}
 	bmp := resolveAvatarBitmap(opts.Avatar, state)
-	accent := resolveBaoziBodyAccent(pal, opts.Avatar)
+	accent := resolveCompanionBodyAccent(pal, opts.Avatar)
 	reduceMotion := c != nil && c.Preferences().ReduceMotion
 
 	label := opts.Label
@@ -517,18 +517,24 @@ func renderDesktopPetMascot(c *ui.Context, pal cds.Palette, opts desktopPetOptio
 				*clickPending = false
 				pose = staticDesktopPetPose(state, hovered, opts.PendingCount)
 			} else {
-				p.AnimationFrame()
 				now := p.Now()
 				if *clickPending {
 					*lastClick = now
 					*clickPending = false
 				}
-				t := now.Sub(baoziAnimEpoch).Seconds()
 				clickAge := -1.0
 				if !lastClick.IsZero() {
 					clickAge = now.Sub(*lastClick).Seconds()
 				}
-				pose = composeDesktopPetPose(state, t, hovered, opts.PendingCount, clickAge, true)
+				clickAnimating := clickAge >= 0 && clickAge < 0.35
+				activeAnim := shouldAnimateCompanionState(state, hovered) || opts.ActiveCount > 0 || opts.PendingCount > 0 || clickAnimating
+				if activeAnim {
+					p.AnimationFrame()
+					t := now.Sub(companionAnimEpoch).Seconds()
+					pose = composeDesktopPetPose(state, t, hovered, opts.PendingCount, clickAge, true)
+				} else {
+					pose = staticDesktopPetPose(state, hovered, opts.PendingCount)
+				}
 			}
 			drawDesktopPetFigure(p, r, pal, bmp, accent, state, pose, opts.ActiveCount, opts.PendingCount)
 		})

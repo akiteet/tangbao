@@ -4,17 +4,19 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"tangbao/internal/winproc"
 )
 
-// emptyGitTree is Git's well-known SHA-1 empty tree object hash.
-const emptyGitTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-
 // ComputeDiff computes a 3-layer trustworthy diff for Git repositories and
-// plain non-Git directories without ever mutating the real .git/index.
+// plain non-Git directories without ever mutating the real .git/index or .git/objects.
 func ComputeDiff(ctx context.Context, req DiffRequest) (DiffResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -61,10 +63,24 @@ func ComputeDiff(ctx context.Context, req DiffRequest) (DiffResult, error) {
 		baseRef = strings.TrimSpace(req.BaseCommit)
 	}
 	if baseRef == "" {
-		baseRef = emptyGitTree
+		baseRef, err = resolveEmptyGitTree(ctx, repoTop)
+		if err != nil {
+			return DiffResult{}, err
+		}
 	}
 
-	files, err := diffGitTrees(ctx, repoTop, baseRef, cur.TreeHash)
+	targetTree := cur.TreeHash
+	var extraEnv []string
+	if targetTree == "" || !gitTreeObjectExists(ctx, repoTop, targetTree) {
+		var cleanup func()
+		targetTree, extraEnv, cleanup, err = materializeEphemeralWorkingTree(ctx, repoTop, cur.HeadCommit)
+		if err != nil {
+			return DiffResult{}, err
+		}
+		defer cleanup()
+	}
+
+	files, err := diffGitTrees(ctx, repoTop, extraEnv, baseRef, targetTree)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -124,14 +140,33 @@ func computeTurnAttributedDiff(ctx context.Context, req DiffRequest) (DiffResult
 
 	beforeTree := turn.Before.TreeHash
 	if beforeTree == "" {
-		beforeTree = emptyGitTree
-	}
-	afterTree := after.TreeHash
-	if afterTree == "" {
-		afterTree = emptyGitTree
+		beforeTree, err = resolveEmptyGitTree(ctx, repoTop)
+		if err != nil {
+			return DiffResult{}, err
+		}
+	} else if !gitTreeObjectExists(ctx, repoTop, beforeTree) {
+		if turn.Before.HeadCommit != "" {
+			beforeTree = turn.Before.HeadCommit
+		} else {
+			beforeTree, err = resolveEmptyGitTree(ctx, repoTop)
+			if err != nil {
+				return DiffResult{}, err
+			}
+		}
 	}
 
-	allChanges, err := diffGitTrees(ctx, repoTop, beforeTree, afterTree)
+	afterTree := after.TreeHash
+	var extraEnv []string
+	if afterTree == "" || !gitTreeObjectExists(ctx, repoTop, afterTree) {
+		var cleanup func()
+		afterTree, extraEnv, cleanup, err = materializeEphemeralWorkingTree(ctx, repoTop, after.HeadCommit)
+		if err != nil {
+			return DiffResult{}, err
+		}
+		defer cleanup()
+	}
+
+	allChanges, err := diffGitTrees(ctx, repoTop, extraEnv, beforeTree, afterTree)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -141,7 +176,7 @@ func computeTurnAttributedDiff(ctx context.Context, req DiffRequest) (DiffResult
 		changedPaths = append(changedPaths, fc.Path)
 	}
 
-	mergeOnly := upstreamMergeOnlyFiles(ctx, repoTop, turn.Before.HeadCommit, after.HeadCommit, afterTree, changedPaths)
+	mergeOnly := upstreamMergeOnlyFilesEnv(ctx, repoTop, extraEnv, turn.Before.HeadCommit, after.HeadCommit, afterTree, changedPaths)
 
 	res := DiffResult{
 		Scope:   ScopeTurnAttributed,
@@ -182,23 +217,181 @@ func computeTurnAttributedDiff(ctx context.Context, req DiffRequest) (DiffResult
 }
 
 func gitRepoTop(ctx context.Context, cwd string) (string, error) {
-	out, err := gitExec(ctx, cwd, "rev-parse", "--show-toplevel")
+	out, err := gitExecEnv(ctx, cwd, nil, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", err
 	}
 	return filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(out)))), nil
 }
 
-func diffGitTrees(ctx context.Context, repoTop, treeA, treeB string) ([]FileChange, error) {
+func resolveEmptyGitTree(ctx context.Context, repoTop string) (string, error) {
+	out, err := gitExecEnv(ctx, repoTop, nil, "hash-object", "-t", "tree", os.DevNull)
+	if err != nil {
+		return "", fmt.Errorf("resolve empty tree: %w", err)
+	}
+	hash := strings.TrimSpace(string(out))
+	if hash == "" {
+		return "", fmt.Errorf("resolve empty tree: empty output")
+	}
+	return hash, nil
+}
+
+func gitTreeObjectExists(ctx context.Context, repoTop, treeHash string) bool {
+	if strings.TrimSpace(treeHash) == "" || strings.HasPrefix(treeHash, "-") {
+		return false
+	}
+	_, err := gitExecEnv(ctx, repoTop, nil, "cat-file", "-e", treeHash+"^{tree}")
+	return err == nil
+}
+
+func materializeEphemeralWorkingTree(ctx context.Context, repoTop, headCommit string) (string, []string, func(), error) {
+	objOut, err := gitExecEnv(ctx, repoTop, nil, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	realObj := filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(objOut))))
+
+	tmpDir, err := os.MkdirTemp("", "tangbao-codediff-*")
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("create temp diff dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	tmpIndex := filepath.Join(tmpDir, "index")
+	tmpObj := filepath.Join(tmpDir, "objects")
+	if err := os.MkdirAll(tmpObj, 0o700); err != nil {
+		cleanup()
+		return "", nil, nil, fmt.Errorf("create temp objects dir: %w", err)
+	}
+
+	altDirs := realObj
+	if existing := strings.TrimSpace(os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES")); existing != "" {
+		altDirs = realObj + string(os.PathListSeparator) + existing
+	}
+	objEnv := []string{
+		"GIT_OBJECT_DIRECTORY=" + tmpObj,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + altDirs,
+	}
+	indexEnv := append([]string{"GIT_INDEX_FILE=" + tmpIndex}, objEnv...)
+
+	if headCommit != "" {
+		if _, err := gitExecEnv(ctx, repoTop, indexEnv, "read-tree", headCommit); err != nil {
+			cleanup()
+			return "", nil, nil, err
+		}
+	} else {
+		if _, err := gitExecEnv(ctx, repoTop, indexEnv, "read-tree", "--empty"); err != nil {
+			cleanup()
+			return "", nil, nil, err
+		}
+	}
+	if _, err := gitExecEnv(ctx, repoTop, indexEnv, "add", "-A"); err != nil {
+		cleanup()
+		return "", nil, nil, err
+	}
+	out, err := gitExecEnv(ctx, repoTop, indexEnv, "write-tree")
+	if err != nil {
+		cleanup()
+		return "", nil, nil, err
+	}
+	return strings.TrimSpace(string(out)), objEnv, cleanup, nil
+}
+
+func upstreamMergeOnlyFilesEnv(ctx context.Context, repoTop string, extraEnv []string, beforeHead, afterHead, afterTree string, changedPaths []string) map[string]bool {
+	result := make(map[string]bool)
+	if beforeHead == "" || afterHead == "" || beforeHead == afterHead || afterTree == "" || len(changedPaths) == 0 {
+		return result
+	}
+	out, err := gitExecEnv(ctx, repoTop, extraEnv, "rev-list", "--merges", "--parents", beforeHead+".."+afterHead)
+	if err != nil {
+		return result
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n"), "\n")
+	var upstreamParents []string
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 {
+			upstreamParents = append(upstreamParents, fields[2:]...)
+		}
+	}
+	if len(upstreamParents) == 0 {
+		return result
+	}
+	for _, parent := range upstreamParents {
+		diffOut, err := gitExecEnv(ctx, repoTop, extraEnv, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", parent, afterTree)
+		if err != nil {
+			continue
+		}
+		differsFromParent := make(map[string]bool)
+		for _, raw := range bytes.Split(diffOut, []byte{0}) {
+			if len(raw) > 0 {
+				differsFromParent[filepath.ToSlash(string(raw))] = true
+			}
+		}
+		for _, p := range changedPaths {
+			if !differsFromParent[p] {
+				result[p] = true
+			}
+		}
+	}
+	return result
+}
+
+func gitExecEnv(ctx context.Context, root string, extraEnv []string, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
+	winproc.Hide(cmd)
+	env := os.Environ()
+	env = setEnvVar(env, "LC_ALL", "C")
+	env = setEnvVar(env, "LANG", "C")
+	env = setEnvVar(env, "LANGUAGE", "C")
+	for _, kv := range extraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env = setEnvVar(env, k, v)
+		}
+	}
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return out, nil
+}
+
+func setEnvVar(base []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if runtime.GOOS == "windows" {
+			if len(kv) >= len(prefix) && strings.EqualFold(kv[:len(prefix)], prefix) {
+				continue
+			}
+		} else if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+value)
+}
+
+func diffGitTrees(ctx context.Context, repoTop string, extraEnv []string, treeA, treeB string) ([]FileChange, error) {
 	if treeA == treeB {
 		return nil, nil
 	}
 
-	statusOut, err := gitExec(ctx, repoTop, "diff-tree", "-r", "-M", "--no-commit-id", "--name-status", "-z", treeA, treeB)
+	statusOut, err := gitExecEnv(ctx, repoTop, extraEnv, "diff-tree", "-r", "-M", "--no-commit-id", "--name-status", "-z", treeA, treeB)
 	if err != nil {
 		return nil, err
 	}
-	numstatOut, err := gitExec(ctx, repoTop, "diff-tree", "-r", "-M", "--no-commit-id", "--numstat", "-z", treeA, treeB)
+	numstatOut, err := gitExecEnv(ctx, repoTop, extraEnv, "diff-tree", "-r", "-M", "--no-commit-id", "--numstat", "-z", treeA, treeB)
 	if err != nil {
 		return nil, err
 	}
@@ -282,11 +475,11 @@ func diffGitTrees(ctx context.Context, repoTop, treeA, treeB string) ([]FileChan
 			fc.Deletions = st.del
 		}
 		if !fc.IsBinary {
-			patchArgs := []string{"diff", "--no-ext-diff", treeA, treeB, "--", fc.Path}
+			patchArgs := []string{"--literal-pathspecs", "diff", "--no-ext-diff", treeA, treeB, "--", fc.Path}
 			if fc.OldPath != "" {
 				patchArgs = append(patchArgs, fc.OldPath)
 			}
-			if patchOut, patchErr := gitExec(ctx, repoTop, patchArgs...); patchErr == nil {
+			if patchOut, patchErr := gitExecEnv(ctx, repoTop, extraEnv, patchArgs...); patchErr == nil {
 				fc.Patch = string(patchOut)
 			}
 		}

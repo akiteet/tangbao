@@ -116,6 +116,11 @@ func (s *Service) SaveVerifyCommands(ctx context.Context, projectID string, comm
 	return s.db.SaveProjectVerifyCommands(ctx, projectID, commands)
 }
 
+// UpdateProjectDisplay stores the sidebar monogram text and color for a project.
+func (s *Service) UpdateProjectDisplay(ctx context.Context, projectID, badgeText, badgeColor string) error {
+	return s.db.UpdateProjectDisplay(ctx, projectID, badgeText, badgeColor)
+}
+
 // --- Migration ---
 
 func (s *Service) MigrateLegacyTasks(ctx context.Context, rawTasksJSON string, legacyProjects []codedb.LegacyProject) (codedb.MigrationReport, error) {

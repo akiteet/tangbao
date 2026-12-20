@@ -287,3 +287,48 @@ func TestParseModelSpecsRetainsImageCapability(t *testing.T) {
 		t.Fatalf("unexpected specs: %+v", specs)
 	}
 }
+
+func TestIsOfficialGeminiHost(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"https://generativelanguage.googleapis.com/v1beta", true},
+		{"HTTPS://GenerativeLanguage.GoogleAPIs.com:443/v1beta/openai", true},
+		{"http://generativelanguage.googleapis.com/v1beta", false},
+		{"https://evil.com/generativelanguage.googleapis.com/v1", false},
+		{"https://generativelanguage.googleapis.com.evil.com/v1beta", false},
+		{"https://user@generativelanguage.googleapis.com/v1beta", false},
+		{"https://evil.com/?q=generativelanguage.googleapis.com", false},
+	} {
+		if got := isOfficialGeminiHost(tc.raw); got != tc.want {
+			t.Errorf("isOfficialGeminiHost(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+	if isGeminiNativeBaseURL("https://evil.com/generativelanguage.googleapis.com/v1") {
+		t.Fatal("spoofed path containing generativelanguage.googleapis.com must not match isGeminiNativeBaseURL")
+	}
+}
+
+func TestImageFallbackModelOverrides(t *testing.T) {
+	if got := FallbackGeminiImageModel(); got != DefaultGeminiImageModel {
+		t.Fatalf("default FallbackGeminiImageModel() = %q, want %q", got, DefaultGeminiImageModel)
+	}
+	if got := FallbackOpenAIImageModel(); got != DefaultOpenAIImageModel {
+		t.Fatalf("default FallbackOpenAIImageModel() = %q, want %q", got, DefaultOpenAIImageModel)
+	}
+
+	t.Setenv("TANGBAO_GEMINI_IMAGE_MODEL", "models/gemini-3-pro-image")
+	t.Setenv("TANGBAO_OPENAI_IMAGE_MODEL", "gpt-image-2")
+
+	if got := FallbackGeminiImageModel(); got != "gemini-3-pro-image" {
+		t.Fatalf("override FallbackGeminiImageModel() = %q, want gemini-3-pro-image", got)
+	}
+	if got := FallbackOpenAIImageModel(); got != "gpt-image-2" {
+		t.Fatalf("override FallbackOpenAIImageModel() = %q, want gpt-image-2", got)
+	}
+	ep, _, err := geminiImageEndpoint("https://generativelanguage.googleapis.com/v1beta", "")
+	if err != nil || !strings.Contains(ep, "/models/gemini-3-pro-image:generateContent") {
+		t.Fatalf("geminiImageEndpoint empty model with override = (%q, %v)", ep, err)
+	}
+}

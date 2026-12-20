@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"tangbao/agent"
@@ -31,9 +32,9 @@ func openEngine(t *testing.T, index *indexdb.DB, options Options) (*Engine, stri
 	return e, dir
 }
 
-func startSession(t *testing.T, e *Engine, baozi, logName string) *Session {
+func startSession(t *testing.T, e *Engine, companion, logName string) *Session {
 	t.Helper()
-	s, err := e.StartSession(baozi, SessionKindBaozi, logName)
+	s, err := e.StartSession(companion, SessionKindCompanion, logName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,14 +67,14 @@ func read(t *testing.T, path string) string {
 }
 
 func TestRememberQuotaAndJournal(t *testing.T) {
-	e, dir := openEngine(t, nil, Options{UserQuotaBytes: 40, BaoziQuotaBytes: 40})
+	e, dir := openEngine(t, nil, Options{UserQuotaBytes: 40, CompanionQuotaBytes: 40})
 	s := startSession(t, e, "red", "")
 	a := remember(t, s, RememberRequest{Text: "short note", Target: TargetUser})
 	b := remember(t, s, RememberRequest{Text: strings.Repeat("b", 24)})
 	if a.ID != "[U1]" || a.Warning != "" || b.ID != "[B1]" || !strings.Contains(b.Warning, "topics/<slug>.md") {
 		t.Fatalf("unexpected quota results: %+v, %+v", a, b)
 	}
-	memoryPath := filepath.Join(dir, "baozis", "red", "MEMORY.md")
+	memoryPath := filepath.Join(dir, "companions", "red", "MEMORY.md")
 	before := read(t, memoryPath)
 	if len(before) != 32 {
 		t.Fatalf("expected an exact 80%% boundary, got %d bytes", len(before))
@@ -83,7 +84,7 @@ func TestRememberQuotaAndJournal(t *testing.T) {
 		t.Fatalf("expected quota rejection without mutation, got %+v, %v", full, err)
 	}
 	topic := remember(t, s, RememberRequest{Topic: "details", Text: strings.Repeat("details ", 20)})
-	if topic.ID != "" || topic.Path != "baozis/red/topics/details.md" {
+	if topic.ID != "" || topic.Path != "companions/red/topics/details.md" {
 		t.Fatalf("unexpected topic result: %+v", topic)
 	}
 	for _, request := range []ForgetRequest{{ID: b.ID}, {Topic: "details"}, {ID: a.ID}} {
@@ -98,20 +99,20 @@ func TestRememberQuotaAndJournal(t *testing.T) {
 		t.Fatalf("topic remains on disk: %v", err)
 	}
 	if got := read(t, memoryPath); got != "" {
-		t.Fatalf("Baozi memory after forget: %q", got)
+		t.Fatalf("Companion memory after forget: %q", got)
 	}
 	other := startSession(t, e, "blue", "")
 	if got := remember(t, other, RememberRequest{Text: "new user", Target: TargetUser}); got.ID != "[U2]" {
 		t.Fatalf("reused global ID: %+v", got)
 	}
-	log := read(t, filepath.Join(dir, "baozis", "red", "journal.jsonl"))
+	log := read(t, filepath.Join(dir, "companions", "red", "journal.jsonl"))
 	decoder := json.NewDecoder(strings.NewReader(log))
 	for i, want := range []journalEntry{
 		{Action: "remember", Path: userFile, ID: "[U1]"},
-		{Action: "remember", Path: "baozis/red/MEMORY.md", ID: "[B1]"},
-		{Action: "remember", Path: "baozis/red/topics/details.md"},
-		{Action: "forget", Path: "baozis/red/MEMORY.md", ID: "[B1]"},
-		{Action: "forget", Path: "baozis/red/topics/details.md"},
+		{Action: "remember", Path: "companions/red/MEMORY.md", ID: "[B1]"},
+		{Action: "remember", Path: "companions/red/topics/details.md"},
+		{Action: "forget", Path: "companions/red/MEMORY.md", ID: "[B1]"},
+		{Action: "forget", Path: "companions/red/topics/details.md"},
 		{Action: "forget", Path: userFile, ID: "[U1]"},
 	} {
 		var got journalEntry
@@ -130,7 +131,7 @@ func TestRememberQuotaAndJournal(t *testing.T) {
 func TestForgetMultilineAndStableID(t *testing.T) {
 	e, dir := openEngine(t, nil, Options{})
 	s := startSession(t, e, "red", "")
-	memoryPath := filepath.Join(dir, "baozis", "red", "MEMORY.md")
+	memoryPath := filepath.Join(dir, "companions", "red", "MEMORY.md")
 	write(t, memoryPath, "# Existing notes\n- [B9] Existing entry\n")
 	a := remember(t, s, RememberRequest{Text: "first line\n\n- [B99] nested text"})
 	b := remember(t, s, RememberRequest{Text: "independent entry"})
@@ -165,15 +166,15 @@ func TestInvalidPaths(t *testing.T) {
 		if err := s.Forget(ForgetRequest{Topic: slug}); err == nil {
 			t.Errorf("forget accepted topic %q", slug)
 		}
-		if _, err := e.StartSession(slug, SessionKindBaozi, ""); err == nil {
-			t.Errorf("session accepted Baozi %q", slug)
+		if _, err := e.StartSession(slug, SessionKindCompanion, ""); err == nil {
+			t.Errorf("session accepted Companion %q", slug)
 		}
 	}
-	if _, err := e.StartSession("red", SessionKindBaozi, "../journal.jsonl"); err == nil {
+	if _, err := e.StartSession("red", SessionKindCompanion, "../journal.jsonl"); err == nil {
 		t.Error("session accepted a path outside sessions")
 	}
 	if err := e.ExportZIP(io.Discard, "../red"); err == nil {
-		t.Error("export accepted an invalid Baozi")
+		t.Error("export accepted an invalid Companion")
 	}
 }
 
@@ -182,7 +183,7 @@ func TestSymlinkPaths(t *testing.T) {
 	s := startSession(t, e, "red", "current.jsonl")
 	outside := filepath.Join(t.TempDir(), "outside.md")
 	write(t, outside, "private")
-	link := filepath.Join(dir, "baozis", "red", "topics", "escape.md")
+	link := filepath.Join(dir, "companions", "red", "topics", "escape.md")
 	if err := os.Symlink(outside, link); err != nil {
 		t.Skipf("cannot create file symlink: %v", err)
 	}
@@ -222,14 +223,14 @@ func TestAuditUnavailablePreventsChanges(t *testing.T) {
 	e, dir := openEngine(t, nil, Options{})
 	s := startSession(t, e, "red", "")
 	remember(t, s, RememberRequest{Topic: "details", Text: "retained"})
-	journal := filepath.Join(dir, "baozis", "red", "journal.jsonl")
+	journal := filepath.Join(dir, "companions", "red", "journal.jsonl")
 	if err := os.Remove(journal); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Forget(ForgetRequest{Topic: "details"}); err == nil {
 		t.Fatal("deleted a topic without its audit journal")
 	}
-	if got := read(t, filepath.Join(dir, "baozis", "red", "topics", "details.md")); got != "retained\n" {
+	if got := read(t, filepath.Join(dir, "companions", "red", "topics", "details.md")); got != "retained\n" {
 		t.Fatalf("topic changed without audit trail: %q", got)
 	}
 }
@@ -245,7 +246,7 @@ func TestScopedRecall(t *testing.T) {
 	blue := startSession(t, e, "blue", "conversation.jsonl")
 	for _, s := range []*Session{red, blue} {
 		remember(t, s, RememberRequest{Topic: "glossary", Text: "Unique 英语词组"})
-		write(t, s.LogPath(), `{"role":"user","content":"Unique 英语词组","msg_id":"`+s.baozi+`"}`+"\n")
+		write(t, s.LogPath(), `{"role":"user","content":"Unique 英语词组","msg_id":"`+s.companion+`"}`+"\n")
 	}
 	remember(t, blue, RememberRequest{Text: "Unique", Target: TargetUser})
 	for _, keyword := range []string{"u", "UN", "Unique", "英", "英语", "英语词组"} {
@@ -259,7 +260,7 @@ func TestScopedRecall(t *testing.T) {
 				wantTopics++
 			}
 			if len(current.Topics) != wantTopics || len(current.Messages) != 1 || current.Messages[0].MsgID != "red" {
-				t.Fatalf("current Baozi results: %+v", current)
+				t.Fatalf("current Companion results: %+v", current)
 			}
 			all, err := red.Recall(t.Context(), RecallRequest{Keyword: keyword, Scope: ScopeAll})
 			if err != nil || len(all.Topics) != wantTopics+1 || len(all.Messages) != 2 {
@@ -274,13 +275,13 @@ func TestScopedRecall(t *testing.T) {
 	if err != nil || len(current.Topics) != 0 {
 		t.Fatalf("forgotten topic was recalled: %+v, %v", current, err)
 	}
-	write(t, filepath.Join(dir, "baozis", "red", "topics", "manual.md"), "手工编辑")
+	write(t, filepath.Join(dir, "companions", "red", "topics", "manual.md"), "手工编辑")
 	current, err = red.Recall(t.Context(), RecallRequest{Keyword: "手工"})
 	if err != nil || len(current.Topics) != 1 {
 		t.Fatalf("manual edit was not recalled: %+v, %v", current, err)
 	}
 
-	// Force the first index page to contain only another Baozi's messages.
+	// Force the first index page to contain only another Companion's messages.
 	var many strings.Builder
 	for i := 0; i < indexdb.MaxPageSize+1; i++ {
 		fmt.Fprintf(&many, "{\"role\":\"user\",\"content\":\"boundary\",\"msg_id\":\"blue-%d\"}\n", i)
@@ -326,19 +327,19 @@ func TestFrozenSnapshot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "rooms")); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dir, "baozis", "red", "persona.md"), "First persona\n")
+	write(t, filepath.Join(dir, "companions", "red", "persona.md"), "First persona\n")
 	s := startSession(t, e, "red", "")
 	remember(t, s, RememberRequest{Target: TargetUser, Text: "user note"})
-	remember(t, s, RememberRequest{Text: "Baozi note"})
+	remember(t, s, RememberRequest{Text: "Companion note"})
 	remember(t, s, RememberRequest{Topic: "details", Text: "Topic note"})
-	write(t, filepath.Join(dir, "baozis", "red", "persona.md"), "Edited persona\n")
+	write(t, filepath.Join(dir, "companions", "red", "persona.md"), "Edited persona\n")
 	if got := initial.FrozenSnapshot(); got != (Snapshot{}) {
 		t.Fatalf("first session changed: %+v", got)
 	}
 	if got := s.FrozenSnapshot(); got != (Snapshot{Persona: "First persona\n"}) {
 		t.Fatalf("second session changed: %+v", got)
 	}
-	want := Snapshot{User: "- [U1] user note\n", Persona: "Edited persona\n", Memory: "- [B1] Baozi note\n"}
+	want := Snapshot{User: "- [U1] user note\n", Persona: "Edited persona\n", Memory: "- [B1] Companion note\n"}
 	if got := startSession(t, e, "red", "").FrozenSnapshot(); got != want {
 		t.Fatalf("new session snapshot: %+v", got)
 	}
@@ -358,7 +359,7 @@ func TestPlainTextZIP(t *testing.T) {
 	remember(t, blue, RememberRequest{Topic: "details", Text: "blue text"})
 	remember(t, red, RememberRequest{Target: TargetUser, Text: "global text"})
 	write(t, red.LogPath(), `{"role":"user","content":"red message"}`+"\n")
-	for _, path := range []string{"secrets.bin", "index.db", "baozis/red/secrets.bin", "baozis/red/topics/secrets.bin", "baozis/red/sessions/attachment.png", "rooms/secrets.bin"} {
+	for _, path := range []string{"secrets.bin", "index.db", "companions/red/secrets.bin", "companions/red/topics/secrets.bin", "companions/red/sessions/attachment.png", "rooms/secrets.bin"} {
 		write(t, filepath.Join(dir, filepath.FromSlash(path)), "secret-bytes")
 	}
 	for _, slug := range []string{"red", ""} {
@@ -385,16 +386,16 @@ func TestPlainTextZIP(t *testing.T) {
 			}
 			files[f.Name] = string(body)
 		}
-		if len(files) == 0 || files["baozis/red/topics/details.md"] != "red text\n" ||
-			files["baozis/red/journal.jsonl"] == "" || files["baozis/red/sessions/roomless.jsonl"] != read(t, red.LogPath()) {
+		if len(files) == 0 || files["companions/red/topics/details.md"] != "red text\n" ||
+			files["companions/red/journal.jsonl"] == "" || files["companions/red/sessions/roomless.jsonl"] != read(t, red.LogPath()) {
 			t.Fatalf("incomplete archive for %q: %v", slug, files)
 		}
 		if slug == "" {
-			if files["baozis/blue/topics/details.md"] != "blue text\n" || files[userFile] != "- [U1] global text\n" {
+			if files["companions/blue/topics/details.md"] != "blue text\n" || files[userFile] != "- [U1] global text\n" {
 				t.Fatalf("incomplete global archive: %v", files)
 			}
 		} else if len(files) != 5 {
-			t.Fatalf("unexpected single-Baozi archive: %v", files)
+			t.Fatalf("unexpected single-Companion archive: %v", files)
 		}
 	}
 }
@@ -421,7 +422,7 @@ func TestArchiveEpochHiddenAndLegacyMigration(t *testing.T) {
 	if err := s.ArchiveEpoch(t.Context(), marker); err != nil {
 		t.Fatal(err)
 	}
-	topicEntries, err := os.ReadDir(filepath.Join(dir, "baozis", "red", "topics"))
+	topicEntries, err := os.ReadDir(filepath.Join(dir, "companions", "red", "topics"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -430,7 +431,7 @@ func TestArchiveEpochHiddenAndLegacyMigration(t *testing.T) {
 			t.Fatalf("ArchiveEpoch polluted topics/: %s", entry.Name())
 		}
 	}
-	epochEntries, err := os.ReadDir(filepath.Join(dir, "baozis", "red", ".epochs"))
+	epochEntries, err := os.ReadDir(filepath.Join(dir, "companions", "red", ".epochs"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +440,7 @@ func TestArchiveEpochHiddenAndLegacyMigration(t *testing.T) {
 	}
 
 	// Legacy epoch-*.md files in topics/ must be migrated to .epochs/ on StartSession.
-	legacyPath := filepath.Join(dir, "baozis", "red", "topics", "epoch-legacy1234.md")
+	legacyPath := filepath.Join(dir, "companions", "red", "topics", "epoch-legacy1234.md")
 	write(t, legacyPath, "# main · Epoch 1\n\nLegacy-epoch-token content\n")
 	// Even before StartSession migration runs, ListTopics must exclude epoch-*.md.
 	listedBefore, err := e.ListTopics("red")
@@ -454,7 +455,7 @@ func TestArchiveEpochHiddenAndLegacyMigration(t *testing.T) {
 	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy epoch file was not migrated out of topics/: %v", err)
 	}
-	if got := read(t, filepath.Join(dir, "baozis", "red", ".epochs", "epoch-legacy1234.md")); !strings.Contains(got, "Legacy-epoch-token") {
+	if got := read(t, filepath.Join(dir, "companions", "red", ".epochs", "epoch-legacy1234.md")); !strings.Contains(got, "Legacy-epoch-token") {
 		t.Fatalf("migrated epoch content mismatch: %q", got)
 	}
 
@@ -492,9 +493,9 @@ func TestRememberDeduplicationPruneAndManagement(t *testing.T) {
 	}
 
 	// Manually inject a duplicate line and extra blank lines, then prune.
-	memPath := filepath.Join(dir, "baozis", "red", "MEMORY.md")
+	memPath := filepath.Join(dir, "companions", "red", "MEMORY.md")
 	write(t, memPath, "- [B1] Use vendor mode for go test\n\n\n- [B2] use vendor mode for go test\n- [B3] Keep PRs small\n")
-	removed, err := e.PruneMemory("red", TargetBaozi)
+	removed, err := e.PruneMemory("red", TargetCompanion)
 	if err != nil || removed != 1 {
 		t.Fatalf("PruneMemory = %d, %v; want 1, nil", removed, err)
 	}
@@ -525,7 +526,7 @@ func TestRememberDeduplicationPruneAndManagement(t *testing.T) {
 }
 
 func TestStatsAndAutoRecallScoringBudgetDedup(t *testing.T) {
-	e, _ := openEngine(t, nil, Options{UserQuotaBytes: 4096, BaoziQuotaBytes: 4096})
+	e, _ := openEngine(t, nil, Options{UserQuotaBytes: 4096, CompanionQuotaBytes: 4096})
 	s := startSession(t, e, "red", "main.jsonl")
 
 	remember(t, s, RememberRequest{Target: TargetUser, Text: "User prefers warm terracotta UI"})
@@ -585,5 +586,195 @@ func TestStatsAndAutoRecallScoringBudgetDedup(t *testing.T) {
 	})
 	if err != nil || len(empty.Items) != 0 || empty.ContextText != "" {
 		t.Fatalf("expected excluded-only match to be skipped, got %+v, %v", empty, err)
+	}
+}
+
+func TestRecallSQLCompanionIsolationAndSharedUser(t *testing.T) {
+	index, err := indexdb.Open(t.Context(), filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	e, dir := openEngine(t, index, Options{UserQuotaBytes: 4096, CompanionQuotaBytes: 4096})
+	alpha := startSession(t, e, "alpha", "main.jsonl")
+	beta := startSession(t, e, "beta", "main.jsonl")
+
+	// Companion alpha has > MaxPageSize matching topics, an epoch archive, and messages.
+	for i := 0; i < indexdb.MaxPageSize+20; i++ {
+		remember(t, alpha, RememberRequest{
+			Topic: fmt.Sprintf("note-%03d", i),
+			Text:  fmt.Sprintf("alpha-only needle token %d", i),
+		})
+	}
+	if err := alpha.ArchiveEpoch(t.Context(), agent.Message{
+		Role: "system", Name: agent.ContextSummaryName, Epoch: 1,
+		Content: "alpha-epoch needle token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var alphaMsgs strings.Builder
+	for i := 0; i < indexdb.MaxPageSize+20; i++ {
+		fmt.Fprintf(&alphaMsgs, "{\"role\":\"user\",\"content\":\"needle token %d\",\"msg_id\":\"alpha-%d\"}\n", i, i)
+	}
+	write(t, alpha.LogPath(), alphaMsgs.String())
+
+	// Shared USER.md and beta's own topics, epoch archive, and messages.
+	remember(t, alpha, RememberRequest{Target: TargetUser, Text: "shared needle token in user"})
+	remember(t, beta, RememberRequest{Topic: "beta-a", Text: "beta topic a needle token"})
+	remember(t, beta, RememberRequest{Topic: "beta-b", Text: "beta topic b needle token"})
+	if err := beta.ArchiveEpoch(t.Context(), agent.Message{
+		Role: "system", Name: agent.ContextSummaryName, Epoch: 1,
+		Content: "beta-epoch needle token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	write(t, beta.LogPath(), "{\"role\":\"user\",\"content\":\"needle token beta 1\",\"msg_id\":\"beta-1\"}\n"+
+		"{\"role\":\"assistant\",\"content\":\"needle token beta 2\",\"msg_id\":\"beta-2\"}\n")
+
+	// Trigger alpha indexing first so SQLite is populated with > MaxPageSize alpha hits.
+	if _, err := alpha.Recall(t.Context(), RecallRequest{Keyword: "needle"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// beta.Recall must return USER.md + beta's topics + beta's .epochs, never alpha's.
+	allBeta, err := beta.Recall(t.Context(), RecallRequest{Keyword: "needle", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allBeta.Topics) != 4 || len(allBeta.Messages) != 2 {
+		t.Fatalf("unexpected beta recall counts: topics=%d messages=%d (%+v)", len(allBeta.Topics), len(allBeta.Messages), allBeta)
+	}
+	for _, hit := range allBeta.Topics {
+		if strings.Contains(hit.Path, "alpha") {
+			t.Fatalf("beta topic recall leaked alpha hit: %+v", hit)
+		}
+	}
+	for _, hit := range allBeta.Messages {
+		if hit.CompanionID != "beta" {
+			t.Fatalf("beta message recall leaked foreign hit: %+v", hit)
+		}
+	}
+
+	// Verify SQL pagination on beta works accurately even with 120+ alpha hits.
+	page1, err := beta.Recall(t.Context(), RecallRequest{Keyword: "needle", Limit: 2, Offset: 1})
+	if err != nil || len(page1.Topics) != 2 || len(page1.Messages) != 1 || page1.Messages[0].MsgID != "beta-2" {
+		t.Fatalf("beta paginated recall mismatch: %+v, %v", page1, err)
+	}
+
+	// External deletion of a topic file must be pruned from the index on next Recall.
+	if err := os.Remove(filepath.Join(dir, "companions", "beta", "topics", "beta-b.md")); err != nil {
+		t.Fatal(err)
+	}
+	afterDelete, err := beta.Recall(t.Context(), RecallRequest{Keyword: "needle", Limit: 20})
+	if err != nil || len(afterDelete.Topics) != 3 {
+		t.Fatalf("expected deleted topic pruned on recall, got %d topics (%+v), err=%v", len(afterDelete.Topics), afterDelete.Topics, err)
+	}
+}
+
+func TestConcurrentRecallAndRemember(t *testing.T) {
+	index, err := indexdb.Open(t.Context(), filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+
+	e, _ := openEngine(t, index, Options{UserQuotaBytes: 8192, CompanionQuotaBytes: 8192})
+	red := startSession(t, e, "red", "main.jsonl")
+	blue := startSession(t, e, "blue", "main.jsonl")
+	remember(t, red, RememberRequest{Topic: "shared", Text: "concurrent recall alpha"})
+	remember(t, blue, RememberRequest{Topic: "shared", Text: "concurrent recall beta"})
+	write(t, red.LogPath(), `{"role":"user","content":"concurrent message red","msg_id":"r1"}`+"\n")
+	write(t, blue.LogPath(), `{"role":"user","content":"concurrent message blue","msg_id":"b1"}`+"\n")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			s := red
+			if id%2 == 1 {
+				s = blue
+			}
+			for j := 0; j < 5; j++ {
+				res, err := s.Recall(t.Context(), RecallRequest{Keyword: "concurrent"})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(res.Topics) == 0 || len(res.Messages) == 0 {
+					errs <- fmt.Errorf("empty recall result for %s: %+v", s.Companion(), res)
+					return
+				}
+				if _, err := s.AutoRecall(t.Context(), "concurrent recall", AutoRecallOptions{}); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := e.Stats(s.Companion()); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			if _, err := red.Remember(RememberRequest{Topic: fmt.Sprintf("extra-%d", i), Text: "concurrent extra"}); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkRecallScopedWithNoisyNeighbor(b *testing.B) {
+	index, err := indexdb.Open(b.Context(), filepath.Join(b.TempDir(), "index.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer index.Close()
+
+	e, err := Open(b.TempDir(), index, Options{UserQuotaBytes: 8192, CompanionQuotaBytes: 8192})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+
+	alpha, err := e.StartSession("alpha", SessionKindCompanion, "main.jsonl")
+	if err != nil {
+		b.Fatal(err)
+	}
+	beta, err := e.StartSession("beta", SessionKindCompanion, "main.jsonl")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := alpha.Remember(RememberRequest{
+			Topic: fmt.Sprintf("t-%03d", i),
+			Text:  fmt.Sprintf("benchtarget noisy %d", i),
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := beta.Remember(RememberRequest{Topic: "target", Text: "benchtarget beta"}); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := beta.Recall(b.Context(), RecallRequest{Keyword: "benchtarget"}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := beta.Recall(b.Context(), RecallRequest{Keyword: "benchtarget", Limit: 5})
+		if err != nil || len(res.Topics) != 1 {
+			b.Fatalf("unexpected recall result: %+v, %v", res, err)
+		}
 	}
 }

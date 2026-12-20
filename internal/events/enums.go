@@ -440,7 +440,7 @@ type MemoryScope string
 
 const (
 	MemoryScopeSession   MemoryScope = "session"
-	MemoryScopeBaozi     MemoryScope = "baozi"
+	MemoryScopeCompanion     MemoryScope = "companion"
 	MemoryScopeWorkspace MemoryScope = "workspace"
 	MemoryScopeGlobal    MemoryScope = "global"
 )
@@ -448,7 +448,7 @@ const (
 // Valid reports whether s is a known memory scope.
 func (s MemoryScope) Valid() bool {
 	switch s {
-	case MemoryScopeSession, MemoryScopeBaozi, MemoryScopeWorkspace, MemoryScopeGlobal:
+	case MemoryScopeSession, MemoryScopeCompanion, MemoryScopeWorkspace, MemoryScopeGlobal:
 		return true
 	default:
 		return false

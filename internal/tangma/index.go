@@ -72,6 +72,49 @@ func SessionMetadata(stateDir, tabID string) (SessionEntry, bool, error) {
 	return entry, ok, nil
 }
 
+// AllSessionMetadata returns stored index entries for tabIDs using a single
+// lock acquisition and reading each session directory's index.json at most once.
+func AllSessionMetadata(stateDir string, tabIDs []string) map[string]SessionEntry {
+	if stateDir == "" || len(tabIDs) == 0 {
+		return nil
+	}
+	type target struct {
+		tabID string
+		dir   string
+		key   string
+	}
+	targets := make([]target, 0, len(tabIDs))
+	for _, tabID := range tabIDs {
+		path, err := SessionPath(stateDir, tabID)
+		if err != nil {
+			continue
+		}
+		targets = append(targets, target{
+			tabID: tabID,
+			dir:   filepath.Dir(path),
+			key:   filepath.Base(path),
+		})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	indexMu.Lock()
+	defer indexMu.Unlock()
+	byDir := make(map[string]map[string]SessionEntry)
+	out := make(map[string]SessionEntry, len(targets))
+	for _, t := range targets {
+		index, ok := byDir[t.dir]
+		if !ok {
+			index = indexRead(t.dir)
+			byDir[t.dir] = index
+		}
+		if entry, exists := index[t.key]; exists {
+			out[t.tabID] = entry
+		}
+	}
+	return out
+}
+
 // UpdateNativeSessionMetadata stores non-journal metadata for a tab.
 func UpdateSessionMetadata(stateDir, tabID, projectPath, title, providerID, model string) error {
 	path, err := SessionPath(stateDir, tabID)

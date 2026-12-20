@@ -1,4 +1,4 @@
-// Package memory stores Baozi memory as Markdown and keeps a frozen copy for
+// Package memory stores Companion memory as Markdown and keeps a frozen copy for
 // each active session.
 package memory
 
@@ -21,11 +21,11 @@ import (
 type SessionKind string
 
 const (
-	SessionKindBaozi SessionKind = "baozi"
+	SessionKindCompanion SessionKind = "companion"
 	SessionKindRoom  SessionKind = "room" // Reserved for room sessions.
 
 	DefaultUserQuotaBytes  = 8 * 1024
-	DefaultBaoziQuotaBytes = 8 * 1024
+	DefaultCompanionQuotaBytes = 8 * 1024
 
 	userFile = "USER.md"
 )
@@ -34,34 +34,43 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 type Options struct {
 	UserQuotaBytes  int
-	BaoziQuotaBytes int
+	CompanionQuotaBytes int
 }
 
-// Engine serializes memory operations for the data root. Share it across the
-// sessions using that root. The caller owns the search index.
+// Engine serializes memory mutations for the data root while allowing
+// concurrent read/recall operations. Share it across the sessions using that
+// root. The caller owns the search index.
 type Engine struct {
-	mu      sync.Mutex
-	root    *os.Root
-	rootDir string
-	index   *indexdb.DB
-	indexed map[string]os.FileInfo
-	quotas  Options
+	mu        sync.RWMutex
+	root      *os.Root
+	rootDir   string
+	index     *indexdb.DB
+	indexMu   sync.Mutex
+	indexed   map[string]os.FileInfo
+	syncMu    sync.Mutex
+	syncCalls map[string]*recallSyncCall
+	quotas    Options
 }
 
-// Open prepares the global file and the Baozi and room directories. A nil
+type recallSyncCall struct {
+	done chan struct{}
+	err  error
+}
+
+// Open prepares the global file and the Companion and room directories. A nil
 // index is valid when keyword recall is unused.
 func Open(rootDir string, index *indexdb.DB, options Options) (*Engine, error) {
 	if rootDir == "" {
 		return nil, errors.New("memory root is required")
 	}
-	if options.UserQuotaBytes < 0 || options.BaoziQuotaBytes < 0 {
+	if options.UserQuotaBytes < 0 || options.CompanionQuotaBytes < 0 {
 		return nil, errors.New("memory quotas must be nonnegative")
 	}
 	if options.UserQuotaBytes == 0 {
 		options.UserQuotaBytes = DefaultUserQuotaBytes
 	}
-	if options.BaoziQuotaBytes == 0 {
-		options.BaoziQuotaBytes = DefaultBaoziQuotaBytes
+	if options.CompanionQuotaBytes == 0 {
+		options.CompanionQuotaBytes = DefaultCompanionQuotaBytes
 	}
 	if err := os.MkdirAll(rootDir, 0700); err != nil {
 		return nil, err
@@ -78,36 +87,43 @@ func Open(rootDir string, index *indexdb.DB, options Options) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{root: root, rootDir: abs, index: index, indexed: make(map[string]os.FileInfo), quotas: options}
-	if err := e.prepare([]string{"baozis", "rooms"}, []string{userFile}); err != nil {
+	e := &Engine{
+		root:      root,
+		rootDir:   abs,
+		index:     index,
+		indexed:   make(map[string]os.FileInfo),
+		syncCalls: make(map[string]*recallSyncCall),
+		quotas:    options,
+	}
+	if err := e.prepare([]string{"companions", "rooms"}, []string{userFile}); err != nil {
 		return nil, errors.Join(err, root.Close())
 	}
 	return e, nil
 }
 
 func (e *Engine) Close() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	return e.root.Close()
 }
 
 type Session struct {
 	engine   *Engine
-	baozi    string
+	companion    string
 	logName  string
 	snapshot Snapshot
 }
 
 // StartSession freezes the L1 files. logName is an optional .jsonl basename
-// within this Baozi's sessions directory. The runtime owns the session log.
-func (e *Engine) StartSession(baozi string, kind SessionKind, logName string) (*Session, error) {
-	if !validSlug(baozi) {
-		return nil, fmt.Errorf("invalid Baozi slug %q", baozi)
+// within this Companion's sessions directory. The runtime owns the session log.
+func (e *Engine) StartSession(companion string, kind SessionKind, logName string) (*Session, error) {
+	if !validSlug(companion) {
+		return nil, fmt.Errorf("invalid Companion slug %q", companion)
 	}
-	if kind != SessionKindBaozi {
+	if kind != SessionKindCompanion {
 		return nil, fmt.Errorf("unsupported memory session kind %q", kind)
 	}
-	s := &Session{engine: e, baozi: baozi}
+	s := &Session{engine: e, companion: companion}
 	if logName != "" {
 		if !validFilename(logName, ".jsonl") {
 			return nil, fmt.Errorf("invalid session log name %q", logName)
@@ -115,8 +131,8 @@ func (e *Engine) StartSession(baozi string, kind SessionKind, logName string) (*
 		s.logName = s.path("sessions", logName)
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if err := e.prepare(
 		[]string{s.path("topics"), s.path("sessions")},
 		[]string{s.path("persona.md"), s.path("MEMORY.md"), s.path("journal.jsonl")},
@@ -142,15 +158,15 @@ func isEpochFile(name string) bool {
 	return strings.HasPrefix(name, "epoch-") && strings.HasSuffix(name, ".md")
 }
 
-// ListTopics returns sorted user-facing topic filenames in baozis/<baozi>/topics,
+// ListTopics returns sorted user-facing topic filenames in companions/<companion>/topics,
 // excluding any internal epoch-*.md snapshots.
-func (e *Engine) ListTopics(baozi string) ([]string, error) {
-	if !validSlug(baozi) {
-		return nil, fmt.Errorf("invalid Baozi slug %q", baozi)
+func (e *Engine) ListTopics(companion string) ([]string, error) {
+	if !validSlug(companion) {
+		return nil, fmt.Errorf("invalid Companion slug %q", companion)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	folder := filepath.Join("baozis", baozi, "topics")
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	folder := filepath.Join("companions", companion, "topics")
 	entries, err := e.directory(folder)
 	if err != nil {
 		return nil, err
@@ -177,9 +193,9 @@ type TopicSummary struct {
 	Preview   string    `json:"preview"`
 }
 
-// BaoziStats summarizes memory storage, quota usage, topics, and audit activity for a Baozi.
-type BaoziStats struct {
-	Baozi             string         `json:"baozi"`
+// CompanionStats summarizes memory storage, quota usage, topics, and audit activity for a Companion.
+type CompanionStats struct {
+	Companion             string         `json:"companion"`
 	UserBytes         int            `json:"userBytes"`
 	UserQuotaBytes    int            `json:"userQuotaBytes"`
 	UserEntries       int            `json:"userEntries"`
@@ -193,34 +209,34 @@ type BaoziStats struct {
 }
 
 // Stats returns a read-only overview of USER.md, MEMORY.md, clean topics,
-// archived epochs, and audit journal size for the given Baozi.
-func (e *Engine) Stats(baozi string) (BaoziStats, error) {
-	if !validSlug(baozi) {
-		return BaoziStats{}, fmt.Errorf("invalid Baozi slug %q", baozi)
+// archived epochs, and audit journal size for the given Companion.
+func (e *Engine) Stats(companion string) (CompanionStats, error) {
+	if !validSlug(companion) {
+		return CompanionStats{}, fmt.Errorf("invalid Companion slug %q", companion)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	stats := BaoziStats{
-		Baozi:            baozi,
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	stats := CompanionStats{
+		Companion:            companion,
 		UserQuotaBytes:   e.quotas.UserQuotaBytes,
-		MemoryQuotaBytes: e.quotas.BaoziQuotaBytes,
+		MemoryQuotaBytes: e.quotas.CompanionQuotaBytes,
 	}
 	if data, err := e.readText(userFile); err == nil {
 		stats.UserBytes = len(data)
 		stats.UserEntries = countMemoryEntries(string(data))
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return BaoziStats{}, err
+		return CompanionStats{}, err
 	}
-	memRel := filepath.Join("baozis", baozi, "MEMORY.md")
+	memRel := filepath.Join("companions", companion, "MEMORY.md")
 	if data, err := e.readText(memRel); err == nil {
 		stats.MemoryBytes = len(data)
 		stats.MemoryEntries = countMemoryEntries(string(data))
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return BaoziStats{}, err
+		return CompanionStats{}, err
 	}
-	topicsDir := filepath.Join("baozis", baozi, "topics")
+	topicsDir := filepath.Join("companions", companion, "topics")
 	if entries, err := e.directory(topicsDir); err != nil {
-		return BaoziStats{}, err
+		return CompanionStats{}, err
 	} else {
 		for _, entry := range entries {
 			name := entry.Name()
@@ -252,7 +268,7 @@ func (e *Engine) Stats(baozi string) (BaoziStats, error) {
 		})
 		stats.TopicCount = len(stats.Topics)
 	}
-	epochsDir := filepath.Join("baozis", baozi, ".epochs")
+	epochsDir := filepath.Join("companions", companion, ".epochs")
 	if entries, err := e.directory(epochsDir); err == nil {
 		for _, entry := range entries {
 			if entry.Type().IsRegular() && validFilename(entry.Name(), ".md") && isEpochFile(entry.Name()) {
@@ -260,7 +276,7 @@ func (e *Engine) Stats(baozi string) (BaoziStats, error) {
 			}
 		}
 	}
-	journalRel := filepath.Join("baozis", baozi, "journal.jsonl")
+	journalRel := filepath.Join("companions", companion, "journal.jsonl")
 	_ = e.visitJournalRecords(journalRel, func(_ ChangeRecord) error {
 		stats.JournalEntries++
 		return nil
@@ -365,14 +381,14 @@ func (s *Session) LogPath() string {
 	return filepath.Join(s.engine.rootDir, s.logName)
 }
 
-// Baozi returns the Baozi slug owning this memory session.
-func (s *Session) Baozi() string {
-	return s.baozi
+// Companion returns the Companion slug owning this memory session.
+func (s *Session) Companion() string {
+	return s.companion
 }
 
-// TopicSlugs returns sorted user-facing topic slugs (without .md) for this Baozi.
+// TopicSlugs returns sorted user-facing topic slugs (without .md) for this Companion.
 func (s *Session) TopicSlugs() ([]string, error) {
-	files, err := s.engine.ListTopics(s.baozi)
+	files, err := s.engine.ListTopics(s.companion)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +441,7 @@ func (s *Session) refreshSnapshot() error {
 }
 
 func (s *Session) path(parts ...string) string {
-	return filepath.Join(append([]string{"baozis", s.baozi}, parts...)...)
+	return filepath.Join(append([]string{"companions", s.companion}, parts...)...)
 }
 
 func validSlug(slug string) bool {
@@ -437,7 +453,7 @@ func validFilename(name, extension string) bool {
 	return ok && validSlug(base)
 }
 
-// confinedPath verifies each component to prevent aliases between Baozis and
+// confinedPath verifies each component to prevent aliases between Companions and
 // traversal through symlinks. Root operations also enforce the data boundary.
 func (e *Engine) confinedPath(name string) (string, error) {
 	if !filepath.IsLocal(name) || filepath.Clean(name) != name || name == "." {

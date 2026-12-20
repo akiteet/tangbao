@@ -6,27 +6,23 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 )
 
 const defaultDownloadMaxBytes int64 = 20 << 20
 
-// DownloadBytes fetches raw bytes from an http/https URL through rt with a size cap.
+// DownloadBytes fetches raw bytes from a public http/https URL through rt with a size cap.
 func DownloadBytes(ctx context.Context, rt http.RoundTripper, rawURL string, maxBytes int64) ([]byte, string, error) {
+	return downloadBytes(ctx, rt, rawURL, maxBytes, false)
+}
+
+func downloadBytes(ctx context.Context, rt http.RoundTripper, rawURL string, maxBytes int64, allowLoopback bool) ([]byte, string, error) {
 	if rt == nil {
 		return nil, "", errors.New("http transport required")
 	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
+	u, err := ValidatePublicWebURL(rawURL, allowLoopback)
 	if err != nil {
-		return nil, "", errors.New("invalid URL")
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, "", errors.New("only http and https URLs are supported")
-	}
-	if strings.TrimSpace(u.Hostname()) == "" {
-		return nil, "", errors.New("URL host is required")
+		return nil, "", err
 	}
 	if maxBytes <= 0 {
 		maxBytes = defaultDownloadMaxBytes
@@ -38,18 +34,9 @@ func DownloadBytes(ctx context.Context, rt http.RoundTripper, rawURL string, max
 	}
 	req.Header.Set("User-Agent", webUserAgent)
 
-	client := &http.Client{
-		Transport: rt,
-		Timeout:   30 * time.Second,
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
-			}
-			if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
-				return errors.New("unsupported redirect scheme")
-			}
-			return nil
-		},
+	client, err := newPublicHTTPClient(rt, 30*time.Second, allowLoopback)
+	if err != nil {
+		return nil, "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {

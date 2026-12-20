@@ -63,12 +63,21 @@ func setWindowTheme(hwnd uintptr, mode string) {
 		log.Printf("window theme: %v", err)
 		return
 	}
+	const (
+		dwmwaUseImmersiveDarkMode = 20
+		dwmwaBorderColor          = 34
+		hresultInvalidArg         = 0x80070057
+	)
 	for _, attr := range []struct {
 		id  uintptr
 		ptr unsafe.Pointer
-	}{{20, unsafe.Pointer(&darkValue)}, {34, unsafe.Pointer(&border)}} {
+	}{{dwmwaUseImmersiveDarkMode, unsafe.Pointer(&darkValue)}, {dwmwaBorderColor, unsafe.Pointer(&border)}} {
 		result, _, _ := proc.Call(hwnd, attr.id, uintptr(attr.ptr), 4)
 		if result != 0 {
+			// DWMWA_BORDER_COLOR is Windows 11+; Windows 10 returns E_INVALIDARG.
+			if attr.id == dwmwaBorderColor && uint32(result) == hresultInvalidArg {
+				continue
+			}
 			log.Printf("window theme attribute %d: HRESULT %#x", attr.id, uint32(result))
 		}
 	}

@@ -13,13 +13,13 @@ function RepoPath([string]$path) {
   return $path.Substring($root.Length + 1).Replace('\', '/')
 }
 
-$excludedDirs = @('.git', '.ref', 'node_modules', 'testdata', 'vendor')
+$excludedDirs = @('.git', '.ref', 'node_modules', 'testdata', 'vendor', 'build', 'third_party')
 $goFiles = @(
   Get-ChildItem -LiteralPath $root -File -Filter '*.go'
   Get-ChildItem -LiteralPath $root -Directory |
     Where-Object { $_.Name -notin $excludedDirs } |
     Get-ChildItem -Recurse -File -Filter '*.go' |
-    Where-Object { (RepoPath $_.FullName) -notmatch '/(?:node_modules|vendor|testdata)/' }
+    Where-Object { (RepoPath $_.FullName) -notmatch '/(?:node_modules|vendor|testdata|build|third_party)/' }
 )
 $sourceFiles = @($goFiles | Where-Object { $_.Name -notmatch '_test\.go$' })
 $sourcePaths = @($sourceFiles.FullName)
@@ -75,7 +75,9 @@ Report "session log reader owner" ($journalReader.Count -eq 1 -and $nativeDelega
 $transportPaths = @($sourcePaths | Where-Object { (RepoPath $_) -like 'internal/provider/transport/*' })
 $outsideTransport = @($sourcePaths | Where-Object {
   $relative = RepoPath $_
-  $relative -notlike 'internal/provider/transport/*' -and $relative -notlike 'scripts/*'
+  $relative -notlike 'internal/provider/transport/*' -and $relative -notlike 'scripts/*' -and
+    # Update-feed download stream (signed updater), not provider egress.
+    $relative -ne 'internal/platform/transport.go'
 })
 $requestOwner = @(Hits '^\s*func\s+\(\w+\s+Config\)\s+Request\s*\(' $transportPaths)
 $streamOwner = @(Hits '^\s*func\s+\(\w+\s+Config\)\s+Stream\s*\(' $transportPaths)
@@ -130,7 +132,7 @@ function ServiceDefinitions([string]$name) {
 
 # 7. GitService's API belongs to internal/git.
 $gitDefinitions = @(ServiceDefinitions 'GitService')
-$gitAlias = @($gitDefinitions | Where-Object { $_ -match '^git\.go:\d+: type GitService\s*=\s*git\.Service$' })
+$gitAlias = @($gitDefinitions | Where-Object { $_ -match '^host_aliases\.go:\d+: type GitService\s*=\s*git\.Service$' })
 $gitUnexpected = @($gitDefinitions | Where-Object { $_ -notin $gitAlias })
 $gitOwner = Test-Path -LiteralPath (Join-Path $root 'internal/git/git.go')
 Report "GitService owner" ($gitOwner -and $gitUnexpected.Count -eq 0 -and $gitAlias.Count -eq 1) @(
@@ -155,7 +157,7 @@ Report "FilesService owner" ($filesOwner -and $filesUnexpected.Count -eq 0) @(
 # Main aliases to winproc.Hide; ACP intentionally retains its process helper.
 $hideDefinitions = @(Hits '^\s*(func\s+hideConsoleWindow\b|var\s+hideConsoleWindow\s*=)' $sourcePaths)
 $hideUnexpected = @($hideDefinitions | Where-Object {
-  $_ -notmatch '^proc_(windows|other)\.go:\d+: var\s+hideConsoleWindow\s*=\s*winproc\.Hide$' -and
+  $_ -notmatch '^host_aliases\.go:\d+: var\s+hideConsoleWindow\s*=\s*winproc\.Hide$' -and
   $_ -notmatch '^acp/proc_(windows|other)\.go:'
 })
 $hideOwner = (Test-Path (Join-Path $root 'internal/winproc/proc_windows.go')) -and (Test-Path (Join-Path $root 'internal/winproc/proc_other.go'))

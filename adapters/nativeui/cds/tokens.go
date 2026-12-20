@@ -137,15 +137,15 @@ func (w ChatWidth) UserBubbleMaxWidth() float32 {
 	}
 }
 
-// AssistantBubbleMaxWidth returns the maximum Telegram-style assistant bubble width in Bot workspaces.
+// AssistantBubbleMaxWidth returns the maximum assistant reply bubble width in DIPs.
 func (w ChatWidth) AssistantBubbleMaxWidth() float32 {
 	switch w {
 	case ChatWidthCompact:
-		return 600
+		return 760
 	case ChatWidthWide:
-		return 880
+		return 1040
 	default:
-		return 740
+		return 880
 	}
 }
 
@@ -211,11 +211,12 @@ const (
 	RadiusBtnLG      float32 = 12
 )
 
-// CDS typography scale, line-height ratios, and sans-serif / serif / monospace families.
+// CDS typography scale, line-height ratios, weight tokens, and font families.
 const (
+	TextBadge              float32 = 11
 	TextMicro              float32 = 12
 	TextCaption            float32 = 13
-	TextCode               float32 = 14
+	TextCode               float32 = 13
 	TextFootnote           float32 = 14
 	TextNav                float32 = 15
 	TextConversation       float32 = 14
@@ -226,14 +227,85 @@ const (
 	TextTitle              float32 = 20
 	TextDisplay            float32 = 38
 
-	LineHeightBody  float32 = 1.625
-	LineHeightTight float32 = 1.35
-	LineHeightCode  float32 = 1.5
+	WeightRegular  = 400
+	WeightMedium   = 500
+	WeightSemibold = 600
 
-	FontSans  = `AnthropicSans, Inter, "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", system-ui, sans-serif`
-	FontSerif = FontSans
-	FontMono  = `"JetBrains Mono", "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", "Microsoft YaHei UI", "PingFang SC", monospace`
+	LineHeightTight float32 = 1.35
+	LineHeightUI    float32 = 1.45
+	LineHeightCode  float32 = 1.55
+	LineHeightBody  float32 = 1.60
 )
+
+// preferredCJKSansFamilies lists modern multi-weight Simplified Chinese sans-serif
+// fonts in priority order. On Windows, DirectWrite probes each candidate at startup
+// to verify it ships real Regular (400) + Medium/Semibold (500/600) faces without
+// synthetic bold before promoting it ahead of Microsoft YaHei UI.
+var preferredCJKSansFamilies = []string{
+	"HarmonyOS Sans SC",
+	"MiSans",
+	"PingFang SC",
+	"HONOR Sans Design",
+	"Noto Sans SC",
+	"Source Han Sans SC",
+	"Sarasa UI SC",
+}
+
+type fontProbeResult struct {
+	cjkFamilies     []string
+	cjkHasMedium    bool
+	cjkHasSemibold  bool
+	primaryCapRatio float32
+}
+
+var (
+	typographyProbe = probeSystemTypography()
+	FontSans        = buildFontSans(typographyProbe.cjkFamilies)
+	FontSerif       = FontSans
+	FontMono        = buildFontMono(typographyProbe.cjkFamilies)
+)
+
+func buildFontSans(cjk []string) string {
+	parts := make([]string, 0, len(cjk)+4)
+	parts = append(parts, `"Segoe UI Variable Text"`)
+	for _, fam := range cjk {
+		parts = append(parts, `"`+fam+`"`)
+	}
+	parts = append(parts, `"Microsoft YaHei UI"`, `"Segoe UI"`, `sans-serif`)
+	return strings.Join(parts, ", ")
+}
+
+func buildFontMono(cjk []string) string {
+	parts := make([]string, 0, len(cjk)+5)
+	parts = append(parts, `"Cascadia Mono"`, `"Consolas"`, `"Sarasa Mono SC"`)
+	for _, fam := range cjk {
+		parts = append(parts, `"`+fam+`"`)
+	}
+	parts = append(parts, `"Microsoft YaHei UI"`, `monospace`)
+	return strings.Join(parts, ", ")
+}
+
+// UIWeight resolves a requested CDS font weight for the active system CJK font
+// stack. When the active CJK fallback lacks a true Semibold (500..650) face
+// (e.g. Windows stock Microsoft YaHei UI with 290/400/700 only, or static Noto
+// Sans SC lacking 600), DirectWrite jumps 600 straight to chunky 700 bold;
+// mapping semibold UI labels to 500 keeps Latin crisp on Segoe UI Variable Text
+// while preventing bloated 700 Chinese strokes.
+func UIWeight(weight int) int {
+	if weight >= 550 && weight <= 650 && !typographyProbe.cjkHasSemibold {
+		return WeightMedium
+	}
+	return weight
+}
+
+// PrimaryCapHeightRatio returns the cap-height / em ratio of the active primary
+// sans-serif UI font (probed from DirectWrite on Windows, 0.70 fallback).
+func PrimaryCapHeightRatio() float32 {
+	if typographyProbe.primaryCapRatio > 0.5 && typographyProbe.primaryCapRatio < 0.95 {
+		return typographyProbe.primaryCapRatio
+	}
+	return 0.70
+}
 
 // CDS 4px spacing grid (DIPs).
 const (
@@ -621,7 +693,7 @@ func ResolveWithAccent(c *ui.Context, mode ThemeMode, accent ui.Color) (Palette,
 
 // Compact metrics for the desktop programming workspace.
 const (
-	WorkspaceTabHeight float32 = 36
+	WorkspaceTabHeight float32 = 32
 	WorkspaceRowHeight float32 = 26
 	WorkspaceRadius    float32 = 6
 )

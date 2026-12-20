@@ -8,12 +8,14 @@ import (
 
 type fakeADE struct{}
 
-func (fakeADE) Overview(context.Context) (string, error)                       { return "{}", nil }
-func (fakeADE) Inspect(context.Context, string) (string, error)                { return "{}", nil }
-func (fakeADE) CreateTask(context.Context, string, string, string, string) (string, error) { return "{}", nil }
-func (fakeADE) Send(context.Context, string, string) (string, error)           { return "", nil }
-func (fakeADE) Stop(context.Context, string) (string, error)                   { return "", nil }
-func (fakeADE) Verify(context.Context, string, string) (string, error)         { return "", nil }
+func (fakeADE) Overview(context.Context) (string, error)        { return "{}", nil }
+func (fakeADE) Inspect(context.Context, string) (string, error) { return "{}", nil }
+func (fakeADE) CreateTask(context.Context, string, string, string, string) (string, error) {
+	return "{}", nil
+}
+func (fakeADE) Send(context.Context, string, string) (string, error)   { return "", nil }
+func (fakeADE) Stop(context.Context, string) (string, error)           { return "", nil }
+func (fakeADE) Verify(context.Context, string, string) (string, error) { return "", nil }
 
 func toolNames(t *testing.T, ws Workspace) []string {
 	t.Helper()
@@ -72,7 +74,11 @@ func TestDesktopToolsRequireApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mouse_action", "keyboard_action", "window_control", "clipboard_set", "ui_invoke", "open_local"} {
+	for _, name := range []string{
+		"screen_capture", "window_list", "window_control",
+		"ui_inspect", "ui_invoke", "mouse_action", "keyboard_action",
+		"clipboard_get", "clipboard_set", "open_local",
+	} {
 		tool, _ := reg.Get(name)
 		out, _ := tool.Run(context.Background(), []byte(`{"action":"move","text":"x","keys":"a","window":1,"name":"n","target":"x"}`))
 		if out != "operation denied: approval service unavailable" {

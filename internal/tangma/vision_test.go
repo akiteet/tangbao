@@ -18,8 +18,8 @@ import (
 	"testing"
 
 	"tangbao/agent"
+	"tangbao/internal/approval"
 	"tangbao/internal/events"
-	"tangbao/internal/group"
 	"tangbao/internal/indexdb"
 	"tangbao/internal/memory"
 	"tangbao/internal/provider"
@@ -39,9 +39,13 @@ func writeVisionTestPNG(t *testing.T, dir, name string) string {
 	return path
 }
 
-func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
+func TestTextOnlyCompanionAutonomouslyCallsInspectImageTool(t *testing.T) {
 	dir := t.TempDir()
-	imgPath := writeVisionTestPNG(t, dir, "error_dialog.png")
+	mediaDir := filepath.Join(dir, "media")
+	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	imgPath := writeVisionTestPNG(t, mediaDir, "error_dialog.png")
 
 	var mu sync.Mutex
 	var llmRequests []string
@@ -78,13 +82,14 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer mem.Close()
-	if err := EnsureDefaultBaozi(dir); err != nil {
+	if err := EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 
 	visionEnabled := true
 	var visionCalls atomic.Int32
 	visionCache := tools.NewVisionCache(16)
+	approveSvc := &approval.Service{}
 	var finalText string
 	var sawToolFinished bool
 
@@ -94,6 +99,8 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 		StateDir: dir,
 		Emit: func(_ string, ev events.Event) {
 			switch p := ev.Payload.(type) {
+			case events.ApprovalRequested:
+				go func(id string) { _ = approveSvc.Resolve(id, "allow_once") }(p.ApprovalID)
 			case events.TextDelta:
 				finalText += p.Text
 			case events.ToolFinished:
@@ -117,6 +124,7 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 			GlobalInstructions: func() (string, error) { return "", nil },
 			Resources:          func(string) (any, error) { return nil, nil },
 			WorkspaceTools: func(root string, ws tools.Workspace) (*agent.Registry, error) {
+				ws.MediaDir = mediaDir
 				ws.VisionCache = visionCache
 				ws.VisionModelKey = func() string {
 					if !visionEnabled {
@@ -135,7 +143,7 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 						Model:       "gpt-4o",
 					}, nil
 				}
-				return tools.NewWorkspaceRegistry(root, ws, nil, nil, nil, nil, nil, nil)
+				return tools.NewWorkspaceRegistry(root, ws, nil, nil, approveSvc, nil, nil, nil)
 			},
 			ComposePrompt: func(_, _ string, _ []string, _ any) string { return "sys" },
 			NewProvider: func(cfg ProviderConfig, prompt string) agent.Provider {
@@ -147,7 +155,7 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 		},
 	})
 
-	tabID, err := MainTabID(DefaultBaoziSlug)
+	tabID, err := MainTabID(DefaultCompanionSlug)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,169 +213,6 @@ func TestTextOnlyBaoziAutonomouslyCallsInspectImageTool(t *testing.T) {
 	}
 }
 
-func TestHeterogeneousGroupRelaysVisionAndTextOnlyMembers(t *testing.T) {
-	dir := t.TempDir()
-	imgPath := writeVisionTestPNG(t, dir, "ui_bug.png")
-
-	var mu sync.Mutex
-	seenByModel := map[string][]string{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var req struct {
-			Model string `json:"model"`
-		}
-		_ = json.Unmarshal(body, &req)
-		mu.Lock()
-		seenByModel[req.Model] = append(seenByModel[req.Model], string(body))
-		mu.Unlock()
-		w.Header().Set("Content-Type", "text/event-stream")
-		if req.Model == "text-model" {
-			fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"我先初步分析，请 @vision-helper 复核截图细节\"}\n\n"+
-				"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
-			return
-		}
-		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"原生视觉已复核截图\"}\n\n"+
-			"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
-	}))
-	defer server.Close()
-
-	ctx := context.Background()
-	db, err := indexdb.Open(ctx, filepath.Join(dir, "index.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	mem, err := memory.Open(dir, db, memory.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mem.Close()
-
-	for _, bz := range []struct {
-		slug, name, model string
-	}{
-		{"text-admin", "纯文主理", "text-model"},
-		{"vision-helper", "视觉搭档", "vision-model"},
-	} {
-		bDir := filepath.Join(dir, "baozis", bz.slug)
-		if err := os.MkdirAll(bDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		persona := fmt.Sprintf("---\nname: %s\nprovider: p1\nmodel: %s\nworkspace_roots:\n  - %q\n---\n你是%s。\n", bz.name, bz.model, dir, bz.name)
-		if err := os.WriteFile(filepath.Join(bDir, "persona.md"), []byte(persona), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	visionEnabled := true
-	svc := NewService(Deps{
-		Memory:   mem,
-		Index:    db,
-		StateDir: dir,
-		Start: StartDeps{
-			StateDir:          dir,
-			SettingsAvailable: true,
-			ResolveModel: func(pid, model string) (string, string, error) {
-				if pid == "" {
-					pid = "p1"
-				}
-				return pid, model, nil
-			},
-			Provider: func(string) (ProviderConfig, error) {
-				return ProviderConfig{Kind: "responses", BaseURL: server.URL, APIKey: "sk-test", Model: "text-model"}, nil
-			},
-			ImageSupport: func(_ string, model string) bool {
-				return model == "vision-model"
-			},
-			VisionAvailable:     func() bool { return visionEnabled },
-			ProjectInstructions: func(string) (string, error) { return "", nil },
-			GlobalInstructions:  func() (string, error) { return "", nil },
-			Resources:           func(string) (any, error) { return nil, nil },
-			Tools:               func(string) (*agent.Registry, error) { return &agent.Registry{}, nil },
-			ComposePrompt:       func(_, _ string, _ []string, _ any) string { return "sys" },
-			NewProvider: func(cfg ProviderConfig, prompt string) agent.Provider {
-				return &Provider{
-					Kind: cfg.Kind, BaseURL: cfg.BaseURL, ApiKey: cfg.APIKey, Model: cfg.Model,
-					SystemPrompt: prompt, HttpTransport: func() http.RoundTripper { return server.Client().Transport },
-				}
-			},
-		},
-	})
-
-	names := func() map[group.BaoziID]string {
-		return map[group.BaoziID]string{
-			"text-admin":    "纯文主理",
-			"vision-helper": "视觉搭档",
-		}
-	}
-	store := group.NewStore(dir)
-	if err := store.Create(group.Group{
-		ID:      "hetero",
-		Name:    "异构群",
-		AdminID: "text-admin",
-		Members: []group.BaoziID{"text-admin", "vision-helper"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	runner := group.TurnRunnerFunc(func(ctx context.Context, req group.TurnRequest, _ func(string)) (group.TurnResult, error) {
-		prompt := group.BuildTrailingUserPrompt(req.Group, req.TargetBaozi, names(), req.TriggerMessage, req.RecentMessages, req.Summary)
-		input := req.Input
-		input.Content = prompt
-		var text strings.Builder
-		err := svc.RunGroupMemberInput(ctx, req.Group.ID, req.TargetBaozi, input, func(ev events.Event) {
-			if d, ok := ev.Payload.(events.TextDelta); ok {
-				text.WriteString(d.Text)
-			}
-		})
-		return group.TurnResult{Content: text.String(), StopReason: "stop"}, err
-	})
-	groupSvc := group.NewService(store, runner, svc.StopGroupMember, names, group.DefaultConfig())
-
-	// Depth 1: text-admin (no raw Images, gets attachment path + inspect_image hint)
-	// Depth 2: @vision-helper (hydrates native input_image from carried attachment!)
-	produced, err := groupSvc.SendInput(ctx, "hetero", agent.Message{
-		Content:     "帮我排查这张截图",
-		Attachments: []agent.Attachment{{Path: imgPath, SHA256: "abc", MediaType: "image/png"}},
-	}, nil, nil)
-	if err != nil {
-		t.Fatalf("heterogeneous group SendInput failed: %v", err)
-	}
-	if len(produced) != 3 {
-		t.Fatalf("expected user + text-admin + vision-helper messages, got %d", len(produced))
-	}
-
-	mu.Lock()
-	textReqs := append([]string(nil), seenByModel["text-model"]...)
-	visionReqs := append([]string(nil), seenByModel["vision-model"]...)
-	mu.Unlock()
-	if len(textReqs) != 1 || len(visionReqs) != 1 {
-		t.Fatalf("expected 1 request per member, got text=%d vision=%d", len(textReqs), len(visionReqs))
-	}
-	if strings.Contains(textReqs[0], "input_image") {
-		t.Fatalf("text-only admin should not receive raw input_image: %s", textReqs[0])
-	}
-	if !strings.Contains(textReqs[0], "ui_bug.png") || !strings.Contains(textReqs[0], "inspect_image") {
-		t.Fatalf("text-only admin missing image attachment path or inspect_image guidance: %s", textReqs[0])
-	}
-	if !strings.Contains(visionReqs[0], "input_image") {
-		t.Fatalf("vision-capable depth>1 member did not hydrate native input_image: %s", visionReqs[0])
-	}
-	if strings.Contains(visionReqs[0], "inspect_image") {
-		t.Fatalf("vision-capable group member must never see inspect_image in tools or prompt: %s", visionReqs[0])
-	}
-
-	// Verify depth>1 relay to text-only member ALSO succeeds when Vision Model is NOT configured
-	// (after vision-capable admin already saw the image natively at depth 1).
-	visionEnabled = false
-	if err := svc.RunGroupMemberInput(ctx, "hetero", "text-admin", agent.Message{
-		Content:     "[群组协作上下文]\n视觉搭档已描述图片，请给建议",
-		Attachments: []agent.Attachment{{Path: imgPath, SHA256: "abc", MediaType: "image/png"}},
-		Relay:       true,
-	}, nil); err != nil {
-		t.Fatalf("depth>1 relay to text-only member should not fail when vision model is unconfigured: %v", err)
-	}
-}
-
 func TestNativeVisionReloadedHistoryAndModelSwitchInspectImageGating(t *testing.T) {
 	dir := t.TempDir()
 	oldImg := writeVisionTestPNG(t, dir, "old_session_img.png")
@@ -396,7 +241,7 @@ func TestNativeVisionReloadedHistoryAndModelSwitchInspectImageGating(t *testing.
 		t.Fatal(err)
 	}
 	defer mem.Close()
-	if err := EnsureDefaultBaozi(dir); err != nil {
+	if err := EnsureDefaultCompanion(dir); err != nil {
 		t.Fatal(err)
 	}
 
@@ -419,7 +264,7 @@ func TestNativeVisionReloadedHistoryAndModelSwitchInspectImageGating(t *testing.
 				ProjectInstructions: func(string) (string, error) { return "", nil },
 				GlobalInstructions:  func() (string, error) { return "", nil },
 				Resources:           func(string) (any, error) { return nil, nil },
-				BaoziResources:      func(_, _ string, _ []string) (any, error) { return nil, nil },
+				CompanionResources:      func(_, _ string, _ []string) (any, error) { return nil, nil },
 				WorkspaceTools: func(root string, ws tools.Workspace) (*agent.Registry, error) {
 					ws.InspectImage = func(_ context.Context, _ provider.VisionInspectRequest) (provider.VisionInspectResult, error) {
 						return provider.VisionInspectResult{Observation: "obs"}, nil
@@ -429,7 +274,7 @@ func TestNativeVisionReloadedHistoryAndModelSwitchInspectImageGating(t *testing.
 				ComposePrompt: func(_, _ string, names []string, _ any) string {
 					return "tools:" + strings.Join(names, ",")
 				},
-				ComposeBaoziPrompt: func(_, _, _, _ string, names []string, _ any) string {
+				ComposeCompanionPrompt: func(_, _, _, _ string, names []string, _ any) string {
 					return "tools:" + strings.Join(names, ",")
 				},
 				NewProvider: func(cfg ProviderConfig, prompt string) agent.Provider {
@@ -442,7 +287,7 @@ func TestNativeVisionReloadedHistoryAndModelSwitchInspectImageGating(t *testing.
 		})
 	}
 
-	tabID, err := MainTabID(DefaultBaoziSlug)
+	tabID, err := MainTabID(DefaultCompanionSlug)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,31 +25,44 @@ const (
 )
 
 var osRename = os.Rename
+var migrateLegacy = migrateLegacyDir
 
 // migrateLegacyDir performs a silent one-time migration from legacyDir ("糖包") to targetDir ("Tangbao").
 // If targetDir does not exist and legacyDir exists:
-// 1. Attempts osRename(legacyDir, targetDir).
-// 2. If rename fails (e.g. locked or cross-device), creates targetDir and writes location.json
-//    pointing to legacyDir so existing data is preserved 100% losslessly.
+//  1. Attempts osRename(legacyDir, targetDir).
+//  2. If rename fails (e.g. locked or cross-device), creates targetDir and writes location.json
+//     pointing to legacyDir so existing data is preserved 100% losslessly.
 func migrateLegacyDir(legacyDir, targetDir string) error {
 	if _, err := os.Stat(targetDir); err == nil {
 		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	info, err := os.Stat(legacyDir)
-	if err != nil || !info.IsDir() {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
 		return nil
 	}
 
 	// Try atomic rename first
-	if err := osRename(legacyDir, targetDir); err == nil {
+	renameErr := osRename(legacyDir, targetDir)
+	if renameErr == nil {
 		return nil
 	}
 
 	// Rename failed (e.g. cross-device or locked). Fallback: create target and redirect via location.json
 	if err := os.MkdirAll(targetDir, 0700); err != nil {
-		return err
+		return fmt.Errorf("rename %q to %q (%v); create target dir: %w", legacyDir, targetDir, renameErr, err)
 	}
-	return writeLocationAt(targetDir, legacyDir)
+	if err := writeLocationAt(targetDir, legacyDir); err != nil {
+		return fmt.Errorf("rename %q to %q (%v); write location redirect: %w", legacyDir, targetDir, renameErr, err)
+	}
+	return nil
 }
 
 func BootstrapDir() (string, error) {
@@ -59,7 +72,10 @@ func BootstrapDir() (string, error) {
 	}
 	target := filepath.Join(d, DefaultDataDirName)
 	legacy := filepath.Join(d, LegacyDataDirName)
-	_ = migrateLegacyDir(legacy, target)
+	if err := migrateLegacy(legacy, target); err != nil {
+		log.Printf("storage: legacy directory migration failed: %v", err)
+		return "", fmt.Errorf("migrate legacy data directory: %w", err)
+	}
 	return target, nil
 }
 func ReadLocation() (Location, error) {
@@ -67,7 +83,8 @@ func ReadLocation() (Location, error) {
 	if e != nil {
 		return Location{}, e
 	}
-	b, e := os.ReadFile(filepath.Join(d, "location.json"))
+	locationPath := filepath.Join(d, "location.json")
+	b, e := os.ReadFile(locationPath)
 	if errors.Is(e, os.ErrNotExist) {
 		return Location{}, nil
 	}
@@ -75,8 +92,8 @@ func ReadLocation() (Location, error) {
 		return Location{}, e
 	}
 	var l Location
-	if json.Unmarshal(b, &l) != nil {
-		return Location{}, nil
+	if err := json.Unmarshal(b, &l); err != nil {
+		return Location{}, fmt.Errorf("parse %s: %w", locationPath, err)
 	}
 	return l, nil
 }
@@ -233,7 +250,7 @@ var entries = []string{
 	"code.db",
 	"code.db-wal",
 	"code.db-shm",
-	"baozis",
+	"companions",
 	"skills",
 	"prompts",
 	"agent-sessions",
@@ -701,11 +718,19 @@ func (m *Migrator) ResetToDefault(ctx context.Context) (result error) {
 		for _, path := range ownedPaths {
 			result = errors.Join(result, os.RemoveAll(path))
 		}
+		restoreFailed := false
 		for _, name := range backedUp {
-			result = errors.Join(result, os.Rename(filepath.Join(backupDir, name), filepath.Join(boot, name)))
+			if err := osRename(filepath.Join(backupDir, name), filepath.Join(boot, name)); err != nil {
+				restoreFailed = true
+				result = errors.Join(result, fmt.Errorf("restore backup %s: %w", name, err))
+			}
 		}
 		if backupDir != "" {
-			_ = os.RemoveAll(backupDir)
+			if restoreFailed {
+				result = errors.Join(result, fmt.Errorf("backup preserved at %s", backupDir))
+			} else if err := os.RemoveAll(backupDir); err != nil {
+				result = errors.Join(result, fmt.Errorf("remove backup %s: %w", backupDir, err))
+			}
 		}
 		log.Printf("reset to default storage failed: %v", result)
 		if e := c.Relaunch(); e != nil {
@@ -728,7 +753,7 @@ func (m *Migrator) ResetToDefault(ctx context.Context) (result error) {
 		} else if err != nil {
 			return err
 		}
-		if err := os.Rename(dst, filepath.Join(backupDir, name)); err != nil {
+		if err := osRename(dst, filepath.Join(backupDir, name)); err != nil {
 			return fmt.Errorf("备份默认目录旧文件失败: %w", err)
 		}
 		backedUp = append(backedUp, name)

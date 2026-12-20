@@ -28,21 +28,24 @@ type Sources struct {
 }
 
 // Scope filters by both specified IDs. The zero value searches across all sources.
+// When CompanionID is set and IncludeShared is true, global entries with an empty
+// companion_id (such as USER.md) are also included.
 type Scope struct {
-	BaoziID   string
-	SessionID string
+	CompanionID       string
+	SessionID     string
+	IncludeShared bool
 }
 
 // Hit identifies the source file and the byte offset of the matched entry.
 // Topic hits have a title and an offset of zero. Message IDs may be empty in old journals.
 type Hit struct {
-	Path    string
-	Offset  int64
-	Title   string
-	MsgID   string
-	Role    string
-	Preview string
-	BaoziID string
+	Path      string
+	Offset    int64
+	Title     string
+	MsgID     string
+	Role      string
+	Preview   string
+	CompanionID   string
 	SessionID string
 }
 
@@ -130,13 +133,13 @@ func scopeForPath(path, kind string) Scope {
 		dir = "sessions"
 	}
 	parent := filepath.Dir(path)
-	if kind == "topic" && filepath.Base(filepath.Dir(parent)) == "baozis" {
-		scope.BaoziID = filepath.Base(parent)
+	if kind == "topic" && filepath.Base(filepath.Dir(parent)) == "companions" {
+		scope.CompanionID = filepath.Base(parent)
 	}
-	if filepath.Base(parent) == dir {
-		baozi := filepath.Dir(parent)
-		if filepath.Base(filepath.Dir(baozi)) == "baozis" {
-			scope.BaoziID = filepath.Base(baozi)
+	if filepath.Base(parent) == dir || (kind == "topic" && filepath.Base(parent) == ".epochs") {
+		companion := filepath.Dir(parent)
+		if filepath.Base(filepath.Dir(companion)) == "companions" {
+			scope.CompanionID = filepath.Base(companion)
 		}
 	}
 	return scope
@@ -162,7 +165,7 @@ func (idx searchIndex) addSource(ctx context.Context, tx *sql.Tx, path string) e
 			}
 		}
 		hit := Hit{Path: path, Title: truncate(title, 160), Preview: truncate(strings.TrimSpace(body), PreviewRunes),
-			BaoziID: scope.BaoziID, SessionID: scope.SessionID}
+			CompanionID: scope.CompanionID, SessionID: scope.SessionID}
 		if title == name {
 			body = name + "\n" + body
 		}
@@ -176,13 +179,13 @@ func (idx searchIndex) addSource(ctx context.Context, tx *sql.Tx, path string) e
 
 func (idx searchIndex) addMessage(ctx context.Context, tx *sql.Tx, path string, scope Scope, record sessionlog.Record) error {
 	body := indexText(record.Content)
-	baozi := record.BaoziID
-	if baozi == "" {
-		baozi = scope.BaoziID
+	companion := record.CompanionID
+	if companion == "" {
+		companion = scope.CompanionID
 	}
 	return idx.insert(ctx, tx, Hit{
 		Path: path, Offset: record.Offset, MsgID: record.MsgID, Role: record.Role,
-		Preview: truncate(strings.TrimSpace(body), PreviewRunes), BaoziID: baozi, SessionID: scope.SessionID,
+		Preview: truncate(strings.TrimSpace(body), PreviewRunes), CompanionID: companion, SessionID: scope.SessionID,
 	}, body)
 }
 
@@ -213,8 +216,8 @@ func (d *DB) RemoveTopic(ctx context.Context, path string) error {
 }
 
 func (idx searchIndex) insert(ctx context.Context, tx *sql.Tx, hit Hit, body string) error {
-	result, err := tx.ExecContext(ctx, `INSERT INTO source_entries (kind, path, byte_offset, title, msg_id, role, preview, baozi_id, session_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, idx.kind, hit.Path, hit.Offset, hit.Title, hit.MsgID, hit.Role, hit.Preview, hit.BaoziID, hit.SessionID)
+	result, err := tx.ExecContext(ctx, `INSERT INTO source_entries (kind, path, byte_offset, title, msg_id, role, preview, companion_id, session_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, idx.kind, hit.Path, hit.Offset, hit.Title, hit.MsgID, hit.Role, hit.Preview, hit.CompanionID, hit.SessionID)
 	if err != nil {
 		return err
 	}
@@ -273,9 +276,13 @@ func (d *DB) search(ctx context.Context, idx searchIndex, query string, limit, o
 	where := ""
 	args := []any{phrase}
 	if len(scopes) == 1 {
-		if scopes[0].BaoziID != "" {
-			where += " AND s.baozi_id = ?"
-			args = append(args, scopes[0].BaoziID)
+		if scopes[0].CompanionID != "" {
+			if scopes[0].IncludeShared {
+				where += " AND (s.companion_id = ? OR s.companion_id = '')"
+			} else {
+				where += " AND s.companion_id = ?"
+			}
+			args = append(args, scopes[0].CompanionID)
 		}
 		if scopes[0].SessionID != "" {
 			where += " AND s.session_id = ?"
@@ -283,7 +290,7 @@ func (d *DB) search(ctx context.Context, idx searchIndex, query string, limit, o
 		}
 	}
 	args = append(args, limit, offset)
-	rows, err := d.db.QueryContext(ctx, `SELECT s.path, s.byte_offset, s.title, s.msg_id, s.role, s.preview, s.baozi_id, s.session_id
+	rows, err := d.db.QueryContext(ctx, `SELECT s.path, s.byte_offset, s.title, s.msg_id, s.role, s.preview, s.companion_id, s.session_id
 FROM `+table+` JOIN source_entries AS s ON s.id = `+table+`.rowid
 WHERE `+table+` MATCH ?`+where+` ORDER BY s.path, s.byte_offset LIMIT ? OFFSET ?`, args...)
 	if err != nil {
@@ -293,7 +300,7 @@ WHERE `+table+` MATCH ?`+where+` ORDER BY s.path, s.byte_offset LIMIT ? OFFSET ?
 	hits := make([]Hit, 0, limit)
 	for rows.Next() {
 		var hit Hit
-		if err := rows.Scan(&hit.Path, &hit.Offset, &hit.Title, &hit.MsgID, &hit.Role, &hit.Preview, &hit.BaoziID, &hit.SessionID); err != nil {
+		if err := rows.Scan(&hit.Path, &hit.Offset, &hit.Title, &hit.MsgID, &hit.Role, &hit.Preview, &hit.CompanionID, &hit.SessionID); err != nil {
 			return nil, err
 		}
 		hits = append(hits, hit)

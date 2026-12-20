@@ -1,10 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"reflect"
 	"strings"
 	"tangbao/agent/dialect"
@@ -799,7 +804,7 @@ func TestPreCompactionDurableMemoryFlushAndNonBlockingFailure(t *testing.T) {
 	var flushed []DurableMemory
 	provider := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
 		func(_ context.Context, _ []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
-			payload := `{"summary":"Refactored auth module.","pinned_facts":["keep PKCE"],"durable_memories":[{"text":"User prefers concise Chinese responses","target":"user"},{"text":"Always run go test -mod=vendor","target":"baozi","topic":"workflow"},{"text":"bad epoch topic","target":"baozi","topic":"epoch-99"}]}`
+			payload := `{"summary":"Refactored auth module.","pinned_facts":["keep PKCE"],"durable_memories":[{"text":"User prefers concise Chinese responses","target":"user"},{"text":"Always run go test -mod=vendor","target":"companion","topic":"workflow"},{"text":"bad epoch topic","target":"companion","topic":"epoch-99"}]}`
 			if err := emit(Frame{Type: FrameDelta, Text: payload}); err != nil {
 				return nil, err
 			}
@@ -952,5 +957,165 @@ func TestPollingToolsStayPrefixStableInsideMaskQuantum(t *testing.T) {
 	wantOmitted := (retainedToolRounds + maskQuantumRounds - 1) - retainedPollingRounds
 	if omitted != wantOmitted {
 		t.Fatalf("omitted polling outputs after flush = %d, want %d", omitted, wantOmitted)
+	}
+}
+
+func makePNGDataURL(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestImageTokenBudgetingAndCompactionTrigger(t *testing.T) {
+	// 1920x1080 PNG header (via IHDR) should yield realistic vision token budget, neither 0 nor base64 byte count.
+	var pngHeader [24]byte
+	copy(pngHeader[:8], "\x89PNG\r\n\x1a\n")
+	binary.BigEndian.PutUint32(pngHeader[8:12], 13)
+	copy(pngHeader[12:16], "IHDR")
+	binary.BigEndian.PutUint32(pngHeader[16:20], 1920)
+	binary.BigEndian.PutUint32(pngHeader[20:24], 1080)
+	hdPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngHeader[:])
+	hdEst := EstimateContext([]Message{{Role: "user", Content: "check", Images: []string{hdPNG}}}, 128000)
+	if hdEst.Tokens < 1000 || hdEst.Tokens > 2500 {
+		t.Fatalf("1920x1080 PNG token estimate = %d, want realistic 1000..2500", hdEst.Tokens)
+	}
+
+	// Real 64x64 PNG should estimate near small tile budget (~256) rather than raw base64 size.
+	smallPNG := makePNGDataURL(t, 64, 64)
+	smallEst := EstimateContext([]Message{{Role: "user", Images: []string{smallPNG}}}, 128000)
+	if smallEst.Tokens < 200 || smallEst.Tokens > 400 {
+		t.Fatalf("64x64 PNG token estimate = %d, want 200..400", smallEst.Tokens)
+	}
+
+	// JPEG SOF0 (1280x720) header decoding.
+	jpegBytes := []byte{
+		0xff, 0xd8,
+		0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, // APP0
+		0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0xd0, 0x05, 0x00, 0x03, 0x01, 0x11, 0x00, // SOF0: 720h x 1280w
+	}
+	jpegURL := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpegBytes)
+	jpegEst := EstimateContext([]Message{{Role: "user", Images: []string{jpegURL}}}, 128000)
+	if jpegEst.Tokens < 900 || jpegEst.Tokens > 2000 {
+		t.Fatalf("1280x720 JPEG token estimate = %d, want 900..2000", jpegEst.Tokens)
+	}
+
+	// GIF89a (800x600) header decoding.
+	var gifBytes [10]byte
+	copy(gifBytes[:6], "GIF89a")
+	binary.LittleEndian.PutUint16(gifBytes[6:8], 800)
+	binary.LittleEndian.PutUint16(gifBytes[8:10], 600)
+	gifURL := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(gifBytes[:])
+	gifEst := EstimateContext([]Message{{Role: "user", Images: []string{gifURL}}}, 128000)
+	if gifEst.Tokens < 500 || gifEst.Tokens > 1200 {
+		t.Fatalf("800x600 GIF token estimate = %d, want 500..1200", gifEst.Tokens)
+	}
+
+	// WebP VP8X (1600x900) header decoding.
+	var webpBytes [30]byte
+	copy(webpBytes[0:4], "RIFF")
+	copy(webpBytes[8:12], "WEBP")
+	copy(webpBytes[12:16], "VP8X")
+	// width-1 = 1599 (0x063f), height-1 = 899 (0x0383)
+	webpBytes[24], webpBytes[25], webpBytes[26] = 0x3f, 0x06, 0x00
+	webpBytes[27], webpBytes[28], webpBytes[29] = 0x83, 0x03, 0x00
+	webpURL := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(webpBytes[:])
+	webpEst := EstimateContext([]Message{{Role: "user", Images: []string{webpURL}}}, 128000)
+	if webpEst.Tokens < 1000 || webpEst.Tokens > 2500 {
+		t.Fatalf("1600x900 WebP token estimate = %d, want 1000..2500", webpEst.Tokens)
+	}
+
+	// Undecodable image falls back to conservative defaultImageTokenEstimate (1400).
+	unknownEst := EstimateContext([]Message{{Role: "user", Images: []string{"https://example.com/screen.png"}}}, 128000)
+	if unknownEst.Tokens != defaultImageTokenEstimate {
+		t.Fatalf("fallback image estimate = %d, want %d", unknownEst.Tokens, defaultImageTokenEstimate)
+	}
+
+	// Multi-image desktop screenshot turns must trigger auto-compaction and strip raw image blobs from summary input.
+	var sawRawBase64InSummary bool
+	provider := &scriptedProvider{rounds: []func(context.Context, []Message, []Spec, func(Frame) error) ([]ToolCall, error){
+		func(_ context.Context, msgs []Message, _ []Spec, emit func(Frame) error) ([]ToolCall, error) {
+			if len(msgs) == 2 && strings.Contains(msgs[1].Content, "data:image/png;base64,") {
+				sawRawBase64InSummary = true
+			}
+			return nil, emit(Frame{Type: FrameDelta, Text: `{"summary":"Reviewed desktop screenshots."}`})
+		},
+	}}
+	s := &Session{
+		Provider:             provider,
+		ContextWindow:        6000,
+		AutoCompactThreshold: 75,
+	}
+	for i := range 4 {
+		s.Messages = append(s.Messages,
+			Message{Role: "user", Content: fmt.Sprintf("step %d", i), Images: []string{hdPNG}},
+			Message{Role: "assistant", Content: "ok"},
+		)
+	}
+	compacted := false
+	if err := s.prepareContext(context.Background(), func(f Frame) error {
+		if f.Type == FrameSystem && strings.HasPrefix(f.Text, "已压缩 ") {
+			compacted = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !compacted {
+		t.Fatal("expected multi-image session to trigger auto-compaction")
+	}
+	if sawRawBase64InSummary {
+		t.Fatal("summarization transcript must not embed raw image base64 payloads")
+	}
+}
+
+func TestContextSnapshotPreservesThinkingBlocksAndSkipsEmptyErrorStubs(t *testing.T) {
+	validBlocks := []dialect.ThinkingBlock{
+		{Type: "thinking", Thinking: "need web search", Signature: "sig_abc"},
+		{Type: "redacted_thinking", Data: "redacted_payload"},
+	}
+	invalidBlock := dialect.ThinkingBlock{Type: "thinking", Thinking: "unsigned"}
+
+	s := &Session{
+		Messages: []Message{
+			{Role: "user", Content: "first"},
+			// Empty failed/aborted stubs from legacy sessions must self-heal.
+			{Role: "assistant", Content: "", StopReason: dialect.StopError},
+			{Role: "assistant", Content: "   ", StopReason: dialect.StopAborted},
+			{Role: "assistant", Content: "", Reasoning: "only plain reasoning", StopReason: dialect.StopError},
+			// Non-empty StopError partial text must still be kept.
+			{Role: "assistant", Content: "partial answer", StopReason: dialect.StopError},
+			{Role: "user", Content: "search now"},
+			{
+				Role:           "assistant",
+				Reasoning:      "need web search",
+				ThinkingBlocks: append(append([]dialect.ThinkingBlock(nil), validBlocks...), invalidBlock),
+				ToolCalls:      []ToolCall{{ID: "tc1", Name: "web_search", Input: json.RawMessage(`{"q":"go"}`)}},
+			},
+			{Role: "tool", ToolCallID: "tc1", ToolName: "web_search", Content: "go 1.24"},
+		},
+	}
+
+	snap := s.ContextSnapshot()
+	if len(snap) != 5 {
+		t.Fatalf("snapshot len = %d, want 5 (empty StopError/StopAborted stubs skipped): %+v", len(snap), snap)
+	}
+	if snap[0].Content != "first" || snap[1].Content != "partial answer" || snap[2].Content != "search now" {
+		t.Fatalf("unexpected message order: %+v", snap)
+	}
+	asst := snap[3]
+	if asst.Reasoning != "" {
+		t.Fatalf("expected plain Reasoning cleared in snapshot, got %q", asst.Reasoning)
+	}
+	if !reflect.DeepEqual(asst.ThinkingBlocks, validBlocks) {
+		t.Fatalf("ThinkingBlocks = %+v, want %+v", asst.ThinkingBlocks, validBlocks)
+	}
+	// Mutating snapshot must not alias session history.
+	snap[3].ThinkingBlocks[0].Signature = "mutated"
+	if s.Messages[6].ThinkingBlocks[0].Signature != "sig_abc" {
+		t.Fatal("ContextSnapshot ThinkingBlocks aliased session history")
 	}
 }

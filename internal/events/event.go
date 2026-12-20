@@ -25,7 +25,7 @@ type wireEvent struct {
 	RunID        string          `json:"runId"`
 	Lane         Lane            `json:"lane"`
 	ReplyToMsgID string          `json:"replyToMsgId"`
-	BaoziID      string          `json:"baoziId"`
+	CompanionID      string          `json:"companionId"`
 	Mentions     []string        `json:"mentions"`
 	Seq          uint64          `json:"seq"`
 	Payload      json.RawMessage `json:"payload"`
@@ -84,7 +84,7 @@ func (e Event) MarshalJSON() ([]byte, error) {
 		RunID:        e.RunID,
 		Lane:         e.Lane,
 		ReplyToMsgID: e.ReplyToMsgID,
-		BaoziID:      e.BaoziID,
+		CompanionID:      e.CompanionID,
 		Mentions:     normalizeMentions(e.Mentions),
 		Seq:          e.Seq,
 		Payload:      payloadBytes,
@@ -116,7 +116,7 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 			RunID:        wire.RunID,
 			Lane:         wire.Lane,
 			ReplyToMsgID: wire.ReplyToMsgID,
-			BaoziID:      wire.BaoziID,
+			CompanionID:      wire.CompanionID,
 			Mentions:     normalizeMentions(wire.Mentions),
 			Seq:          wire.Seq,
 		},

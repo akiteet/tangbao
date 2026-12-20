@@ -12,7 +12,6 @@ import (
 	"tangbao/internal/events"
 	"tangbao/internal/files"
 	"tangbao/internal/git"
-	"tangbao/internal/group"
 	"tangbao/internal/indexdb"
 	"tangbao/internal/memory"
 	"tangbao/internal/platform"
@@ -23,8 +22,10 @@ import (
 )
 
 type ProjectInfo struct {
-	Path string
-	Name string
+	Path       string
+	Name       string
+	BadgeText  string
+	BadgeColor string
 }
 
 type AppUpdateResult struct {
@@ -48,7 +49,6 @@ type Deps struct {
 	Memory    *memory.Engine
 	Approval  *approval.Service
 	Tangma    *tangma.Service
-	Groups    *group.Service
 	ACP       *acphost.Service
 	CodeHost  codehost.Client
 	ADEView   *adeview.Service
@@ -84,9 +84,9 @@ type Deps struct {
 	OpenURL        func(string) error
 	PickFiles      func() ([]string, error)
 	PickSavePath   func(defaultName string) (string, error)
-	// Persona files are at BaoziDir()/slug/persona.md; global instructions
-	// for Baozi are at Dir/USER.md.
-	BaoziDir         func() string
+	// Persona files are at CompanionDir()/slug/persona.md; global instructions
+	// for Companion are at Dir/USER.md.
+	CompanionDir         func() string
 	Skills           *resources.Service
 	PickSkillArchive func() (string, error)
 	PickSkillDir     func() (string, error)

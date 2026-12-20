@@ -214,7 +214,7 @@ func TestCodexOAuthStreamProbeAndModelSpecs(t *testing.T) {
 		var gotAccount string
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotAccount = r.Header.Get("ChatGPT-Account-ID")
-			w.Header().Set("Content-Type","text/event-stream")
+			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
 		}))
 		defer server.Close()
@@ -326,4 +326,48 @@ func TestExchangeAndRefreshCodexOAuthTokenRedactsSecrets(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	})
+}
+
+func TestCodexTurnStateStoreTrueLRU(t *testing.T) {
+	scope := "lru-test-scope"
+	hotLookup := "session-hot-lookup"
+	hotUpdate := "session-hot-update"
+
+	t.Cleanup(func() {
+		ClearCodexTurnState(scope, hotLookup)
+		ClearCodexTurnState(scope, hotUpdate)
+		for i := 0; i < maxCodexTurnStateEntries+32; i++ {
+			ClearCodexTurnState(scope, fmt.Sprintf("session-cold-%d", i))
+		}
+	})
+
+	RememberCodexTurnState(scope, hotLookup, "state-hot-lookup")
+	RememberCodexTurnState(scope, hotUpdate, "state-hot-update-v1")
+
+	// Fill up to capacity (minus the two hot entries).
+	for i := 0; i < maxCodexTurnStateEntries-2; i++ {
+		RememberCodexTurnState(scope, fmt.Sprintf("session-cold-%d", i), fmt.Sprintf("val-%d", i))
+	}
+
+	// Promote hotLookup via Lookup and hotUpdate via Remember update.
+	if got := LookupCodexTurnState(scope, hotLookup); got != "state-hot-lookup" {
+		t.Fatalf("hotLookup = %q, want state-hot-lookup", got)
+	}
+	RememberCodexTurnState(scope, hotUpdate, "state-hot-update-v2")
+
+	// Insert 32 more entries so the oldest cold entries must be evicted,
+	// while the promoted hot entries must survive.
+	for i := maxCodexTurnStateEntries - 2; i < maxCodexTurnStateEntries+30; i++ {
+		RememberCodexTurnState(scope, fmt.Sprintf("session-cold-%d", i), fmt.Sprintf("val-%d", i))
+	}
+
+	if got := LookupCodexTurnState(scope, hotLookup); got != "state-hot-lookup" {
+		t.Fatalf("hotLookup was evicted despite recent lookup, got %q", got)
+	}
+	if got := LookupCodexTurnState(scope, hotUpdate); got != "state-hot-update-v2" {
+		t.Fatalf("hotUpdate was evicted despite recent update, got %q", got)
+	}
+	if got := LookupCodexTurnState(scope, "session-cold-0"); got != "" {
+		t.Fatalf("expected coldest entry session-cold-0 evicted, got %q", got)
+	}
 }

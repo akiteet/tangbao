@@ -110,28 +110,24 @@ func ParseLeadingSlashCommand(text string) (cmdName, rest string, hasSpace, ok b
 	return text[1:i], "", false, true
 }
 
-// SlashSkillFontSize is the compact font size used to render selected /skill tokens
-// in rich text bubbles (noticeably smaller and tighter than body text).
-const SlashSkillFontSize float32 = TextMicro
+// SlashSkillFontSize matches body conversation typography so committed /skill
+// tokens in the composer align cleanly on the native baseline without shrinking.
+const SlashSkillFontSize float32 = TextConversation
 
-// SlashSkillSpan returns the compact styled ui.Span for a leading /skill token
-// rendered inside user chat bubbles.
+// SlashSkillSpan returns the styled ui.Span for a leading skill token
+// rendered cleanly inline without a raw "/" prefix or background pill box.
 func SlashSkillSpan(pal Palette, cmdName string) ui.Span {
 	return ui.Span{
-		Text:          "/" + cmdName,
-		Size:          SlashSkillFontSize,
-		Weight:        600,
-		Color:         pal.Brand,
-		Background:    pal.BrandSubtle,
-		Radius:        4,
-		LetterSpacing: -0.1,
-		BaselineShift: 0.5,
+		Text:   cmdName,
+		Size:   SlashSkillFontSize,
+		Weight: UIWeight(WeightSemibold),
+		Color:  pal.Brand,
 	}
 }
 
 // ComposerSlashHighlightRanges returns the MyGo TextRanges for a committed
-// leading `/command ` token: a compact smaller-font subtle rounded pill on
-// `/command` (matching SlashSkillSpan in sent bubbles) plus an atomic range
+// leading `/command ` token: muted leading `/` trigger char, clean brand
+// semibold emphasis on `command` (no background box), plus an atomic range
 // covering `/command ` (including the trailing space) so caret navigation and
 // deletion treat it as a single unit.
 func ComposerSlashHighlightRanges(pal Palette, text string) []ui.TextRange {
@@ -142,15 +138,17 @@ func ComposerSlashHighlightRanges(pal Palette, text string) []ui.TextRange {
 	endRune := utf8.RuneCountInString("/" + cmdName)
 	return []ui.TextRange{
 		{
-			Start:         0,
-			End:           endRune,
-			Color:         pal.Brand,
-			Background:    pal.BrandSubtle,
-			Radius:        4,
-			Size:          SlashSkillFontSize,
-			Weight:        600,
-			LetterSpacing: -0.1,
-			BaselineShift: 0.5,
+			Start: 0,
+			End:   1,
+			Color: pal.TextMuted.Alpha(0.55),
+			Size:  SlashSkillFontSize,
+		},
+		{
+			Start:  1,
+			End:    endRune,
+			Color:  pal.Brand,
+			Size:   SlashSkillFontSize,
+			Weight: UIWeight(WeightSemibold),
 		},
 		{
 			Start:  0,
@@ -161,13 +159,182 @@ func ComposerSlashHighlightRanges(pal Palette, text string) []ui.TextRange {
 }
 
 // ApplyComposerSlashHighlight styles a committed leading `/command ` token
-// inline with compact smaller font + subtle pill highlight directly inside the
-// composer TextArea via MyGo's native TextRanges and marks the finalized
-// `/command ` token (including its trailing space) atomic.
+// inline with body-sized brand highlight (matching SlashSkillFontSize) directly
+// inside the composer TextArea via MyGo's native TextRanges and marks the
+// finalized `/command ` token (including its trailing space) atomic.
 func ApplyComposerSlashHighlight(input ui.Element, pal Palette, text string) {
 	if ranges := ComposerSlashHighlightRanges(pal, text); len(ranges) > 0 {
 		input.TextRanges(ranges...)
 	}
+}
+
+// ComposerInlineCardKind distinguishes embedded inline cards inside a composer text stream.
+type ComposerInlineCardKind uint8
+
+const (
+	ComposerInlineQuote ComposerInlineCardKind = iota
+	ComposerInlineSkill
+)
+
+// ComposerInlineCard describes an inline Quote or Skill card embedded on a U+FFFC rune.
+type ComposerInlineCard struct {
+	Kind  ComposerInlineCardKind
+	Label string
+}
+
+// ComposerInlineCardMetrics stores layout metrics and truncated display text for an inline card.
+type ComposerInlineCardMetrics struct {
+	Width   float32
+	Height  float32
+	Descent float32
+	Label   string
+}
+
+const (
+	composerInlineCardMarginX    float32 = 2.5
+	composerInlineQuotePadL      float32 = 7
+	composerInlineQuotePadR      float32 = 8
+	composerInlineQuoteIconSize  float32 = IconSizeXS
+	composerInlineQuoteIconGap   float32 = 4
+	composerInlineSkillPadX      float32 = 8
+	composerInlineCardObjHeight  float32 = 17
+	composerInlineCardObjDescent float32 = 5
+	composerInlineCardRadius     float32 = 6
+	composerInlineQuoteMaxWidth  float32 = 280
+	composerInlineSkillMaxWidth  float32 = 240
+)
+
+func composerInlineCardLabelSpan(pal Palette, kind ComposerInlineCardKind, label string) ui.Span {
+	if kind == ComposerInlineSkill {
+		fg := pal.Brand
+		if pal.Dark {
+			fg = pal.BrandHover
+		}
+		return ui.Span{
+			Text:   label,
+			Font:   FontSans,
+			Size:   TextConversation,
+			Weight: UIWeight(WeightSemibold),
+			Color:  fg,
+		}
+	}
+	return ui.Span{
+		Text:   label,
+		Font:   FontSans,
+		Size:   TextConversation,
+		Weight: UIWeight(WeightRegular),
+		Color:  pal.TextSecondary,
+	}
+}
+
+// MeasureComposerInlineCard measures and truncates a borderless inline Quote or Skill card
+// so it can be embedded cleanly on a U+FFFC TextRange inside ComposerInput.
+func MeasureComposerInlineCard(c *ui.Context, pal Palette, card ComposerInlineCard, maxWidth float32) ComposerInlineCardMetrics {
+	label := strings.Join(strings.Fields(card.Label), " ")
+	if label == "" {
+		if card.Kind == ComposerInlineSkill {
+			label = "skill"
+		} else {
+			label = "引用"
+		}
+	}
+	capW := composerInlineQuoteMaxWidth
+	chromeW := 2*composerInlineCardMarginX + composerInlineQuotePadL + composerInlineQuoteIconSize + composerInlineQuoteIconGap + composerInlineQuotePadR
+	if card.Kind == ComposerInlineSkill {
+		capW = composerInlineSkillMaxWidth
+		chromeW = 2*composerInlineCardMarginX + 2*composerInlineSkillPadX
+	}
+	if maxWidth > 0 && maxWidth < capW {
+		capW = maxWidth
+	}
+	if capW < 72 {
+		capW = 72
+	}
+	maxLabelW := max(capW-chromeW, 24)
+
+	measure := func(s string) float32 {
+		w, _ := c.MeasureText(0, composerInlineCardLabelSpan(pal, card.Kind, s))
+		return w
+	}
+
+	lw := measure(label)
+	display := label
+	if lw > maxLabelW {
+		runes := []rune(label)
+		lo, hi := 0, len(runes)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			cand := strings.TrimSpace(string(runes[:mid])) + "…"
+			if measure(cand) <= maxLabelW {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo > 0 {
+			display = strings.TrimSpace(string(runes[:lo])) + "…"
+		} else {
+			display = "…"
+		}
+		lw = measure(display)
+	}
+
+	totalW := min(capW, chromeW+lw+1)
+	return ComposerInlineCardMetrics{
+		Width:   totalW,
+		Height:  composerInlineCardObjHeight,
+		Descent: composerInlineCardObjDescent,
+		Label:   display,
+	}
+}
+
+// PaintComposerInlineCard paints a clean, borderless inline Quote or Skill card
+// inside the object rectangle supplied by ui.Element.DrawObjects.
+func PaintComposerInlineCard(p *ui.Painter, pal Palette, card ComposerInlineCard, m ComposerInlineCardMetrics, r ui.Rect) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	cardRect := ui.Rect{
+		X: r.X + composerInlineCardMarginX,
+		Y: r.Y + 0.5,
+		W: max(r.W-2*composerInlineCardMarginX, 0),
+		H: max(r.H-1, 0),
+	}
+	var bg ui.Color
+	textX := cardRect.X + composerInlineSkillPadX
+	if card.Kind == ComposerInlineSkill {
+		if pal.Dark {
+			bg = pal.Brand.Alpha(0.20)
+		} else {
+			bg = pal.Brand.Alpha(0.11)
+		}
+		p.Fill(cardRect, bg, composerInlineCardRadius)
+	} else {
+		var iconColor ui.Color
+		if pal.Dark {
+			bg = pal.SurfaceHover
+			iconColor = pal.BrandHover
+		} else {
+			bg = pal.UserBubble
+			iconColor = pal.Brand
+		}
+		p.Fill(cardRect, bg, composerInlineCardRadius)
+		if svg := Icon("quote"); svg != nil {
+			iconRect := ui.Rect{
+				X: cardRect.X + composerInlineQuotePadL,
+				Y: cardRect.Y + (cardRect.H-composerInlineQuoteIconSize)/2,
+				W: composerInlineQuoteIconSize,
+				H: composerInlineQuoteIconSize,
+			}
+			p.Icon(svg, iconRect, iconColor)
+		}
+		textX = cardRect.X + composerInlineQuotePadL + composerInlineQuoteIconSize + composerInlineQuoteIconGap
+	}
+
+	span := composerInlineCardLabelSpan(pal, card.Kind, m.Label)
+	_, th := p.MeasureText(0, span)
+	textY := cardRect.Y + (cardRect.H-th)/2
+	p.RichText(textX, textY, 0, span)
 }
 
 // ComposerFooter aligns left composer controls and right ComposerActions.
@@ -197,19 +364,19 @@ func ComposerActions(c *ui.Context, pal Palette, streaming, canSend bool, onSend
 			Shrink(0).
 			Label("停止生成").
 			Tooltip("停止生成")
-		bg := pal.Danger
+		bg := pal.TextPrimary
 		pressed := stopBtn.Pressed()
 		if pressed {
-			bg = pal.Danger.Alpha(0.85)
+			bg = pal.TextPrimary.Alpha(0.78)
 		} else if stopBtn.Hovered() {
-			bg = pal.Danger.Alpha(0.92)
+			bg = pal.TextPrimary.Alpha(0.88)
 		}
 		InteractiveCursor(stopBtn)
 		stopBtn.Background(bg).Transition(ColorTransition(c))
 		stopBtn.FocusRing(true)
 		stopBtn.Children(func() {
 			wrap := ui.Box(c).Center().Children(func() {
-				IconView(c, "stop", IconSizeMD, pal.BrandText)
+				IconView(c, "stop", IconSizeSM, pal.SheetBg)
 			})
 			ApplyPressVisual(c, wrap, pressed)
 		})

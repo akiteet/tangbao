@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"tangbao/adapters/nativeui/cds"
 	"tangbao/internal/codehost"
+	shellreg "tangbao/internal/terminal"
 )
 
 func TestTerminalKeyboardReceiver(t *testing.T) {
@@ -54,8 +55,8 @@ func TestTerminalTakesKeyboardOnCreation(t *testing.T) {
 			view.Frame()
 			if entry == "launcher" {
 				click(t, view, "新建标签")
-				shellLabel := "本地 Shell"
-				if shells := detectLocalShells(); len(shells) > 0 {
+				shellLabel := "本地终端"
+				if shells := shellreg.DetectLocalShells(); len(shells) > 0 {
 					shellLabel = shells[0].Label
 				}
 				click(t, view, shellLabel)

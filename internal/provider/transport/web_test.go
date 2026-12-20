@@ -45,6 +45,42 @@ func TestFetchWebPageAndSearchParsers(t *testing.T) {
 	}
 }
 
+func TestFetchWebPageBlocksSSRFRedirects(t *testing.T) {
+	for _, target := range []string{
+		"http://127.0.0.1/admin",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/secret",
+		"http://[::ffff:127.0.0.1]/secret",
+		"file:///etc/passwd",
+	} {
+		rt := rtFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{target}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		})
+		if _, err := FetchWebPage(context.Background(), rt, "https://example.com/start", 5000); err == nil {
+			t.Errorf("expected redirect to %q to be rejected", target)
+		}
+	}
+
+	hops := 0
+	loopRT := rtFunc(func(r *http.Request) (*http.Response, error) {
+		hops++
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://example.com/next"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})
+	if _, err := FetchWebPage(context.Background(), loopRT, "https://example.com/start", 5000); err == nil {
+		t.Fatal("expected >5 redirects to be rejected")
+	}
+}
+
 func TestStreamRetriesTransientEOFBeforeAnyEvent(t *testing.T) {
 	var attempts atomic.Int32
 	rt := rtFunc(func(r *http.Request) (*http.Response, error) {

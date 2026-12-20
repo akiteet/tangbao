@@ -3,6 +3,8 @@ package tangma
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -344,11 +346,11 @@ func TestDualTrackFinishingFollowup(t *testing.T) {
 
 type blockingWriteFiles struct {
 	files.Service
-	active   atomic.Int32
-	overlap  atomic.Bool
-	entered  chan struct{}
-	once     sync.Once
-	release  chan struct{}
+	active  atomic.Int32
+	overlap atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
 }
 
 func (b *blockingWriteFiles) WriteFileText(path, content string) error {
@@ -363,10 +365,10 @@ func (b *blockingWriteFiles) WriteFileText(path, content string) error {
 	return b.Service.WriteFileText(path, content)
 }
 
-// TestSharedWorkspaceWriteLockSerializesBaoziWrites verifies that two concurrent
-// Baozi sessions sharing a workspace root serialize their write mutations through
+// TestSharedWorkspaceWriteLockSerializesCompanionWrites verifies that two concurrent
+// Companion sessions sharing a workspace root serialize their write mutations through
 // Service.writes.
-func TestSharedWorkspaceWriteLockSerializesBaoziWrites(t *testing.T) {
+func TestSharedWorkspaceWriteLockSerializesCompanionWrites(t *testing.T) {
 	dir := t.TempDir()
 	workspaceRoot := t.TempDir()
 	mem, err := memory.Open(dir, nil, memory.Options{})
@@ -375,12 +377,12 @@ func TestSharedWorkspaceWriteLockSerializesBaoziWrites(t *testing.T) {
 	}
 	defer mem.Close()
 
-	for _, slug := range []string{"baozi-a", "baozi-b"} {
-		if err := os.MkdirAll(filepath.Join(dir, "baozis", slug), 0700); err != nil {
+	for _, slug := range []string{"companion-a", "companion-b"} {
+		if err := os.MkdirAll(filepath.Join(dir, "companions", slug), 0700); err != nil {
 			t.Fatal(err)
 		}
 		persona := "---\nname: " + slug + "\npermission_mode: bypassPermissions\nworkspace_roots: [" + workspaceRoot + "]\n---\n"
-		if err := os.WriteFile(filepath.Join(dir, "baozis", slug, "persona.md"), []byte(persona), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "companions", slug, "persona.md"), []byte(persona), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -393,14 +395,16 @@ func TestSharedWorkspaceWriteLockSerializesBaoziWrites(t *testing.T) {
 	svc := NewService(Deps{StateDir: dir, Memory: mem})
 	makeStartDeps := func(filename, content string) StartDeps {
 		return StartDeps{
-			StateDir:           dir,
-			SettingsAvailable:  true,
-			ResolveProjectPath: func(string) (string, error) { return "", nil },
+			StateDir:            dir,
+			SettingsAvailable:   true,
+			ResolveProjectPath:  func(string) (string, error) { return "", nil },
 			ProjectInstructions: func(string) (string, error) { return "", nil },
-			GlobalInstructions: func() (string, error) { return "", nil },
-			Resources:          func(string) (any, error) { return nil, nil },
-			ComposePrompt:      func(_, _ string, _ []string, _ any) string { return "prompt" },
-			Provider:           func(string) (ProviderConfig, error) { return ProviderConfig{Kind: "custom", BaseURL: "https://x.invalid", APIKey: "k", Model: "m"}, nil },
+			GlobalInstructions:  func() (string, error) { return "", nil },
+			Resources:           func(string) (any, error) { return nil, nil },
+			ComposePrompt:       func(_, _ string, _ []string, _ any) string { return "prompt" },
+			Provider: func(string) (ProviderConfig, error) {
+				return ProviderConfig{Kind: "custom", BaseURL: "https://x.invalid", APIKey: "k", Model: "m"}, nil
+			},
 			WorkspaceTools: func(root string, ws tools.Workspace) (*agent.Registry, error) {
 				return tools.NewWorkspaceRegistry(root, ws, bwf, nil, nil, nil, nil, nil)
 			},
@@ -421,11 +425,11 @@ func TestSharedWorkspaceWriteLockSerializesBaoziWrites(t *testing.T) {
 		}
 	}
 
-	tabA, err := MainTabID("baozi-a")
+	tabA, err := MainTabID("companion-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	tabB, err := MainTabID("baozi-b")
+	tabB, err := MainTabID("companion-b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,4 +480,84 @@ func TestSharedWorkspaceWriteLockSerializesBaoziWrites(t *testing.T) {
 		}
 	}
 	_ = reflect.DeepEqual // keep import parity if needed
+}
+
+func TestNextTurnRunIDUniqueness(t *testing.T) {
+	fixed := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	const workers = 32
+	const perWorker = 64
+	ids := make(chan string, workers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				ids <- nextTurnRunID(fixed)
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for id := range ids {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate turn runID generated: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("got %d unique IDs, want %d", len(seen), workers*perWorker)
+	}
+}
+
+func TestWaitForTriageHonorsContextCancellation(t *testing.T) {
+	c := &Coordinator{}
+	c.mu.Lock()
+	_, done := c.enterTriageLocked()
+	c.mu.Unlock()
+	defer c.leaveTriage(done)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.waitForTriage(ctx)
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitForTriage error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForTriage hung after context cancellation")
+	}
+}
+
+func TestCoordinatorSeenMsgIDsBounded(t *testing.T) {
+	c := &Coordinator{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetSeenMsgIDsLocked("initial")
+
+	total := maxSeenMsgIDs + 150
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("msg-%d", i)
+		if dup := c.markMsgIDSeenLocked(id); dup {
+			t.Fatalf("unexpected duplicate for %q", id)
+		}
+		if len(c.seenMsgIDs) > maxSeenMsgIDs {
+			t.Fatalf("seenMsgIDs grew to %d > cap %d", len(c.seenMsgIDs), maxSeenMsgIDs)
+		}
+	}
+	if !c.markMsgIDSeenLocked(fmt.Sprintf("msg-%d", total-1)) {
+		t.Fatal("expected recent msgID to still be deduplicated")
+	}
+	if dup := c.markMsgIDSeenLocked("initial"); dup {
+		t.Fatal("expected evicted oldest msgID no longer retained")
+	}
 }

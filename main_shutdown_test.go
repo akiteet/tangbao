@@ -10,7 +10,7 @@ func TestApplicationLifecycleIsAsyncAndBounded(t *testing.T) {
     release := make(chan struct{})
     quit := make(chan struct{}, 1)
     var calls atomic.Int32
-    lifecycle := newApplicationLifecycle(func() error { calls.Add(1); <-release; return nil }, func() { quit <- struct{}{} })
+    lifecycle := newApplicationLifecycle(func() error { calls.Add(1); <-release; return nil }, func() { quit <- struct{}{} }, nil)
     lifecycle.timeout = 30 * time.Millisecond
     lifecycle.start()
     lifecycle.start()

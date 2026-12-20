@@ -18,7 +18,7 @@ func rawFieldsSize(fields map[string]json.RawMessage) int {
 
 // Size estimates retained bytes from populated fields without encoding the event.
 func Size(event Event) int {
-	size := 256 + len(event.SessionID) + len(event.RunID) + len(event.ReplyToMsgID) + len(event.BaoziID) + stringsSize(event.Mentions)
+	size := 256 + len(event.SessionID) + len(event.RunID) + len(event.ReplyToMsgID) + len(event.CompanionID) + stringsSize(event.Mentions)
 	switch p := event.Payload.(type) {
 	case ToolStarted, ToolFinished, ToolOutput:
 		id, name, _, output, detail := ToolFields(event)

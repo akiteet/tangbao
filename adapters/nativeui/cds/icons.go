@@ -32,7 +32,6 @@ var iconRegistry = map[string]*ui.SVG{
 	"split":          mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>`),
 	"split-vertical": mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>`),
 	"shield-check":   mustIcon(`<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>`),
-	"bolt":           mustIcon(`<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>`),
 	"book-open":      mustIcon(`<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>`),
 	"sessions":       mustIcon(`<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>`),
 	"check-circle":   mustIcon(`<circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 10.8 14.8 15.5 9.5"/>`),
@@ -67,14 +66,23 @@ var iconRegistry = map[string]*ui.SVG{
 	"unfold":        mustIcon(`<polyline points="7 15 12 20 17 15"/><polyline points="7 9 12 4 17 9"/>`),
 	"fold":          mustIcon(`<polyline points="7 20 12 15 17 20"/><polyline points="7 4 12 9 17 4"/>`),
 	"lock":          mustIcon(`<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>`),
-	"shell-pwsh":    mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 9 11 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/>`),
-	"shell-cmd":     mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 10a2 2 0 1 0 0 4"/><line x1="12" y1="15" x2="16" y2="15"/>`),
-	"shell-bash":    mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="8.5" y1="9" x2="7.5" y2="15"/><line x1="11.5" y1="9" x2="10.5" y2="15"/><line x1="6.5" y1="11" x2="13" y2="11"/><line x1="6" y1="13.5" x2="12.5" y2="13.5"/><line x1="14.5" y1="15" x2="17.5" y2="15"/>`),
-	"shell-wsl":     mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="10" cy="10" r="1.5"/><path d="M7.5 16c0-2 1.1-3.2 2.5-3.2s2.5 1.2 2.5 3.2"/><line x1="14" y1="15" x2="17.5" y2="15"/>`),
+	"shell-pwsh":       mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 9 11 12 7 15"/><line x1="12" y1="15" x2="17" y2="15"/>`),
+	"shell-powershell": mustIcon(`<path d="M5.5 4h14.5l-2 16H3.5z"/><polyline points="7.5 9.5 11.5 12 7.5 14.5"/><line x1="12.5" y1="15" x2="16" y2="15"/>`),
+	"shell-cmd":        mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 10a2 2 0 1 0 0 4"/><line x1="12" y1="15" x2="16" y2="15"/>`),
+	"shell-git-bash":   mustIcon(`<rect x="5" y="5" width="14" height="14" rx="2" transform="rotate(45 12 12)"/><circle cx="10" cy="10" r="1.2"/><circle cx="14.5" cy="12" r="1.2"/><circle cx="10" cy="15" r="1.2"/><path d="M10 11.2v2.6m0-3.8l3.5 1.7"/>`),
+	"shell-bash":       mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="8.5" y1="9" x2="7.5" y2="15"/><line x1="11.5" y1="9" x2="10.5" y2="15"/><line x1="6.5" y1="11" x2="13" y2="11"/><line x1="6" y1="13.5" x2="12.5" y2="13.5"/><line x1="14.5" y1="15" x2="17.5" y2="15"/>`),
+	"shell-zsh":        mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h4.5L7 15h4.5"/><line x1="17" y1="9" x2="13.5" y2="15"/>`),
+	"shell-fish":       mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M6 12c2-2.6 4.5-3.4 7-2.6l3-2v9.2l-3-2c-2.5.8-5 0-7-2.6z"/>`),
+	"shell-nu":         mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 8.5 11.5 12 7 15.5"/><polyline points="12.5 8.5 17 12 12.5 15.5"/>`),
+	"shell-msys2":      mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="6.5 15.5 6.5 8.5 10 12.5 13.5 8.5 13.5 15.5"/><path d="M16 10h2v5.5"/>`),
+	"shell-cygwin":     mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15.5 9a4.2 4.2 0 1 0 0 6"/><polyline points="11 10 13.5 12 11 14"/>`),
+	"shell-wsl":        mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="10" cy="10" r="1.5"/><path d="M7.5 16c0-2 1.1-3.2 2.5-3.2s2.5 1.2 2.5 3.2"/><line x1="14" y1="15" x2="17.5" y2="15"/>`),
+	"shell-custom":     mustIcon(`<rect x="3" y="4" width="18" height="16" rx="2"/><polyline points="7 9.5 10.5 12 7 14.5"/><line x1="11.5" y1="15" x2="15" y2="15"/><circle cx="17.5" cy="8.5" r="2"/>`),
 	"branch":        mustIcon(`<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>`),
+	"fork":          mustIcon(`<circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M6 9v1a2.5 2.5 0 0 0 2.5 2.5h7A2.5 2.5 0 0 0 18 10V9"/><line x1="12" y1="12.5" x2="12" y2="15"/>`),
 	"trash":         mustIcon(`<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>`),
 	"edit":          mustIcon(`<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>`),
-	"refresh":       mustIcon(`<polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>`),
+	"refresh":       mustIcon(`<path d="M18.75 12a6.75 6.75 0 1 1-1.98-4.77L18.5 9"/><path d="M18.5 5.5V9H15"/>`),
 	"download":      mustIcon(`<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>`),
 	"external":      mustIcon(`<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>`),
 	"model":         mustIcon(`<path d="M12 2 2 7l10 5 10-5-10-5z"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>`),
@@ -92,7 +100,7 @@ var iconRegistry = map[string]*ui.SVG{
 	"star":          mustIcon(`<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>`),
 	"folder-open":   mustIcon(`<path d="M5 19a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4l2 3h9a2 2 0 0 1 2 2v1"/><path d="M2 19l2.4-7.2A2 2 0 0 1 6.3 10.5H20a2 2 0 0 1 1.9 2.6L20 19Z"/>`),
 	"database":      mustIcon(`<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>`),
-	"rotate-ccw":    mustIcon(`<polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/>`),
+	"rotate-ccw":    mustIcon(`<path d="M5.25 12a6.75 6.75 0 1 0 1.98-4.77L5.5 9"/><path d="M5.5 5.5V9H9"/>`),
 	"user-plus":     mustIcon(`<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>`),
 	"key":           mustIcon(`<path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/>`),
 	"puzzle":        mustIcon(`<path d="M4.5 7h4.3a2.1 2.1 0 1 1 3.4 0h4.3a1 1 0 0 1 1 1v3.8a2.1 2.1 0 1 1 0 3.4V19a1 1 0 0 1-1 1h-12a1 1 0 0 1-1-1v-3.8a2.1 2.1 0 1 0 0-3.4V8a1 1 0 0 1 1-1z"/>`),
@@ -145,6 +153,9 @@ func IconButtonSized(c *ui.Context, pal Palette, name, tooltip string, size floa
 		iconSize = IconSizeXS
 	case size <= ButtonHeightXS:
 		radius = RadiusBtnXS
+		iconSize = IconSizeSM
+	case size <= ButtonHeightSM:
+		radius = RadiusBtnSM
 		iconSize = IconSizeSM
 	case size >= ButtonHeightLG:
 		radius = RadiusBtnLG
@@ -264,7 +275,7 @@ func IconButtonDanger(c *ui.Context, pal Palette, name, tooltip string) ui.Eleme
 	b.FocusRing(true)
 	b.Children(func() {
 		wrap := ui.Box(c).Center().Children(func() {
-			IconView(c, name, IconSizeMD, fg)
+			IconView(c, name, IconSizeSM, fg)
 		})
 		ApplyPressVisual(c, wrap, pressed)
 	})

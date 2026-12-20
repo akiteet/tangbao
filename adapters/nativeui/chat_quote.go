@@ -42,32 +42,66 @@ func (q draftQuotes) message(body string) string {
 }
 
 func (q *draftQuotes) render(c *ui.Context, pal cds.Palette) {
-	for i, text := range *q {
-		c.Key("quote:" + strconv.Itoa(i))
-		remove := false
-		preview := strings.Join(strings.Fields(text), " ")
-		ui.Row(c).
-			FillWidth().
-			Padding(4, 6, 4, 6).
-			Gap(6).
-			AlignItems(ui.Center).
-			Radius(cds.RadiusBtnXS).
-			Background(pal.Surface1).
-			Border(1, pal.Border).
-			Children(func() {
-				ui.Box(c).Width(2.5).Height(14).Radius(2).Background(pal.Brand.Alpha(0.75)).Shrink(0)
-				ui.Text(c, preview).
-					SingleLine().
-					MinWidth(0).
-					Grow(1).
-					FontSize(cds.TextMicro).
-					TextColor(pal.TextSecondary)
-				remove = cds.IconButtonSized(c, pal, "close", "移除引用", 20, false).KeepFocus().Clicked()
-			})
-		if remove {
-			*q = append((*q)[:i], (*q)[i+1:]...)
-			break
-		}
+	if len(*q) == 0 {
+		return
+	}
+	removeIdx := -1
+	ui.Row(c).
+		FillWidth().
+		Wrap().
+		AlignItems(ui.Center).
+		Gap(6).
+		Children(func() {
+			for i, text := range *q {
+				c.Key("quote:" + strconv.Itoa(i))
+				preview := strings.Join(strings.Fields(text), " ")
+				ui.Row(c).
+					AlignItems(ui.Center).
+					Gap(6).
+					Tooltip(text).
+					Children(func() {
+						ui.Box(c).
+							Width(2.5).
+							Height(14).
+							Radius(1.25).
+							Background(pal.Brand.Alpha(0.65)).
+							Shrink(0)
+						ui.Text(c, preview).
+							Font(cds.FontSans).
+							FontSize(cds.TextConversation).
+							LineHeight(cds.LineHeightUI).
+							TextColor(pal.TextSecondary).
+							SingleLine().
+							Ellipsis("…").
+							MaxWidth(260)
+						btn := ui.ButtonBase(c).
+							Size(16, 16).
+							Radius(cds.RadiusBtnXS).
+							Shrink(0).
+							Center().
+							KeepFocus().
+							Label("移除引用").
+							Tooltip("移除引用")
+						cds.InteractiveCursor(btn)
+						fg := pal.TextMuted
+						if btn.Pressed() {
+							btn.Background(pal.SurfacePressed)
+							fg = pal.TextPrimary
+						} else if btn.Hovered() {
+							btn.Background(pal.SurfaceHover)
+							fg = pal.TextPrimary
+						}
+						btn.Transition(cds.ColorTransition(c)).Children(func() {
+							cds.IconView(c, "close", 10, fg)
+						})
+						if btn.Clicked() {
+							removeIdx = i
+						}
+					})
+			}
+		})
+	if removeIdx >= 0 && removeIdx < len(*q) {
+		*q = append((*q)[:removeIdx], (*q)[removeIdx+1:]...)
 	}
 }
 
@@ -75,27 +109,32 @@ func (a *App) quotePassage(c *ui.Context, text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	var draft *string
-	var quotes *draftQuotes
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	if a.workspace == cds.WorkspaceCode {
 		task := a.activeCodeTask()
 		if task == nil {
 			return
 		}
 		sess := a.ensureCodeSession(task.TabID)
-		draft, quotes = &sess.draft, &sess.quotes
-	} else if id := a.bot.groups.active; id != "" {
-		if th := a.bot.groups.threads[id]; th != nil {
-			draft, quotes = &th.draft, &th.quotes
-		}
-	} else if th := a.activeThread(); th != nil {
-		draft, quotes = &th.draft, &th.quotes
-	}
-	if quotes == nil {
+		sess.quotes = append(sess.quotes, normalized)
+		a.quoteFocus = &sess.draft
+		c.Invalidate()
 		return
 	}
-	*quotes = append(*quotes, strings.ReplaceAll(text, "\r\n", "\n"))
-	a.quoteFocus = draft
+	th := a.activeThread()
+	if th == nil {
+		return
+	}
+	at := th.inlineLastCaret
+	if n := utf8.RuneCountInString(th.draft); at < 0 || at > n {
+		at = n
+	}
+	newCaret := th.insertInlineToken(at, at, botInlineToken{
+		Kind: botInlineQuote,
+		Text: normalized,
+	})
+	th.pendingCaret = newCaret
+	th.hasPendingCaret = true
 	c.Invalidate()
 }
 
@@ -245,15 +284,29 @@ func (a *App) renderBotMarkdownBlock(c *ui.Context, d *parser.Document, i int) b
 	}
 
 	pal := a.bot.mdPal
-	el := ui.RichText(c).
-		Font(cds.FontSans).
-		FontSize(cds.TextConversation).
-		LineHeight(cds.LineHeightConversation).
-		TextColor(pal.TextPrimary)
+	const baseBodySize float32 = 15
+	fontSize := baseBodySize
+	lineHeight := float32(1.6)
 	baseBold := false
 	if b.Kind == parser.Heading {
 		baseBold = true
-		el.FontWeight(650).Role(ui.RoleHeading).Level(b.Level)
+		scales := [6]float32{1.42, 1.24, 1.10, 1.0, 1.0, 1.0}
+		lvl := b.Level
+		if lvl < 1 {
+			lvl = 1
+		} else if lvl > 6 {
+			lvl = 6
+		}
+		fontSize = baseBodySize * scales[lvl-1]
+		lineHeight = 1.35
+	}
+	el := ui.RichText(c).
+		Font(cds.FontSans).
+		FontSize(fontSize).
+		LineHeight(lineHeight).
+		TextColor(pal.TextPrimary)
+	if b.Kind == parser.Heading {
+		el.FontWeight(600).Role(ui.RoleHeading).Level(b.Level)
 	}
 
 	var emitInlines func(start, end int, bold, italic, strike, inLink bool)
@@ -284,7 +337,7 @@ func (a *App) renderBotMarkdownBlock(c *ui.Context, d *parser.Document, i int) b
 			case parser.LineBreak:
 				ui.Text(c, "\n")
 			case parser.Code:
-				t := ui.Text(c, in.Text).Font(cds.FontMono)
+				t := ui.Text(c, in.Text).Font(cds.FontMono).FontSize(fontSize * 0.875).Radius(4)
 				if inLink {
 					t.TextColor(pal.AccentBlue)
 				} else {
@@ -406,12 +459,9 @@ func (a *App) activeLinkWorkspaceRoots() []string {
 		if task := a.activeCodeTask(); task != nil {
 			add(task.effectiveCwd())
 		}
-	} else if room, ok := a.activeBotGroup(); ok {
-		add(room.WorkingDir)
-		add(a.resolveTerminalCwd())
 	} else {
 		add(a.resolveTerminalCwd())
-		if bz, ok := a.activeBaoziEntry(); ok {
+		if bz, ok := a.activeCompanionEntry(); ok {
 			for _, r := range bz.Spec.WorkspaceRoots {
 				if !filepath.IsAbs(r) && bz.PersonaPath != "" {
 					r = filepath.Join(filepath.Dir(bz.PersonaPath), r)

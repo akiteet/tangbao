@@ -304,3 +304,33 @@ func TestBuildFixPromptQuote(t *testing.T) {
 		}
 	}
 }
+
+func TestNextVerificationRunIDUniqueness(t *testing.T) {
+	fixed := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	const workers = 32
+	const perWorker = 64
+	ids := make(chan string, workers*perWorker)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perWorker; j++ {
+				ids <- nextVerificationRunID(fixed)
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]struct{}, workers*perWorker)
+	for id := range ids {
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate verification runID generated: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != workers*perWorker {
+		t.Fatalf("got %d unique IDs, want %d", len(seen), workers*perWorker)
+	}
+}

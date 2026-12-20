@@ -598,4 +598,108 @@ func TestNormalizeCommandAndArgsAndOverrideMigration(t *testing.T) {
 	}
 }
 
+func TestBuiltinOverrideTUIArgsOnlyPreservesNpmShimAndTUILaunchArgs(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows npm .cmd shim TUI override test")
+	}
+	dir := t.TempDir()
+	binDir := t.TempDir()
+	scriptDir := filepath.Join(binDir, "node_modules", "@openai", "codex", "bin")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(scriptDir, "codex.js")
+	if err := os.WriteFile(scriptPath, []byte("console.log('codex')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	altScriptPath := filepath.Join(scriptDir, "alt-codex.js")
+	if err := os.WriteFile(altScriptPath, []byte("console.log('alt-codex')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakeNode := filepath.Join(binDir, "node.exe")
+	if err := os.WriteFile(fakeNode, []byte("fake-node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeShim := func(name, relScript string) string {
+		p := filepath.Join(binDir, name)
+		body := "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\" + relScript + "\" %*\r\n"
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	codexShim := makeShim("codex.cmd", `node_modules\@openai\codex\bin\codex.js`)
+	altShim := makeShim("alt-codex.cmd", `node_modules\@openai\codex\bin\alt-codex.js`)
+
+	svc := newTestService(Deps{
+		DataDir: dir,
+		Discover: func(map[string]DetectedAgent) []DetectedAgent {
+			tuiCmd, tuiArgs := AgentLaunchCommand(codexShim, nil)
+			return []DetectedAgent{{
+				ID:            "codex",
+				Label:         "Codex",
+				Kind:          "interactive",
+				Available:     true,
+				CLIInstalled:  true,
+				CLIPath:       codexShim,
+				SupportsTUI:   true,
+				TUIPath:       codexShim,
+				TUICommand:    tuiCmd,
+				TUIArgs:       tuiArgs,
+				TUILaunchArgs: nil,
+			}}
+		},
+	})
+	defer svc.Close()
+
+	// 1. Overriding ONLY TUIArgs must preserve the unwrapped node.exe + codex.js entry
+	//    while keeping TUILaunchArgs clean (never leaking codex.js into Settings).
+	extraArgs := []string{"--profile", "work"}
+	updated, err := svc.SaveBuiltinOverride(BuiltinEngineOverride{
+		ID:      "codex",
+		TUIArgs: &extraArgs,
+	})
+	if err != nil {
+		t.Fatalf("SaveBuiltinOverride(TUIArgs only): %v", err)
+	}
+	if updated.TUICommand != fakeNode {
+		t.Fatalf("TUICommand = %q, want %q", updated.TUICommand, fakeNode)
+	}
+	if !reflect.DeepEqual(updated.TUIArgs, []string{scriptPath, "--profile", "work"}) {
+		t.Fatalf("TUIArgs wiped npm script entry: got %#v, want [%q --profile work]", updated.TUIArgs, scriptPath)
+	}
+	if !reflect.DeepEqual(updated.TUILaunchArgs, extraArgs) {
+		t.Fatalf("TUILaunchArgs = %#v, want %#v", updated.TUILaunchArgs, extraArgs)
+	}
+	plan := BuildTerminalCLILaunch(updated, CLILaunchOptions{Model: "gpt-5.4", Effort: "high"})
+	if plan.Command != fakeNode || !reflect.DeepEqual(plan.Args, []string{scriptPath, "--profile", "work", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high"}) {
+		t.Fatalf("unexpected CLI launch plan after TUIArgs override: %+v", plan)
+	}
+
+	// 2. Overriding TUICommand with another .cmd shim must unwrap it via AgentLaunchCommand.
+	sandboxArgs := []string{"--sandbox", "read-only"}
+	updated2, err := svc.SaveBuiltinOverride(BuiltinEngineOverride{
+		ID:         "codex",
+		TUICommand: altShim,
+		TUIArgs:    &sandboxArgs,
+	})
+	if err != nil {
+		t.Fatalf("SaveBuiltinOverride(TUICommand + TUIArgs): %v", err)
+	}
+	if updated2.CLIPath != altShim || updated2.TUICommand != fakeNode {
+		t.Fatalf("TUICommand override not unwrapped cleanly: %+v", updated2)
+	}
+	if !reflect.DeepEqual(updated2.TUIArgs, []string{altScriptPath, "--sandbox", "read-only"}) {
+		t.Fatalf("TUIArgs = %#v, want [%q --sandbox read-only]", updated2.TUIArgs, altScriptPath)
+	}
+	if !reflect.DeepEqual(updated2.TUILaunchArgs, sandboxArgs) {
+		t.Fatalf("TUILaunchArgs = %#v, want %#v", updated2.TUILaunchArgs, sandboxArgs)
+	}
+
+	// 3. CLI-only engine catalog entry must survive cachedCatalog() validation without invalidation.
+	if cached, err := svc.cachedCatalog(); err != nil || len(cached) == 0 {
+		t.Fatalf("cachedCatalog() discarded valid CLI-only engine entry with empty ACP Command: err=%v cached=%+v", err, cached)
+	}
+}
+
 

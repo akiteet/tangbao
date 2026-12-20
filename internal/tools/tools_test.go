@@ -14,12 +14,11 @@ import (
 	"time"
 
 	"tangbao/agent"
- "tangbao/internal/approval"
- "tangbao/internal/files"
- "tangbao/internal/git"
- "tangbao/internal/terminal"
+	"tangbao/internal/approval"
+	"tangbao/internal/files"
+	"tangbao/internal/git"
+	"tangbao/internal/terminal"
 )
-
 
 type ApprovalService = approval.Service
 type ApprovalFrame = approval.Frame
@@ -28,8 +27,13 @@ type FileNode = files.FileNode
 type GitService = git.Service
 type GitEntry = git.Entry
 type TerminalService = terminal.Service
+
 func newGoToolRegistry(root string, files *FilesService, git *GitService, terminal *TerminalService, approval *ApprovalService, roots ...string) (*agent.Registry, error) {
- var a Approval; if approval != nil { a = approval }; return NewRegistry(root, files, git, a, &FileSnapshots{}, resolveTerminalShell, MarkToolFailure, roots...)
+	var a Approval
+	if approval != nil {
+		a = approval
+	}
+	return NewRegistry(root, files, git, a, &FileSnapshots{}, resolveTerminalShell, MarkToolFailure, roots...)
 }
 
 // autoResolve returns an ApprovalService whose frame sink resolves the first
@@ -67,7 +71,9 @@ func goToolRun(t *testing.T, reg *agent.Registry, name string, input string) (st
 
 func TestBashOutputEmitsDeltasOutsideLock(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "output")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer f.Close()
 	output := &bashOutput{file: f, path: f.Name()}
 	var chunks []string
@@ -76,7 +82,9 @@ func TestBashOutputEmitsDeltasOutsideLock(t *testing.T) {
 		chunks = append(chunks, chunk)
 	}
 	for _, chunk := range []string{"first", "second"} {
-		if _, err := output.Write([]byte(chunk)); err != nil { t.Fatal(err) }
+		if _, err := output.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(chunks) != 2 || chunks[0] != "first" || chunks[1] != "second" {
 		t.Fatalf("emitted chunks: %q", chunks)
@@ -85,29 +93,74 @@ func TestBashOutputEmitsDeltasOutsideLock(t *testing.T) {
 
 func TestBashKillRemovesOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "output.log")
-	if err := os.WriteFile(path, []byte("result"), 0600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(path, []byte("result"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	close(done)
-	p := &bashProcess{output: &bashOutput{path: path}, done: done, cancel: func(){}}
+	p := &bashProcess{output: &bashOutput{path: path}, done: done, cancel: func() {}}
 	commands := &bashCommands{items: map[string]*bashProcess{"id": p}}
 	_, err := (bashKillTool{goToolRoot{commands: commands}}).Run(context.Background(), json.RawMessage(`{"id":"id"}`))
-	if err != nil { t.Fatal(err) }
-	if _, err := os.Stat(path); !os.IsNotExist(err) { t.Fatalf("output remains: %v", err) }
-	if _, err := commands.get("id"); err == nil { t.Fatal("command remains registered") }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("output remains: %v", err)
+	}
+	if _, err := commands.get("id"); err == nil {
+		t.Fatal("command remains registered")
+	}
 }
 
 func TestNativePermissionPolicy(t *testing.T) {
-	for _, tc := range []struct { mode, tool string; allowed bool }{
+	for _, tc := range []struct {
+		mode, tool string
+		allowed    bool
+	}{
 		{"default", "read", false}, {"default", "write", false},
 		{"acceptEdits", "read", true}, {"acceptEdits", "write", true},
+		{"acceptEdits", "web_fetch", false}, {"acceptEdits", "inspect_image", false},
+		{"acceptEdits", "generate_image", false},
 		{"acceptEdits", "bash", false}, {"bypassPermissions", "bash", true},
 	} {
 		t.Run(tc.mode+"/"+tc.tool, func(t *testing.T) {
 			state := &TurnToolState{PermissionMode: func() string { return tc.mode }}
 			ctx := WithToolState(context.Background(), state)
 			_, allowed, err := (goToolRoot{}).approve(ctx, approvalPayload(ToolApprovalPayload{Tool: tc.tool}))
-			if err != nil || allowed != tc.allowed { t.Fatalf("allowed=%v error=%v", allowed, err) }
+			if err != nil || allowed != tc.allowed {
+				t.Fatalf("allowed=%v error=%v", allowed, err)
+			}
 		})
+	}
+}
+
+func TestDeleteToolApprovalPayloadIncludesRecursiveFlag(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var seen []ToolApprovalPayload
+	svc := &ApprovalService{}
+	state := &TurnToolState{
+		EmitPermission: func(id string, req ToolApprovalPayload) {
+			if id == "" {
+				return
+			}
+			seen = append(seen, req)
+			go func() { _ = svc.Resolve(id, "deny") }()
+		},
+	}
+	reg, err := newGoToolRegistry(root, &FilesService{}, &GitService{}, &TerminalService{}, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, _ := reg.Get("delete")
+	ctx := WithToolState(context.Background(), state)
+	_, _ = tool.Run(ctx, json.RawMessage(`{"path":"sub","recursive":false}`))
+	_, _ = tool.Run(ctx, json.RawMessage(`{"path":"sub","recursive":true}`))
+	if len(seen) != 2 || seen[0].Recursive || !seen[1].Recursive {
+		t.Fatalf("unexpected delete approval payloads: %+v", seen)
 	}
 }
 
@@ -117,7 +170,9 @@ func TestGoToolBashBypassDoesNotRequestApproval(t *testing.T) {
 	ctx := WithToolState(context.Background(), state)
 	tool := bashTool{goToolRoot{root: t.TempDir(), approval: &ApprovalService{}}}
 	out, err := tool.Run(ctx, json.RawMessage(`{"command":"echo bypass-ok"}`))
-	if err != nil || requested || !strings.Contains(out, "bypass-ok") { t.Fatalf("output %q, error %v, approval %v", out, err, requested) }
+	if err != nil || requested || !strings.Contains(out, "bypass-ok") {
+		t.Fatalf("output %q, error %v, approval %v", out, err, requested)
+	}
 }
 
 func TestGoToolReadAndList(t *testing.T) {
@@ -293,9 +348,12 @@ func TestGoToolBashInfiniteOutput(t *testing.T) {
 	var outputMu sync.Mutex
 	var observed strings.Builder
 	ctx = WithToolState(ctx, &TurnToolState{EmitOutput: func(delta string) {
-		outputMu.Lock(); defer outputMu.Unlock()
+		outputMu.Lock()
+		defer outputMu.Unlock()
 		observed.WriteString(delta)
-		if strings.Contains(observed.String(), "continuous-output") { cancel() }
+		if strings.Contains(observed.String(), "continuous-output") {
+			cancel()
+		}
 	}})
 	out, err := tool.Run(ctx, json.RawMessage(`{"command":"while ($true) { 'continuous-output' }"}`))
 	if err != context.Canceled || !strings.Contains(out, "continuous-output") || len(out) > maxOneShotOutput+256 {
@@ -320,9 +378,12 @@ func TestGoToolBashCancel(t *testing.T) {
 	var outputMu sync.Mutex
 	var observed strings.Builder
 	ctx = WithToolState(ctx, &TurnToolState{EmitOutput: func(delta string) {
-		outputMu.Lock(); defer outputMu.Unlock()
+		outputMu.Lock()
+		defer outputMu.Unlock()
 		observed.WriteString(delta)
-		if strings.Contains(observed.String(), "BEFORE-CANCEL") { cancel() }
+		if strings.Contains(observed.String(), "BEFORE-CANCEL") {
+			cancel()
+		}
 	}})
 	out, err := tool.Run(ctx, json.RawMessage(`{"command":"echo BEFORE-CANCEL; Start-Sleep -Seconds 60"}`))
 	if err != context.Canceled || !strings.Contains(out, "BEFORE-CANCEL") {

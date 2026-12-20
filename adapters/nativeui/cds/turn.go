@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -84,8 +85,173 @@ func NormalizeProcessItems(items []ProcessItem) []ProcessItem {
 	return out
 }
 
+// TurnStatusPhase classifies the live execution phase rendered by TurnStatusRow.
+type TurnStatusPhase uint8
+
+const (
+	TurnPhaseWaiting TurnStatusPhase = iota
+	TurnPhaseStarting
+	TurnPhaseThinking
+	TurnPhaseTool
+	TurnPhaseResponding
+)
+
+// TurnStatus describes the live streaming status strip shared by Bot and ADE.
+type TurnStatus struct {
+	Phase     TurnStatusPhase
+	Label     string
+	Detail    string
+	StepCount int
+	Elapsed   time.Duration
+}
+
+const (
+	turnStatusHeight      float32 = 26
+	turnStatusPadX        float32 = 4
+	turnStatusShimmerW    float32 = 28
+	turnStatusShimmerH    float32 = 3.5
+	turnStatusShimmerMs           = 1500 * time.Millisecond
+	turnStatusDetailRunes         = 72
+)
+
+func defaultTurnStatusLabel(phase TurnStatusPhase) string {
+	switch phase {
+	case TurnPhaseStarting:
+		return "正在启动…"
+	case TurnPhaseThinking:
+		return "正在思考…"
+	case TurnPhaseTool:
+		return "正在执行工具…"
+	case TurnPhaseResponding:
+		return "正在生成回复…"
+	default:
+		return "正在等待响应…"
+	}
+}
+
+func compactTurnStatusDetail(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	out := strings.Join(fields, " ")
+	if runes := []rune(out); len(runes) > turnStatusDetailRunes {
+		return string(runes[:turnStatusDetailRunes]) + "…"
+	}
+	return out
+}
+
+func formatTurnElapsed(d time.Duration) string {
+	secs := int(d / time.Second)
+	if secs < 1 {
+		return ""
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
+}
+
+func renderTurnShimmerBar(c *ui.Context, pal Palette) {
+	animated := c != nil && !c.Preferences().ReduceMotion
+	bar := ui.Box(c).Size(turnStatusShimmerW, turnStatusShimmerH).Shrink(0)
+	bar.Draw(func(p *ui.Painter, r ui.Rect) {
+		rad := r.H / 2
+		p.Fill(r, pal.Border.Alpha(0.55), rad)
+		if !animated {
+			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: r.W * 0.45, H: r.H}, pal.Brand.Alpha(0.45), rad)
+			return
+		}
+		u := paintPhase(p, turnStatusShimmerMs)
+		sweep := float32(0.5 - 0.5*math.Cos(float64(u)*2*math.Pi))
+		segW := r.W * 0.44
+		segX := r.X + (r.W-segW)*sweep
+		p.Fill(ui.Rect{X: segX, Y: r.Y, W: segW, H: r.H}, pal.Brand.Alpha(0.58), rad)
+	})
+}
+
+// TurnStatusRow renders the unified compact left-aligned live streaming status
+// strip shared by Bot and ADE turns: a phase-appropriate animated indicator
+// (ThinkingWave for thinking/responding, Spinner for tool/starting/waiting),
+// phase label, truncating inline muted mono detail, subtle animated shimmer
+// bar, and tabular-num step count + elapsed time.
+func TurnStatusRow(c *ui.Context, pal Palette, status TurnStatus) ui.Element {
+	label := strings.TrimSpace(status.Label)
+	if label == "" {
+		label = defaultTurnStatusLabel(status.Phase)
+	}
+	detail := compactTurnStatusDetail(status.Detail)
+	elapsedText := formatTurnElapsed(status.Elapsed)
+
+	return ui.Row(c).
+		AlignSelf(ui.Start).
+		MinWidth(0).
+		Height(turnStatusHeight).
+		Padding(0, turnStatusPadX).
+		AlignItems(ui.Center).
+		Justify(ui.Start).
+		Gap(Space2).
+		Role(ui.RoleStatus).
+		Children(func() {
+			switch status.Phase {
+			case TurnPhaseThinking, TurnPhaseResponding:
+				ThinkingWave(c, pal, pal.Brand)
+			default:
+				Spinner(c, pal, IconSizeXS, pal.Brand)
+			}
+			ui.Text(c, label).
+				Font(FontSans).
+				FontSize(TextCaption).
+				FontWeight(UIWeight(WeightMedium)).
+				TextColor(pal.TextPrimary).
+				SingleLine().
+				Shrink(0).
+				Top(OpticalTextOffset(TextCaption))
+			if detail != "" {
+				ui.Text(c, "·").
+					Font(FontSans).
+					FontSize(TextCaption).
+					TextColor(pal.TextMuted.Alpha(0.65)).
+					SingleLine().
+					Shrink(0)
+				ui.Text(c, detail).
+					Font(FontMono).
+					FontSize(TextMicro).
+					TextColor(pal.TextMuted).
+					SingleLine().
+					Ellipsis("…").
+					MinWidth(0).
+					Shrink(1).
+					Top(OpticalTextOffset(TextMicro))
+			}
+			renderTurnShimmerBar(c, pal)
+			if status.StepCount > 0 {
+				ui.Text(c, fmt.Sprintf("%d 步", status.StepCount)).
+					Font(FontMono).
+					FontSize(TextBadge).
+					FontWeight(UIWeight(WeightMedium)).
+					FontFeatures("tnum").
+					TextColor(pal.TextMuted).
+					SingleLine().
+					Shrink(0).
+					Top(OpticalTextOffset(TextBadge))
+			}
+			if elapsedText != "" {
+				ui.Text(c, elapsedText).
+					Font(FontMono).
+					FontSize(TextBadge).
+					FontWeight(UIWeight(WeightMedium)).
+					FontFeatures("tnum").
+					TextColor(pal.TextMuted).
+					SingleLine().
+					Shrink(0).
+					Top(OpticalTextOffset(TextBadge))
+			}
+		})
+}
+
 // TurnProcess renders a collapsible turn-level process summary (reasoning and
-// tool steps) inside an assistant bubble. Any turn with tool calls or multiple
+// tool steps) directly on the reading canvas. Any turn with tool calls or multiple
 // process steps folds cleanly and expands in transcript order. A solitary thinking block
 // already provides its own disclosure and height cap.
 func TurnProcess(c *ui.Context, pal Palette, open *bool, thinkingCount, toolCount int, streaming bool, body func()) ui.Element {
@@ -106,14 +272,19 @@ func TurnProcess(c *ui.Context, pal Palette, open *bool, thinkingCount, toolCoun
 		return ui.Column(c).FillWidth().MinWidth(0).Gap(1).Children(body)
 	}
 
-	parts := []string{"过程"}
-	if thinkingCount > 0 {
-		parts = append(parts, fmt.Sprintf("思考 %d 次", thinkingCount))
+	var parts []string
+	if thinkingCount == 1 {
+		parts = append(parts, "已思考")
+	} else if thinkingCount > 1 {
+		parts = append(parts, fmt.Sprintf("已思考 %d 次", thinkingCount))
 	}
 	if toolCount > 0 {
-		parts = append(parts, fmt.Sprintf("工具 %d 次", toolCount))
+		parts = append(parts, fmt.Sprintf("调用 %d 项工具", toolCount))
 	}
 	label := strings.Join(parts, " · ")
+	if label == "" {
+		label = "处理过程"
+	}
 
 	isOpen := *open
 	root := ui.Column(c).FillWidth()
@@ -123,12 +294,12 @@ func TurnProcess(c *ui.Context, pal Palette, open *bool, thinkingCount, toolCoun
 	root.Children(func() {
 		header := ui.ButtonBase(c).
 			FillWidth().
-			Height(22).
+			Height(26).
 			Padding(0, 4).
-			Radius(4).
+			Radius(6).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
-			Gap(5).
+			Gap(6).
 			Cursor(ui.CursorPointer).
 			Role(ui.RoleDisclosure).
 			Expanded(isOpen).
@@ -146,18 +317,27 @@ func TurnProcess(c *ui.Context, pal Palette, open *bool, thinkingCount, toolCoun
 			if isOpen {
 				chev = "chevron-down"
 			}
-			IconView(c, chev, IconSizeXS, pal.TextMuted)
 			fg := pal.TextMuted
 			if hovered || streaming {
 				fg = pal.TextSecondary
 			}
-			ui.Text(c, label).
-				FontSize(TextMicro).
-				FontWeight(500).
-				TextColor(fg).
-				SingleLine()
 			if streaming {
-				Spinner(c, pal, 11, pal.Brand)
+				Spinner(c, pal, IconSizeXS, pal.Brand)
+				ui.Text(c, label).
+					Font(FontSans).
+					FontSize(TextCaption).
+					FontWeight(WeightMedium).
+					TextColor(fg).
+					SingleLine()
+				IconView(c, chev, IconSizeXS, pal.TextMuted.Alpha(0.75))
+			} else {
+				IconView(c, chev, IconSizeXS, pal.TextMuted)
+				ui.Text(c, label).
+					Font(FontSans).
+					FontSize(TextCaption).
+					FontWeight(WeightMedium).
+					TextColor(fg).
+					SingleLine()
 			}
 		})
 
@@ -168,29 +348,47 @@ func TurnProcess(c *ui.Context, pal Palette, open *bool, thinkingCount, toolCoun
 		}
 
 		if isOpen && body != nil {
-			if scrollState != nil && prevCount != nil && wasOpen != nil {
-				justOpened := !*wasOpen
-				countChanged := *prevCount != total
-				if justOpened || (countChanged && (streaming || *prevCount < 0 || scrollState.Y >= scrollState.MaxY-4)) {
-					scrollState.Y = math.MaxFloat32
+			// Only use a bounded scroll container for very long traces (>8 steps)
+			// so short traces never create nested wheel-scroll traps.
+			if total > 8 {
+				if scrollState != nil && prevCount != nil && wasOpen != nil {
+					justOpened := !*wasOpen
+					countChanged := *prevCount != total
+					if justOpened || (countChanged && (streaming || *prevCount < 0 || scrollState.Y >= scrollState.MaxY-4)) {
+						scrollState.Y = math.MaxFloat32
+					}
+					*prevCount = total
 				}
-				*prevCount = total
+				ui.Box(c).FillWidth().Padding(2, 0, 2, 8).Children(func() {
+					sc := ui.Scroll(c).
+						FillWidth().
+						MaxHeight(360).
+						MinWidth(0).
+						Gap(2).
+						Padding(2, 4, 2, 10).
+						BorderWidth(0, 0, 0, 1.5).
+						BorderColor(pal.Border).
+						Transition(EnterAccordion(c)).
+						Label("过程内容")
+					if scrollState != nil {
+						sc.TrackScroll(scrollState)
+					}
+					sc.Children(body)
+				})
+			} else {
+				ui.Box(c).FillWidth().Padding(2, 0, 2, 8).Children(func() {
+					ui.Column(c).
+						FillWidth().
+						MinWidth(0).
+						Gap(2).
+						Padding(2, 4, 2, 10).
+						BorderWidth(0, 0, 0, 1.5).
+						BorderColor(pal.Border).
+						Transition(EnterAccordion(c)).
+						Label("过程内容").
+						Children(body)
+				})
 			}
-			sc := ui.Scroll(c).
-				FillWidth().
-				MaxHeight(220).
-				MinWidth(0).
-				Gap(1).
-				Margin(2, 0, 0, 6).
-				Padding(2, 4, 2, 8).
-				BorderWidth(0, 0, 0, 1.5).
-				BorderColor(pal.Border).
-				Transition(EnterAccordion(c)).
-				Label("过程内容")
-			if scrollState != nil {
-				sc.TrackScroll(scrollState)
-			}
-			sc.Children(body)
 		}
 		if wasOpen != nil {
 			*wasOpen = isOpen
@@ -263,7 +461,7 @@ func PlanChecklist(c *ui.Context, pal Palette, entries []PlanEntry) ui.Element {
 			IconView(c, chev, IconSizeXS, pal.TextMuted)
 			ui.Text(c, "任务清单").
 				FontSize(TextMicro).
-				FontWeight(600).
+				FontWeight(UIWeight(WeightSemibold)).
 				TextColor(pal.TextPrimary).
 				SingleLine().
 				Shrink(0)
@@ -272,7 +470,7 @@ func PlanChecklist(c *ui.Context, pal Palette, entries []PlanEntry) ui.Element {
 					Grow(1).
 					MinWidth(0).
 					SingleLine().
-					FontSize(11).
+					FontSize(TextBadge).
 					TextColor(pal.TextMuted)
 			} else {
 				ui.Spacer(c)
@@ -289,8 +487,8 @@ func PlanChecklist(c *ui.Context, pal Palette, entries []PlanEntry) ui.Element {
 				ProgressRing(c, pal, 14, 1.8, progress, ringColor, pal.BorderStrong.Alpha(0.45))
 				ui.Text(c, fmt.Sprintf("%d/%d", done, len(entries))).
 					Font(FontMono).
-					FontSize(11).
-					FontWeight(500).
+					FontSize(TextBadge).
+					FontWeight(WeightMedium).
 					FontFeatures("tnum").
 					TextColor(countColor).
 					SingleLine()

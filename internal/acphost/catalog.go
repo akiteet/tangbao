@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 )
 
-// The v1 snapshot records discovery results only. Custom commands, overrides
-// and their environment are resolved from their own configuration at read time.
-const catalogFilename = "engine-catalog-v3.json"
+// The v4 snapshot records two-layer discovery results only. Custom commands,
+// overrides and their environment are resolved from their own configuration at read time.
+const catalogFilename = "engine-catalog-v4.json"
 
 func (s *Service) saveCatalog(engines []DetectedAgent) error {
 	if s.deps.DataDir == "" {
@@ -41,7 +41,7 @@ func (s *Service) cachedCatalog() ([]EngineInfo, error) {
 	seen := make(map[string]bool, len(records))
 	entries := make([]EngineInfo, 0, len(records))
 	for _, r := range records {
-		if r.ID == "" || seen[r.ID] || (r.Available && r.Command == "") {
+		if r.ID == "" || seen[r.ID] || (r.Available && r.Command == "" && r.TUICommand == "") {
 			return nil, fmt.Errorf("invalid cached engine %q", r.ID)
 		}
 		seen[r.ID] = true

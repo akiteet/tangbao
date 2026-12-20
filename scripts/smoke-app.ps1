@@ -9,8 +9,7 @@
 # survive an independent PrintWindow capture.
 #
 # What it does NOT prove: no installer is run, no bridge/RPC round trip is
-# exercised, no sidecar (tang ma) handshake happens, and the screenshot only
-# covers the launched window's own rectangle.
+# exercised, and the screenshot only covers the launched window's own rectangle.
 #
 # The script is deliberately ASCII-only: Windows PowerShell 5.1 decodes a
 # BOM-less script with the ANSI code page, which mangles CJK literals. Every
@@ -460,7 +459,7 @@ try {
         $bitmap = New-Object System.Drawing.Bitmap $width, $height
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         $hdc = $graphics.GetHdc()
-        # PW_RENDERFULLCONTENT (2) asks WebView2 for the composed content.
+        # PW_RENDERFULLCONTENT (2) captures the composed window content.
         $ok = [SmokeWin32]::PrintWindow($handle, $hdc, 2)
         $graphics.ReleaseHdc($hdc)
         $graphics.Dispose()

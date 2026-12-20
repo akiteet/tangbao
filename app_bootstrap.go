@@ -47,7 +47,10 @@ func openCoreServices(applyTheme func(mygo.ThemeSource)) (*coreServices, error) 
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	if err := tangma.EnsureDefaultBaozi(dir); err != nil {
+	if err := migrateLegacyCompanionsDir(dir); err != nil {
+		return nil, fmt.Errorf("迁移历史伙伴目录: %w", err)
+	}
+	if err := tangma.EnsureDefaultCompanion(dir); err != nil {
 		return nil, fmt.Errorf("初始化内置糖包: %w", err)
 	}
 	index, err := indexdb.Open(context.Background(), filepath.Join(dir, "index.db"))
@@ -78,16 +81,28 @@ func (c *coreServices) Close() error {
 	return errors.Join(c.memories.Close(), c.index.Close())
 }
 
-func (c *coreServices) lifecycle(closeRuntime func() error, quit func()) *applicationLifecycle {
-	return newApplicationLifecycle(func() error {
-		return errors.Join(closeRuntime(), c.Close())
-	}, quit)
+// migrateLegacyCompanionsDir performs a one-time boundary migration renaming
+// <dir>/baozis to <dir>/companions when the legacy directory exists and the
+// target directory does not.
+func migrateLegacyCompanionsDir(dir string) error {
+	legacy := filepath.Join(dir, "baozis")
+	target := filepath.Join(dir, "companions")
+	if _, err := os.Stat(legacy); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if _, err := os.Stat(target); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Rename(legacy, target)
 }
 
 // shutdown is the assembly seam; Service.Close owns idempotence and the budget.
 func shutdown(closeEngine func() error) error { return closeEngine() }
-
-const placeholderUpdateHost = "updates.tangbao.app"
 
 var updateOverrideConfigured bool
 

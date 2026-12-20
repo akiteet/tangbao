@@ -100,3 +100,31 @@ func TestRunInProcessTreeCancelKillsParentAndGrandchild(t *testing.T) {
 			parentPID, processAlive(parentPID), childPID, processAlive(childPID))
 	}
 }
+
+func TestShellCommandQuotedPathAndQuotedArgs(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific cmd.exe /S /C quoting test")
+	}
+	spacedDir := filepath.Join(t.TempDir(), "Program Files Test")
+	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(spacedDir, "echo tool.cmd")
+	scriptBody := "@echo off\r\necho ARG1=%~1 ARG2=%~2\r\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	command := `"` + scriptPath + `" "hello world" "foo bar"`
+	cmd := ShellCommand(command)
+	Hide(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ShellCommand(%q) failed: %v (output=%q)", command, err, string(out))
+	}
+	got := strings.TrimSpace(string(out))
+	want := "ARG1=hello world ARG2=foo bar"
+	if got != want {
+		t.Fatalf("ShellCommand output = %q, want %q", got, want)
+	}
+}

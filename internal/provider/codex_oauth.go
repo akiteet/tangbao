@@ -36,6 +36,10 @@ const (
 	codexSourceOAuth          = "oauth"
 	codexSourceDevice         = "device"
 	codexSourceLocalCLI       = "codex_cli"
+
+	// DefaultCodexFallbackModel is the curated fallback model ID used when /models
+	// discovery is unavailable and TANGBAO_CODEX_MODEL is unset.
+	DefaultCodexFallbackModel = "gpt-6.2-sol"
 )
 
 // CodexOAuthStatus reports the non-secret connection and login state for a
@@ -54,12 +58,21 @@ type CodexOAuthStatus struct {
 	Error              string    `json:"error,omitempty"`
 }
 
+// FallbackCodexModel returns TANGBAO_CODEX_MODEL if configured, otherwise
+// DefaultCodexFallbackModel.
+func FallbackCodexModel() string {
+	if v := strings.TrimSpace(os.Getenv("TANGBAO_CODEX_MODEL")); v != "" {
+		return v
+	}
+	return DefaultCodexFallbackModel
+}
+
 // DefaultCodexModels returns a curated default model list for OpenAI Codex OAuth
 // providers, also used as fallback when /models is not exposed on the backend.
 func DefaultCodexModels() []ProviderModel {
 	yes := true
 	return []ProviderModel{
-		{ID: "gpt-6.2-sol", ContextWindow: 500000, MaxOutput: 128000, Images: &yes},
+		{ID: FallbackCodexModel(), ContextWindow: 500000, MaxOutput: 128000, Images: &yes},
 	}
 }
 

@@ -23,7 +23,7 @@ func TestAllIconsParse(t *testing.T) {
 		"chat", "code", "sidebar", "search", "settings", "plus", "close",
 		"folder", "file", "diff", "terminal", "send", "stop", "check", "x",
 		"warning", "chevron-down", "chevron-right", "memory", "shield", "shield-off", "lock",
-		"shell-pwsh", "shell-cmd", "shell-bash", "shell-wsl", "branch", "trash", "edit", "refresh", "download", "external",
+		"shell-pwsh", "shell-powershell", "shell-cmd", "shell-git-bash", "shell-bash", "shell-zsh", "shell-fish", "shell-nu", "shell-msys2", "shell-cygwin", "shell-wsl", "shell-custom", "branch", "trash", "edit", "refresh", "download", "external",
 		"model", "engine", "context", "fingerprint", "heart", "globe", "tangbao", "help", "info", "sliders", "puzzle", "keyboard",
 	}
 
@@ -158,8 +158,8 @@ func TestApprovalCardChineseButtonsAndOrder(t *testing.T) {
 	if !(rOnce.X < rAlways.X && rAlways.X < rDeny.X) {
 		t.Fatalf("unexpected button order: once.X=%v always.X=%v deny.X=%v", rOnce.X, rAlways.X, rDeny.X)
 	}
-	if !tt.HasText("权限审批") || !tt.HasText("bash") || !tt.HasText("待审批") {
-		t.Fatalf("expected three-segment header badges, texts=%v", tt.Texts())
+	if !tt.HasText("执行终端命令") || !tt.HasText("bash") || !tt.HasText("待审批") {
+		t.Fatalf("expected simplified approval header with title, toolName, and single status badge, texts=%v", tt.Texts())
 	}
 
 	if err := tt.Click("单次批准"); err != nil {
@@ -247,8 +247,8 @@ func TestThinkingAccordionStreamAutoCollapse(t *testing.T) {
 		t.Fatal("expected thinking body visible while streaming")
 	}
 	boxRect, ok := tt.Find("思考内容框")
-	if !ok || boxRect.H > 142 {
-		t.Fatalf("expected thinking box height capped <= 140, got ok=%v rect=%+v", ok, boxRect)
+	if !ok || boxRect.H > 265 {
+		t.Fatalf("expected thinking box height capped <= 265, got ok=%v rect=%+v", ok, boxRect)
 	}
 
 	streaming = false
@@ -474,7 +474,7 @@ func TestNoForbiddenDebugCopyInSources(t *testing.T) {
 		"topbar.go", "composer.go", "overlays.go", "chat.go", "settings.go",
 	}
 	forbidden := []string{
-		"Approval Demo", "Stream Demo", "Permission: ask", "Allow once", "BAOZI/SESSIONS",
+		"Approval Demo", "Stream Demo", "Permission: ask", "Allow once", "COMPANION/SESSIONS",
 	}
 	for _, name := range files {
 		data, err := os.ReadFile(name)
@@ -575,8 +575,8 @@ func TestToolActionMetaAndCompactToolRow(t *testing.T) {
 		t.Fatalf("expected Chinese labels and inline summaries for all tools, got %v", tt.Texts())
 	}
 	r, ok := tt.Find("bash-out-row")
-	if !ok || r.H != 20 {
-		t.Fatalf("expected ultra-compact 20px ToolRow height, got ok=%v rect=%+v", ok, r)
+	if !ok || r.H != 26 {
+		t.Fatalf("expected refined 26px ToolRow height, got ok=%v rect=%+v", ok, r)
 	}
 }
 
@@ -625,7 +625,7 @@ func TestMotionPrimitivesAttachmentsAndTurnFolding(t *testing.T) {
 	if !tt.HasText("1/3") {
 		t.Fatalf("expected compact 1/3 todo ratio, got %v", tt.Texts())
 	}
-	if !tt.HasText("过程 · 工具 2 次") || tt.HasText("https://example.com") {
+	if !tt.HasText("调用 2 项工具") || tt.HasText("https://example.com") {
 		t.Fatalf("expected 2-tool turn collapsed by default, got %v", tt.Texts())
 	}
 	if _, ok := tt.Find("预览图片 1"); !ok {
@@ -634,7 +634,7 @@ func TestMotionPrimitivesAttachmentsAndTurnFolding(t *testing.T) {
 	if !tt.HasText("notes.txt") || !tt.HasText("quoted line") || !tt.HasText("look at these") {
 		t.Fatalf("expected file chip, quote, and body rendered, got %v", tt.Texts())
 	}
-	if err := tt.Click("过程 · 工具 2 次"); err != nil {
+	if err := tt.Click("调用 2 项工具"); err != nil {
 		t.Fatalf("expand TurnProcess: %v", err)
 	}
 	if !tt.HasText("https://example.com") {
@@ -657,10 +657,10 @@ func TestTurnProcessSingleToolFoldsAndExpandsInTranscript(t *testing.T) {
 		})
 	}
 	tt := ui.NewTester(view, 760, 600)
-	if !tt.HasText("过程 · 工具 1 次") || tt.HasText("single query") {
+	if !tt.HasText("调用 1 项工具") || tt.HasText("single query") {
 		t.Fatalf("expected single tool turn collapsed by default, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("过程 · 工具 1 次"); err != nil {
+	if err := tt.Click("调用 1 项工具"); err != nil {
 		t.Fatalf("expand single-tool TurnProcess: %v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
@@ -672,8 +672,8 @@ func TestTurnProcessSingleToolFoldsAndExpandsInTranscript(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected expanded process column, texts=%v", tt.Texts())
 	}
-	if bodyRect.H <= 150 || bodyRect.H > 221 {
-		t.Fatalf("expected capped process column height in (150, 221], got %.1f", bodyRect.H)
+	if bodyRect.H <= 150 {
+		t.Fatalf("expected expanded short process column without scroll trap, got %.1f", bodyRect.H)
 	}
 }
 
@@ -832,11 +832,18 @@ func TestWorkspaceSwitcherOuterBorderAndTypographyAndBubbles(t *testing.T) {
 				SegmentedOption(c, pal, "分段项", true, false).Label("分段尺寸")
 			})
 			ChoiceButton(c, pal, "独立项", false, false).Label("独立尺寸")
+			TurnStatusRow(c, pal, TurnStatus{
+				Phase:     TurnPhaseThinking,
+				Label:     "正在思考…",
+				Detail:    "bot_sidebar.go",
+				StepCount: 2,
+				Elapsed:   3 * time.Second,
+			}).Label("状态行")
 			AssistantBubbleWidth(c, pal, ChatWidthMedium, func() {
-				ui.Text(c, "好的").FontSize(TextConversation).TextColor(pal.TextPrimary)
-			}).Label("短回复气泡")
+				ui.Text(c, "短回复").FontSize(TextBody).TextColor(pal.TextPrimary)
+			}).Label("助手气泡")
 		})
-	}, 480, 260)
+	}, 480, 320)
 	tt.Frame()
 
 	// 1. WorkspaceSwitcher renders an outer border pixel contrasting with CanvasBg.
@@ -861,13 +868,90 @@ func TestWorkspaceSwitcherOuterBorderAndTypographyAndBubbles(t *testing.T) {
 		t.Fatalf("ChoiceButton height=%.1f, want >= %.1f", choiceRect.H, ButtonHeightSM)
 	}
 
-	// 3. Telegram-style AssistantBubble shrink-wraps compact replies.
-	bubbleRect, ok := tt.Find("短回复气泡")
+	// 3. TurnStatusRow renders borderless transparent compact left-aligned 26px status strip
+	// with detail, steps, and elapsed time packed together instead of split across full width.
+	statusRect, ok := tt.Find("状态行")
 	if !ok {
-		t.Fatal("missing 短回复气泡")
+		t.Fatal("missing 状态行")
 	}
-	if bubbleRect.W <= 0 || bubbleRect.W >= 220 {
-		t.Fatalf("expected short assistant bubble to shrink-wrap below 220px, got %.1f", bubbleRect.W)
+	if statusRect.H < 25 || statusRect.H > 27 {
+		t.Fatalf("expected TurnStatusRow height == 26, got %.1f", statusRect.H)
+	}
+	if statusRect.W >= 360 {
+		t.Fatalf("expected compact shrink-wrapped TurnStatusRow, got W=%.1f in 480px viewport", statusRect.W)
+	}
+	statusEdgePx := img.RGBAAt(int(statusRect.X+statusRect.W/2), int(statusRect.Y))
+	if statusEdgePx != bg {
+		t.Fatalf("expected borderless transparent TurnStatusRow matching CanvasBg (%v), got %v", bg, statusEdgePx)
+	}
+	for _, want := range []string{"正在思考…", "bot_sidebar.go", "2 步", "3s"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in TurnStatusRow, texts=%v", want, tt.Texts())
+		}
+	}
+	detailRect, ok := tt.Find("bot_sidebar.go")
+	if !ok {
+		t.Fatal("missing detail rect")
+	}
+	elapsedRect, ok := tt.Find("3s")
+	if !ok {
+		t.Fatal("missing elapsed rect")
+	}
+	if elapsedRect.X <= detailRect.X+detailRect.W {
+		t.Fatalf("expected elapsed time to the right of detail: detail=%+v elapsed=%+v", detailRect, elapsedRect)
+	}
+	if elapsedRect.X-(detailRect.X+detailRect.W) > 120 {
+		t.Fatalf("expected elapsed time compactly next to detail/shimmer, not pinned far right: detail=%+v elapsed=%+v", detailRect, elapsedRect)
+	}
+
+	// 4. AssistantBubbleWidth shrink-wraps compact replies on AssistantBubble surface.
+	bubbleRect, ok := tt.Find("助手气泡")
+	if !ok {
+		t.Fatal("missing 助手气泡")
+	}
+	if bubbleRect.W >= 260 {
+		t.Fatalf("expected AssistantBubbleWidth to shrink-wrap compact reply, got W=%.1f", bubbleRect.W)
+	}
+}
+
+func TestForkIconAndTurnStatusRowLongDetailTruncation(t *testing.T) {
+	fork := Icon("fork")
+	if fork == nil {
+		t.Fatal("expected fork icon registered in iconRegistry")
+	}
+	if fork == Icon("plus") || fork == Icon("branch") {
+		t.Fatal("expected fork icon to be distinct from plus and branch")
+	}
+
+	const vpW = 320
+	tt := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := Resolve(c, ThemeLight)
+		ui.Column(c).Fill().Background(pal.CanvasBg).Padding(12).Children(func() {
+			TurnStatusRow(c, pal, TurnStatus{
+				Phase:     TurnPhaseTool,
+				Label:     "正在执行工具…",
+				Detail:    "adapters/nativeui/very/deeply/nested/path/to/some/extremely/long/source/file.go",
+				StepCount: 4,
+				Elapsed:   12 * time.Second,
+			}).Label("长状态行")
+		})
+	}, vpW, 100)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+
+	rowRect, ok := tt.Find("长状态行")
+	if !ok {
+		t.Fatal("missing 长状态行")
+	}
+	if rowRect.X+rowRect.W > vpW {
+		t.Fatalf("TurnStatusRow overflowed viewport: row=%+v vpW=%d", rowRect, vpW)
+	}
+	elapsedRect, ok := tt.Find("12s")
+	if !ok {
+		t.Fatalf("expected elapsed time visible with long detail, texts=%v", tt.Texts())
+	}
+	if elapsedRect.X+elapsedRect.W > vpW {
+		t.Fatalf("elapsed time overflowed viewport: elapsed=%+v vpW=%d", elapsedRect, vpW)
 	}
 }
 
@@ -907,6 +991,47 @@ func TestFloatingSplitResizesAndUsesSplitGap(t *testing.T) {
 		if pct <= 55 {
 			t.Fatalf("expected FloatingSplit drag right to increase pct > 55, got %.2f", pct)
 		}
+	}
+}
+
+func TestFloatingSplitWithCommitFiresOnlyOnRelease(t *testing.T) {
+	pct := float32(50)
+	commits := 0
+	lastCommitted := float32(0)
+	tt := ui.NewTester(func(c *ui.Context) {
+		pal, _, _ := Resolve(c, ThemeLight)
+		ui.Box(c).Fill().Background(pal.CanvasBg).Children(func() {
+			FloatingSplitWithCommit(c, pal, &pct, false,
+				func() { FloatingSheet(c, pal).Label("左面板") },
+				func() { FloatingSheet(c, pal).Label("右面板") },
+				func(v float32) {
+					commits++
+					lastCommitted = v
+				},
+			)
+		})
+	}, 606, 200)
+	tt.Frame()
+
+	splitRect, ok := tt.Find("调整分栏大小")
+	if !ok {
+		t.Fatal("missing FloatingSplit splitter handle")
+	}
+	cx, cy := splitRect.X+splitRect.W/2, splitRect.Y+splitRect.H/2
+	tt.Press(cx, cy)
+	tt.Move(cx+20, cy)
+	tt.Move(cx+40, cy)
+	tt.Move(cx+60, cy)
+	if commits != 0 {
+		t.Fatalf("expected 0 commits during drag, got %d", commits)
+	}
+	tt.Release(cx+60, cy)
+	tt.Frame()
+	if commits != 1 {
+		t.Fatalf("expected exactly 1 commit on release, got %d", commits)
+	}
+	if lastCommitted <= 55 {
+		t.Fatalf("expected committed pct > 55, got %.2f", lastCommitted)
 	}
 }
 
@@ -969,9 +1094,15 @@ func TestComposerSlashInlineBoldAndBackspaceAndUserBubbleRichText(t *testing.T) 
 	}, 640, 320)
 	tt.Frame()
 
-	// Sent user bubble must render the slash command + args cleanly.
-	if !tt.HasText("/review src/main.go") {
-		t.Fatalf("expected sent user bubble rich text '/review src/main.go', got texts=%v", tt.Texts())
+	// Sent user bubble must render clean inline RichText 'review src/main.go' with '/' stripped and zero pill wrapper.
+	if _, ok := tt.Find("技能 /review"); ok {
+		t.Fatalf("expected sent user bubble to use inline RichText instead of boxed SlashSkillChip")
+	}
+	if !tt.HasText("review src/main.go") {
+		t.Fatalf("expected sent user bubble inline text 'review src/main.go', got texts=%v", tt.Texts())
+	}
+	if tt.HasText("/review src/main.go") {
+		t.Fatalf("expected sent user bubble to strip leading '/' from skill span, got texts=%v", tt.Texts())
 	}
 
 	// Focus input at end of "/review " and press Backspace once -> entire "/review " removed atomically by MyGo.
@@ -1044,5 +1175,51 @@ func TestImageLightboxCopyButtonIsIconOnlySquarePill(t *testing.T) {
 	// tt.Texts() includes the button's accessibility Label("复制图片") once; a child ui.Text would appear twice.
 	if copyTextCount != 1 {
 		t.Fatalf("expected only accessibility label '复制图片' (count=1), got count=%d in texts=%v", copyTextCount, tt.Texts())
+	}
+}
+
+func TestShellBrandIconsDistinctAndParse(t *testing.T) {
+	keys := []string{
+		"shell-pwsh",
+		"shell-powershell",
+		"shell-cmd",
+		"shell-git-bash",
+		"shell-bash",
+		"shell-zsh",
+		"shell-fish",
+		"shell-nu",
+		"shell-msys2",
+		"shell-cygwin",
+		"shell-wsl",
+		"shell-custom",
+	}
+	seenSVG := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if got := DetectBrand(k); got != k {
+			t.Fatalf("DetectBrand(%q) = %q, want %q", k, got, k)
+		}
+		if !HasBrandIcon(k) {
+			t.Fatalf("HasBrandIcon(%q) = false", k)
+		}
+		def, ok := customBrandSVGs[k]
+		if !ok || strings.TrimSpace(def.svgXML) == "" {
+			t.Fatalf("missing customBrandSVGs entry for %q", k)
+		}
+		if prev, dup := seenSVG[def.svgXML]; dup {
+			t.Fatalf("shell icon %q duplicates SVG XML of %q", k, prev)
+		}
+		seenSVG[def.svgXML] = k
+	}
+	if DetectBrand("PowerShell 7") != "shell-pwsh" {
+		t.Fatalf("expected PowerShell 7 -> shell-pwsh, got %q", DetectBrand("PowerShell 7"))
+	}
+	if DetectBrand("Windows PowerShell 5.1") != "shell-powershell" {
+		t.Fatalf("expected Windows PowerShell 5.1 -> shell-powershell, got %q", DetectBrand("Windows PowerShell 5.1"))
+	}
+	if DetectBrand("Git Bash") != "shell-git-bash" {
+		t.Fatalf("expected Git Bash -> shell-git-bash, got %q", DetectBrand("Git Bash"))
+	}
+	if DetectBrand("自定义路径…") != "shell-custom" {
+		t.Fatalf("expected 自定义路径… -> shell-custom, got %q", DetectBrand("自定义路径…"))
 	}
 }

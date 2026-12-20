@@ -106,8 +106,20 @@ func TestTokenMetrics(t *testing.T) {
 	}
 
 	// Typography and user-bubble geometry.
-	if TextBody != 15 || LineHeightBody != 1.625 {
-		t.Fatalf("body typography = (%v, %v), want (15, 1.625)", TextBody, LineHeightBody)
+	if TextBody != 15 || LineHeightBody != 1.60 {
+		t.Fatalf("body typography = (%v, %v), want (15, 1.60)", TextBody, LineHeightBody)
+	}
+	if TextBadge != 11 || TextCode != 13 {
+		t.Fatalf("compact typography = (badge=%v, code=%v), want (11, 13)", TextBadge, TextCode)
+	}
+	if WeightRegular != 400 || WeightMedium != 500 || WeightSemibold != 600 {
+		t.Fatalf("weights = (%d, %d, %d), want (400, 500, 600)", WeightRegular, WeightMedium, WeightSemibold)
+	}
+	if LineHeightTight != 1.35 || LineHeightUI != 1.45 || LineHeightCode != 1.55 {
+		t.Fatalf("line heights = (tight=%v, ui=%v, code=%v), want (1.35, 1.45, 1.55)", LineHeightTight, LineHeightUI, LineHeightCode)
+	}
+	if WorkspaceTabHeight != 32 {
+		t.Fatalf("WorkspaceTabHeight = %v, want 32", WorkspaceTabHeight)
 	}
 	if TextUserBubble != 14 || math.Abs(float64(RadiusUserBubble-11.29)) > 1e-4 {
 		t.Fatalf("user bubble = (font=%v, r=%v), want (14, 11.29)", TextUserBubble, RadiusUserBubble)
@@ -115,8 +127,11 @@ func TestTokenMetrics(t *testing.T) {
 	if Theme(false).Font != FontSans || Theme(true).Font != FontSans {
 		t.Fatalf("expected sans-serif FontSans %q on light and dark themes", FontSans)
 	}
-	if FontMono == FontSans || !strings.Contains(FontMono, "JetBrains Mono") || !strings.Contains(FontMono, "monospace") {
-		t.Fatalf("expected crisp monospace FontMono stack distinct from FontSans, got %q", FontMono)
+	if strings.Contains(FontSans, "AnthropicSans") || strings.Contains(FontSans, "Inter") || !strings.Contains(FontSans, "Segoe UI Variable Text") {
+		t.Fatalf("expected OS-native FontSans stack without missing/unbundled fonts, got %q", FontSans)
+	}
+	if FontMono == FontSans || !strings.Contains(FontMono, "Cascadia Mono") || !strings.Contains(FontMono, "Sarasa Mono SC") || !strings.Contains(FontMono, "monospace") {
+		t.Fatalf("expected crisp monospace FontMono stack with CJK fallback, got %q", FontMono)
 	}
 
 	// Primary clay button contrast >= 3:1 against white text/icon.
@@ -240,11 +255,15 @@ func TestThemeAccentPresetsAndMicroInjection(t *testing.T) {
 		if ratio := contrastRatio(dp.Brand, dp.BrandText); ratio < 3.0 {
 			t.Fatalf("%s dark BrandText contrast=%.2f < 3.0", hex, ratio)
 		}
-		if lp.Surface0 == ui.Hex("#f3f3f3") || lp.UserBubble == ui.Hex("#eeeeec") {
-			t.Fatalf("%s light surface did not micro-inject accent: Surface0=%+v UserBubble=%+v", hex, lp.Surface0, lp.UserBubble)
+		if lp.Surface0 == ui.Hex("#f3f3f3") || lp.UserBubble == ui.Hex("#eeeeec") || lp.AssistantBubble == ui.Hex("#f4f3ef") {
+			t.Fatalf("%s light surface did not micro-inject accent: Surface0=%+v UserBubble=%+v AssistantBubble=%+v", hex, lp.Surface0, lp.UserBubble, lp.AssistantBubble)
 		}
-		if dp.Surface0 == ui.Hex("#0b0b0c") || dp.UserBubble == ui.Hex("#232325") {
-			t.Fatalf("%s dark surface did not micro-inject accent: Surface0=%+v UserBubble=%+v", hex, dp.Surface0, dp.UserBubble)
+		if dp.Surface0 == ui.Hex("#0b0b0c") || dp.UserBubble == ui.Hex("#232325") || dp.AssistantBubble == ui.Hex("#1d1d20") {
+			t.Fatalf("%s dark surface did not micro-inject accent: Surface0=%+v UserBubble=%+v AssistantBubble=%+v", hex, dp.Surface0, dp.UserBubble, dp.AssistantBubble)
 		}
+	}
+	if ChatWidthCompact.AssistantBubbleMaxWidth() != 760 || ChatWidthMedium.AssistantBubbleMaxWidth() != 880 || ChatWidthWide.AssistantBubbleMaxWidth() != 1040 {
+		t.Fatalf("unexpected AssistantBubbleMaxWidth ladder: %v/%v/%v",
+			ChatWidthCompact.AssistantBubbleMaxWidth(), ChatWidthMedium.AssistantBubbleMaxWidth(), ChatWidthWide.AssistantBubbleMaxWidth())
 	}
 }

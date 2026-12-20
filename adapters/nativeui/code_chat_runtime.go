@@ -3,6 +3,7 @@ package nativeui
 import (
 	"encoding/json"
 	"strings"
+	"time"
 	"tangbao/internal/acphost"
 )
 
@@ -16,6 +17,9 @@ func (a *App) hydrateCodeACPMetadata(acpSvc *acphost.Service, tabID string, fini
 			a.Notify("读取引擎能力失败：" + err.Error())
 			if s := a.code.sessions[tabID]; s != nil {
 				s.starting = false
+				if !s.running {
+					s.turnStartedAt = time.Time{}
+				}
 				s.lastError = err.Error()
 			}
 			return
@@ -34,6 +38,9 @@ func (a *App) hydrateCodeACPMetadata(acpSvc *acphost.Service, tabID string, fini
 			}
 			if finishLabel != "" {
 				s.starting = false
+				if !s.running {
+					s.turnStartedAt = time.Time{}
+				}
 				s.lastError = ""
 				s.stopReason = ""
 			}
@@ -101,6 +108,9 @@ func (a *App) startCodeACPSessionForTab(task *codeTask, tabID string, eng acphos
 			a.runOnUI(func() {
 				if s := a.code.sessions[tabID]; s != nil {
 					s.starting = false
+					if !s.running {
+						s.turnStartedAt = time.Time{}
+					}
 					s.lastError = err.Error()
 					s.items = append(s.items, &codeChatItem{
 						id:   a.nextCodeID(),
@@ -125,7 +135,14 @@ func (a *App) startCodeACPSessionForTab(task *codeTask, tabID string, eng acphos
 		if !watching {
 			cancel, wErr := acpSvc.AttachWatcher(tabID, sink)
 			if wErr != nil {
-				a.runOnUI(func() { sess.starting = false; sess.lastError = wErr.Error(); a.Notify(wErr.Error()) })
+				a.runOnUI(func() {
+					sess.starting = false
+					if !sess.running {
+						sess.turnStartedAt = time.Time{}
+					}
+					sess.lastError = wErr.Error()
+					a.Notify(wErr.Error())
+				})
 				return
 			}
 			{

@@ -12,10 +12,11 @@ type Usage struct {
 }
 
 const (
-	FrameStart     = "start"
-	FrameDelta     = "delta"
-	FrameReasoning = "reasoning_delta"
-	FrameToolCall  = "tool_call"
+	FrameStart         = "start"
+	FrameDelta         = "delta"
+	FrameReasoning     = "reasoning_delta"
+	FrameThinkingBlock = "thinking_block"
+	FrameToolCall      = "tool_call"
 	FrameUsage     = "usage"
 	FrameDone      = "done"
 	FrameError     = "error"
@@ -28,8 +29,9 @@ type Frame struct {
 	StopReason dialect.StopReason `json:"stopReason,omitempty"`
 	RawStopReason string `json:"rawStopReason,omitempty"`
 	Termination string `json:"termination,omitempty"`
-	Text       string `json:"text,omitempty"`
-	ToolCallID string `json:"toolCallID,omitempty"`
+	Text          string                 `json:"text,omitempty"`
+	ThinkingBlock *dialect.ThinkingBlock `json:"thinkingBlock,omitempty"`
+	ToolCallID    string                 `json:"toolCallID,omitempty"`
 	ToolName   string `json:"toolName,omitempty"`
 	ToolInput  string `json:"toolInput,omitempty"`
 	ToolFailed bool `json:"toolFailed,omitempty"`

@@ -22,7 +22,7 @@ import (
 type Scope string
 
 const (
-	ScopeCurrentBaozi Scope = "current_baozi"
+	ScopeCurrentCompanion Scope = "current_companion"
 	ScopeAll          Scope = "all"
 )
 
@@ -45,22 +45,22 @@ type RecallResult struct {
 // ordinals in the current session, independent of the keyword index.
 func (s *Session) Recall(ctx context.Context, request RecallRequest) (RecallResult, error) {
 	if request.Scope == "" {
-		request.Scope = ScopeCurrentBaozi
+		request.Scope = ScopeCurrentCompanion
 	}
-	if request.Scope != ScopeCurrentBaozi && request.Scope != ScopeAll {
+	if request.Scope != ScopeCurrentCompanion && request.Scope != ScopeAll {
 		return RecallResult{}, fmt.Errorf("unknown recall scope %q", request.Scope)
 	}
 	keyword := strings.TrimSpace(request.Keyword)
 	if request.MsgRange != nil {
-		if keyword != "" || request.Scope != ScopeCurrentBaozi || request.Offset != 0 || request.Limit != 0 {
+		if keyword != "" || request.Scope != ScopeCurrentCompanion || request.Offset != 0 || request.Limit != 0 {
 			return RecallResult{}, errors.New("msg_range only supports replay in the current session")
 		}
 		if len(request.MsgRange) != 2 || request.MsgRange[0] < 1 || request.MsgRange[1] < request.MsgRange[0] {
 			return RecallResult{}, errors.New("msg_range requires two ascending positive message ordinals")
 		}
 		e := s.engine
-		e.mu.Lock()
-		defer e.mu.Unlock()
+		e.mu.RLock()
+		defer e.mu.RUnlock()
 		return s.replay(ctx, request.MsgRange[0], request.MsgRange[1])
 	}
 	if keyword == "" {
@@ -75,32 +75,24 @@ func (s *Session) Recall(ctx context.Context, request RecallRequest) (RecallResu
 	request.Limit = min(request.Limit, indexdb.MaxPageSize)
 
 	e := s.engine
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.index == nil {
 		return RecallResult{}, errors.New("keyword recall requires a search index")
 	}
-	baozi := s.baozi
+	companion := s.companion
 	if request.Scope == ScopeAll {
-		baozi = ""
+		companion = ""
 	}
-	names, err := e.memoryFiles(baozi, false)
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if err := e.syncIndexForScope(ctx, companion); err != nil {
+		return RecallResult{}, err
+	}
+	topicScope := indexdb.Scope{CompanionID: companion, IncludeShared: companion != ""}
+	topics, err := e.index.SearchTopics(ctx, keyword, request.Limit, request.Offset, topicScope)
 	if err != nil {
 		return RecallResult{}, err
 	}
-	allowed, err := e.updateIndex(ctx, names)
-	if err != nil {
-		return RecallResult{}, err
-	}
-	topics, err := scopedHits(allowed, request.Limit, request.Offset, func(offset int) ([]indexdb.Hit, error) {
-		return e.index.SearchTopics(ctx, keyword, indexdb.MaxPageSize, offset)
-	})
-	if err != nil {
-		return RecallResult{}, err
-	}
-	messages, err := scopedHits(allowed, request.Limit, request.Offset, func(offset int) ([]indexdb.Hit, error) {
-		return e.index.SearchMessages(ctx, keyword, indexdb.MaxPageSize, offset)
-	})
+	messages, err := e.index.SearchMessages(ctx, keyword, request.Limit, request.Offset, indexdb.Scope{CompanionID: companion})
 	if err != nil {
 		return RecallResult{}, err
 	}
@@ -142,77 +134,138 @@ func (s *Session) replay(ctx context.Context, first, last int) (RecallResult, er
 	return RecallResult{Replay: replay.String()}, nil
 }
 
+// syncIndexForScope coalesces concurrent index refreshes for the same scope
+// and serializes incremental index updates under indexMu without holding an
+// exclusive lock on Engine.mu.
+func (e *Engine) syncIndexForScope(ctx context.Context, companion string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for {
+		e.syncMu.Lock()
+		if call, ok := e.syncCalls[companion]; ok {
+			e.syncMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err == nil {
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		call := &recallSyncCall{done: make(chan struct{})}
+		e.syncCalls[companion] = call
+		e.syncMu.Unlock()
+
+		var err error
+		func() {
+			defer func() {
+				call.err = err
+				e.syncMu.Lock()
+				delete(e.syncCalls, companion)
+				close(call.done)
+				e.syncMu.Unlock()
+			}()
+			e.indexMu.Lock()
+			defer e.indexMu.Unlock()
+			var names []string
+			names, err = e.memoryFiles(companion, false)
+			if err != nil {
+				return
+			}
+			if err = e.pruneDeletedTopics(ctx, companion, names); err != nil {
+				return
+			}
+			err = e.updateIndexFiles(ctx, names)
+		}()
+		return err
+	}
+}
+
 // Refresh changed files before a search so direct Markdown edits and new log
-// entries become visible. Search only admits paths in the live scoped tree.
+// entries become visible.
 func (e *Engine) updateIndex(ctx context.Context, names []string) (map[string]struct{}, error) {
-	allowed := make(map[string]struct{}, len(names))
+	return nil, e.updateIndexFiles(ctx, names)
+}
+
+func (e *Engine) updateIndexFiles(ctx context.Context, names []string) error {
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		path, err := e.confinedPath(name)
-		if err != nil {
-			return nil, err
+			return err
 		}
 		info, err := e.root.Stat(name)
 		if errors.Is(err, os.ErrNotExist) {
 			delete(e.indexed, name)
+			if filepath.Ext(name) == ".md" {
+				if path, pathErr := e.confinedPath(name); pathErr == nil {
+					if rmErr := e.index.RemoveTopic(ctx, path); rmErr != nil {
+						return rmErr
+					}
+				}
+			}
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("invalid memory file %q", name)
+			return fmt.Errorf("invalid memory file %q", name)
 		}
-		allowed[path] = struct{}{}
 		old := e.indexed[name]
 		if old != nil && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) && os.SameFile(old, info) {
 			continue
+		}
+		path, err := e.confinedPath(name)
+		if err != nil {
+			return err
 		}
 		upsert := e.index.UpsertTopic
 		if filepath.Ext(name) == ".jsonl" {
 			upsert = e.index.UpsertMessages
 		}
 		if err := upsert(ctx, path); err != nil {
-			return nil, err
+			return err
 		}
 		e.indexed[name] = info
 	}
-	return allowed, nil
+	return nil
 }
 
-// Apply pagination after scope filtering while the index exposes unscoped
-// search. A full page of foreign hits cannot hide later matches in scope.
-func scopedHits(allowed map[string]struct{}, limit, skip int, search func(int) ([]indexdb.Hit, error)) ([]indexdb.Hit, error) {
-	var hits []indexdb.Hit
-	for offset := 0; len(hits) < limit; offset += indexdb.MaxPageSize {
-		page, err := search(offset)
-		if err != nil {
-			return nil, err
+func (e *Engine) pruneDeletedTopics(ctx context.Context, companion string, names []string) error {
+	present := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		present[name] = struct{}{}
+	}
+	companionPrefix := ""
+	if companion != "" {
+		companionPrefix = filepath.Join("companions", companion) + string(filepath.Separator)
+	}
+	for name := range e.indexed {
+		if _, ok := present[name]; ok {
+			continue
 		}
-		for _, hit := range page {
-			if _, ok := allowed[hit.Path]; !ok {
-				continue
-			}
-			if skip > 0 {
-				skip--
-				continue
-			}
-			hits = append(hits, hit)
-			if len(hits) == limit {
-				return hits, nil
-			}
+		if companion != "" && name != userFile && !strings.HasPrefix(name, companionPrefix) {
+			continue
 		}
-		if len(page) < indexdb.MaxPageSize {
-			break
+		delete(e.indexed, name)
+		if filepath.Ext(name) == ".md" {
+			if path, err := e.confinedPath(name); err == nil {
+				if err := e.index.RemoveTopic(ctx, path); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	return hits, nil
+	return nil
 }
 
-func (e *Engine) baoziSlugs() ([]string, error) {
-	entries, err := e.directory("baozis")
+func (e *Engine) companionSlugs() ([]string, error) {
+	entries, err := e.directory("companions")
 	if err != nil {
 		return nil, err
 	}
@@ -236,23 +289,23 @@ func (e *Engine) directory(name string) ([]fs.DirEntry, error) {
 	return entries, err
 }
 
-// memoryFiles enumerates only the recognized text files. A single-Baozi
-// archive is private to that Baozi. Both search scopes include USER.md.
-func (e *Engine) memoryFiles(baozi string, archive bool) ([]string, error) {
+// memoryFiles enumerates only the recognized text files. A single-Companion
+// archive is private to that Companion. Both search scopes include USER.md.
+func (e *Engine) memoryFiles(companion string, archive bool) ([]string, error) {
 	var paths []string
-	if !archive || baozi == "" {
+	if !archive || companion == "" {
 		paths = append(paths, userFile)
 	}
-	slugs := []string{baozi}
-	if baozi == "" {
+	slugs := []string{companion}
+	if companion == "" {
 		var err error
-		slugs, err = e.baoziSlugs()
+		slugs, err = e.companionSlugs()
 		if err != nil {
 			return nil, err
 		}
 	}
 	for _, slug := range slugs {
-		dir := filepath.Join("baozis", slug)
+		dir := filepath.Join("companions", slug)
 		entries, err := e.directory(dir)
 		if err != nil {
 			return nil, err
@@ -323,7 +376,7 @@ type AutoRecallResult struct {
 	ContextText string         `json:"contextText,omitempty"`
 }
 
-// AutoRecall scores the current Baozi's topic files (and optionally archived epochs)
+// AutoRecall scores the current Companion's topic files (and optionally archived epochs)
 // against query by relevance, recency, and salience, deduplicating against already
 // visible texts and enforcing a strict rune budget for L4 prompt injection.
 func (s *Session) AutoRecall(ctx context.Context, query string, opts AutoRecallOptions) (AutoRecallResult, error) {
@@ -344,8 +397,8 @@ func (s *Session) AutoRecall(ctx context.Context, query string, opts AutoRecallO
 	}
 
 	e := s.engine
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 
 	type candidate struct {
 		item    RecalledItem

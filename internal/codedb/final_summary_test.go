@@ -138,8 +138,8 @@ func TestTaskFinalSummaryReadWriteAndMigrationFromV6(t *testing.T) {
 	}
 	defer migrated.Close()
 
-	if ver, err := migrated.SchemaVersion(ctx); err != nil || ver != 7 {
-		t.Fatalf("migrated SchemaVersion = %d, %v; want 7", ver, err)
+	if ver, err := migrated.SchemaVersion(ctx); err != nil || ver < 7 {
+		t.Fatalf("migrated SchemaVersion = %d, %v; want >= 7", ver, err)
 	}
 	if s, err := migrated.GetTaskFinalSummary(ctx, lTask.ID); err != nil || s != "" {
 		t.Fatalf("migrated task final_summary_json = (%q, %v), want empty", s, err)

@@ -59,10 +59,10 @@ func TestAsideParallelAnswerDoesNotInterruptDeepAndSteerIsSilent(t *testing.T) {
 		StateDir: t.TempDir(),
 		Emit:     func(_ string, ev events.Event) { evCh <- ev },
 	})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	if err := svc.Register(tabID, StartedSession{
 		Agent: &agent.Session{Provider: prov, Tools: &agent.Registry{}},
-		baozi: "demo",
+		companion: "demo",
 		chat:  "main",
 	}); err != nil {
 		t.Fatal(err)
@@ -127,7 +127,7 @@ func TestAsideParallelAnswerDoesNotInterruptDeepAndSteerIsSilent(t *testing.T) {
 	}
 	// Wait for triage to admit the steer before releasing deep.
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 
 	close(prov.release)
 	gotSteered := false
@@ -199,7 +199,7 @@ func TestAsidePreservesSystemPromptCacheKeyAndFrozenMemory(t *testing.T) {
 		StateDir: t.TempDir(),
 		Emit:     func(_ string, ev events.Event) { evCh <- ev },
 	})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{
 		Provider:     prov,
 		Tools:        &agent.Registry{},
@@ -213,7 +213,7 @@ func TestAsidePreservesSystemPromptCacheKeyAndFrozenMemory(t *testing.T) {
 	if err := svc.Register(tabID, StartedSession{
 		Prompt: basePrompt,
 		Agent:  sess,
-		baozi:  "demo",
+		companion:  "demo",
 		chat:   "main",
 	}); err != nil {
 		t.Fatal(err)
@@ -484,10 +484,10 @@ func TestAsidePivotPreemptsDeepSilentlyAndPopulatesMessageID(t *testing.T) {
 		StateDir: t.TempDir(),
 		Emit:     func(_ string, ev events.Event) { evCh <- ev },
 	})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	if err := svc.Register(tabID, StartedSession{
 		Agent: &agent.Session{Provider: prov, Tools: reg},
-		baozi: "demo",
+		companion: "demo",
 		chat:  "main",
 	}); err != nil {
 		t.Fatal(err)
@@ -645,7 +645,7 @@ func TestAsideProtocolCleanAnthropicAndCodexCacheKey(t *testing.T) {
 		StateDir: t.TempDir(),
 		Emit:     func(_ string, ev events.Event) { evCh <- ev },
 	})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	sess := &agent.Session{
 		Provider: prov,
 		Tools:    &agent.Registry{},
@@ -656,7 +656,7 @@ func TestAsideProtocolCleanAnthropicAndCodexCacheKey(t *testing.T) {
 			{Role: "assistant", Content: "读取完成"},
 		},
 	}
-	if err := svc.Register(tabID, StartedSession{Prompt: "BASE_SYSTEM", Agent: sess, baozi: "demo", chat: "main"}); err != nil {
+	if err := svc.Register(tabID, StartedSession{Prompt: "BASE_SYSTEM", Agent: sess, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -755,7 +755,7 @@ func TestAsideStartupWindowAndChronologicalFlush(t *testing.T) {
 		StateDir: t.TempDir(),
 		Emit:     func(_ string, ev events.Event) { evCh <- ev },
 	})
-	tabID := "baozi:demo:main"
+	tabID := "companion:demo:main"
 	if err := svc.Register(tabID, StartedSession{
 		Agent: &agent.Session{
 			Provider: wrapper,
@@ -765,7 +765,7 @@ func TestAsideStartupWindowAndChronologicalFlush(t *testing.T) {
 				{Role: "assistant", Content: "历史回答"},
 			},
 		},
-		baozi: "demo",
+		companion: "demo",
 		chat:  "main",
 	}); err != nil {
 		t.Fatal(err)
@@ -814,7 +814,7 @@ func TestAsideStartupWindowAndChronologicalFlush(t *testing.T) {
 		t.Fatalf("startup inject aside: %v", err)
 	}
 	state, _ := svc.session(tabID)
-	state.waitForTriage()
+	_ = state.waitForTriage(context.Background())
 
 	close(releaseConfigure)
 	if err := <-deepDone; err != nil {
@@ -885,8 +885,8 @@ func TestAsideClosingRaceDegradesToFollowupSilently(t *testing.T) {
 
 	evCh := make(chan events.Event, 64)
 	svc := NewService(Deps{StateDir: t.TempDir(), Emit: func(_ string, ev events.Event) { evCh <- ev }})
-	tabID := "baozi:demo:main"
-	if err := svc.Register(tabID, StartedSession{Agent: &agent.Session{Provider: prov, Tools: &agent.Registry{}}, baozi: "demo", chat: "main"}); err != nil {
+	tabID := "companion:demo:main"
+	if err := svc.Register(tabID, StartedSession{Agent: &agent.Session{Provider: prov, Tools: &agent.Registry{}}, companion: "demo", chat: "main"}); err != nil {
 		t.Fatal(err)
 	}
 

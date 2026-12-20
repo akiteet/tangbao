@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"tangbao/internal/indexdb"
@@ -61,7 +62,7 @@ func setup(t *testing.T) (*Migrator, string, string, *[]string) {
 	for _, d := range []string{
 		src,
 		boot,
-		filepath.Join(src, "baozis", "a"),
+		filepath.Join(src, "companions", "a"),
 		filepath.Join(src, "prompts"),
 		filepath.Join(src, "attachments"),
 		filepath.Join(src, "worktrees", "proj1"),
@@ -72,18 +73,18 @@ func setup(t *testing.T) (*Migrator, string, string, *[]string) {
 		}
 	}
 	for p, v := range map[string]string{
-		"USER.md":                 "hello",
-		"code.db":                 "sqlite-code",
-		"code.db-wal":             "wal-data",
+		"USER.md":                    "hello",
+		"code.db":                    "sqlite-code",
+		"code.db-wal":                "wal-data",
 		"code.db-shm":                "shm-data",
 		"custom_acp_engines.json":    `[{"id":"my-acp"}]`,
 		"builtin_acp_overrides.json": `[{"id":"codex","args":["--yolo"]}]`,
-		"baozis/a/persona.md":        "persona",
-		"prompts/review.md":       "review",
-		"attachments/img.png":     "pngbytes",
-		"worktrees/proj1/wt.txt":  "wt",
-		"verify-logs/run1.log":    "ok",
-		"renderer.log":            "omit",
+		"companions/a/persona.md":        "persona",
+		"prompts/review.md":          "review",
+		"attachments/img.png":        "pngbytes",
+		"worktrees/proj1/wt.txt":     "wt",
+		"verify-logs/run1.log":       "ok",
+		"renderer.log":               "omit",
 	} {
 		if e := os.WriteFile(filepath.Join(src, filepath.FromSlash(p)), []byte(v), 0600); e != nil {
 			t.Fatal(e)
@@ -105,16 +106,16 @@ func TestMigrateHappy(t *testing.T) {
 		t.Fatal(*calls)
 	}
 	for p, want := range map[string]string{
-		"baozis/a/persona.md":     "persona",
-		"code.db":                 "sqlite-code",
-		"code.db-wal":             "wal-data",
+		"companions/a/persona.md":        "persona",
+		"code.db":                    "sqlite-code",
+		"code.db-wal":                "wal-data",
 		"code.db-shm":                "shm-data",
 		"custom_acp_engines.json":    `[{"id":"my-acp"}]`,
 		"builtin_acp_overrides.json": `[{"id":"codex","args":["--yolo"]}]`,
 		"prompts/review.md":          "review",
-		"attachments/img.png":     "pngbytes",
-		"worktrees/proj1/wt.txt":  "wt",
-		"verify-logs/run1.log":    "ok",
+		"attachments/img.png":        "pngbytes",
+		"worktrees/proj1/wt.txt":     "wt",
+		"verify-logs/run1.log":       "ok",
 	} {
 		b, e := os.ReadFile(filepath.Join(target, filepath.FromSlash(p)))
 		if e != nil || string(b) != want {
@@ -241,7 +242,7 @@ func TestRollback(t *testing.T) {
 			switch kind {
 			case "copy":
 				m.beforeCopy = func(name string) error {
-					if name == "baozis" {
+					if name == "companions" {
 						return errors.New("injected copy failure")
 					}
 					return nil
@@ -291,28 +292,28 @@ func TestSymlinkTarget(t *testing.T) {
 		t.Fatal(*calls)
 	}
 }
-func TestSaveBaoziRoundTrip(t *testing.T) {
+func TestSaveCompanionRoundTrip(t *testing.T) {
 	root := t.TempDir()
-	spec := tangma.BaoziSpec{Slug: "hello", Name: "糖包", ProviderID: "p", Model: "model", PermissionMode: indexdb.AcceptEdits, WorkspaceRoots: []string{"workspace", "a,b"}, Persona: "你好\n"}
+	spec := tangma.CompanionSpec{Slug: "hello", Name: "糖包", ProviderID: "p", Model: "model", PermissionMode: indexdb.AcceptEdits, WorkspaceRoots: []string{"workspace", "a,b"}, Persona: "你好\n"}
 	for i := 0; i < 2; i++ {
-		if e := tangma.SaveBaoziSpec(root, spec); e != nil {
+		if e := tangma.SaveCompanionSpec(root, spec); e != nil {
 			t.Fatal(e)
 		}
 		b, e := os.ReadFile(filepath.Join(root, spec.Slug, "persona.md"))
 		if e != nil {
 			t.Fatal(e)
 		}
-		got, e := tangma.LoadBaoziSpec(spec.Slug, string(b))
+		got, e := tangma.LoadCompanionSpec(spec.Slug, string(b))
 		if e != nil || !reflect.DeepEqual(got, spec) {
 			t.Fatalf("%+v %v", got, e)
 		}
 		spec.Name = "修改"
 	}
 	spec.Slug = "../bad"
-	if tangma.SaveBaoziSpec(root, spec) == nil {
+	if tangma.SaveCompanionSpec(root, spec) == nil {
 		t.Fatal("accepted bad slug")
 	}
-	if tangma.SaveBaoziSpec("", spec) == nil {
+	if tangma.SaveCompanionSpec("", spec) == nil {
 		t.Fatal("accepted empty root")
 	}
 }
@@ -407,4 +408,101 @@ func TestLegacyChineseDirAutoMigration(t *testing.T) {
 			t.Fatalf("expected state.json in legacy dir, got %s, err: %v", string(data), err)
 		}
 	})
+}
+
+func TestReadLocationCorruptJSONReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	boot, err := BootstrapDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(boot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(boot, "location.json"), []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReadLocation(); err == nil {
+		t.Fatal("expected ReadLocation error on corrupt location.json")
+	}
+	if _, err := ResolveDataDir(); err == nil {
+		t.Fatal("expected ResolveDataDir error on corrupt location.json")
+	}
+}
+
+func TestResetToDefaultPreservesBackupOnRestoreFailure(t *testing.T) {
+	m, _, _, _ := setup(t)
+	if err := os.WriteFile(filepath.Join(m.BootstrapDir, "USER.md"), []byte("stale-important-backup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.beforeVerify = func() error { return errors.New("injected verify failure") }
+
+	origRename := osRename
+	osRename = func(oldpath, newpath string) error {
+		if strings.Contains(filepath.Base(filepath.Dir(oldpath)), ".reset-backup-") {
+			return errors.New("simulated restore rename failure")
+		}
+		return origRename(oldpath, newpath)
+	}
+	defer func() { osRename = origRename }()
+
+	err := m.ResetToDefault(context.Background())
+	if err == nil {
+		t.Fatal("expected ResetToDefault failure")
+	}
+	if !strings.Contains(err.Error(), "backup preserved at") {
+		t.Fatalf("expected preserved backup notice in error, got: %v", err)
+	}
+
+	entries, readErr := os.ReadDir(m.BootstrapDir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	var backupDir string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), ".reset-backup-") {
+			backupDir = filepath.Join(m.BootstrapDir, entry.Name())
+			break
+		}
+	}
+	if backupDir == "" {
+		t.Fatal("expected .reset-backup-* directory to be preserved on restore failure")
+	}
+	data, readErr := os.ReadFile(filepath.Join(backupDir, "USER.md"))
+	if readErr != nil || string(data) != "stale-important-backup" {
+		t.Fatalf("expected backup USER.md preserved, got %q, err=%v", string(data), readErr)
+	}
+}
+
+func TestBootstrapDirSurfacesLegacyMigrationFailure(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocker-file")
+	if err := os.WriteFile(blocker, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacyDir := filepath.Join(dir, LegacyDataDirName)
+	if err := os.MkdirAll(legacyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	origRename := osRename
+	osRename = func(string, string) error { return errors.New("simulated rename failure") }
+	defer func() { osRename = origRename }()
+
+	if err := migrateLegacyDir(legacyDir, filepath.Join(blocker, DefaultDataDirName)); err == nil {
+		t.Fatal("expected migrateLegacyDir to fail when fallback target cannot be created")
+	}
+
+	// Verify BootstrapDir does not swallow migrateLegacy errors.
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	origMigrate := migrateLegacy
+	migrateLegacy = func(string, string) error { return errors.New("simulated migration failure") }
+	defer func() { migrateLegacy = origMigrate }()
+	if _, err := BootstrapDir(); err == nil {
+		t.Fatal("expected BootstrapDir to surface legacy migration error")
+	}
 }

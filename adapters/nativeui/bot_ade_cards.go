@@ -16,14 +16,13 @@ import (
 	"tangbao/internal/codedb"
 	"tangbao/internal/codehost"
 	"tangbao/internal/events"
-	"tangbao/internal/group"
 	"tangbao/internal/sessionlog"
+	"tangbao/internal/tangma"
 )
 
 const mascotDoneCelebrateDuration = 3500 * time.Millisecond
 
-// botADEState holds live ADE session projections and Bot UI interaction state
-// shared across Bot single-chat and group-chat views.
+// botADEState holds live ADE session projections and Bot UI interaction state.
 // Never stores ui.Element or *ui.Context across frames.
 type botADEState struct {
 	cards              map[string]adeview.ADECardSnapshot // keyed by CardKey (SessionID if non-empty, else TaskID)
@@ -35,7 +34,7 @@ type botADEState struct {
 	highlightTaskID    string                             // highlighted target when jumping from an anchor
 	frameWidgetOwners  map[string]int                     // per-frame taskID -> first row index (ephemeral)
 	frameRowIdx        int                                // per-frame current row index (ephemeral)
-	mascotLastRawState BaoziState                         // last raw mascot state seen for transition detection
+	mascotLastRawState CompanionState                     // last raw mascot state seen for transition detection
 	mascotHadActive    bool                               // tracks active ADE/Bot work to trigger brief completion celebration
 	mascotDoneUntil    time.Time                          // brief celebration expiry before settling back to calm Idle
 }
@@ -581,33 +580,6 @@ func computeBotThreadWidgetOwnership(rows []botRenderRow, messages []botMessage,
 	return owners
 }
 
-// computeGroupWidgetOwnership returns taskID -> first visible row index in a
-// group chat that references taskID.
-func computeGroupWidgetOwnership(visibleIdx []int, messages []group.GroupMessage, liveWidgets []events.WidgetRef) map[string]int {
-	owners := make(map[string]int)
-	for rowIdx, msgIdx := range visibleIdx {
-		if msgIdx < 0 || msgIdx >= len(messages) {
-			continue
-		}
-		for _, w := range messages[msgIdx].Widgets {
-			if w.Kind == events.WidgetKindADETask && w.TaskID != "" {
-				if _, exists := owners[w.TaskID]; !exists {
-					owners[w.TaskID] = rowIdx
-				}
-			}
-		}
-	}
-	liveRowIdx := len(visibleIdx)
-	for _, w := range liveWidgets {
-		if w.Kind == events.WidgetKindADETask && w.TaskID != "" {
-			if _, exists := owners[w.TaskID]; !exists {
-				owners[w.TaskID] = liveRowIdx
-			}
-		}
-	}
-	return owners
-}
-
 // convertSessionRecords converts sessionlog records (preserving Widgets and
 // standalone ADEAction records) into UI botMessages.
 func convertSessionRecords(records []sessionlog.Record) []botMessage {
@@ -688,25 +660,25 @@ func convertSessionRecords(records []sessionlog.Record) []botMessage {
 // resolveMascotState derives the entrance mascot's animation state with brief
 // (~3.5s) celebratory feedback when work finishes, then settling back into calm
 // Idle so completed chats never bounce endlessly.
-func (s *botADEState) resolveMascotState(rawState BaoziState, activeCount, pendingCount int, now time.Time) BaoziState {
-	rawState = normalizeBaoziState(rawState)
+func (s *botADEState) resolveMascotState(rawState CompanionState, activeCount, pendingCount int, now time.Time) CompanionState {
+	rawState = normalizeCompanionState(rawState)
 	if pendingCount > 0 {
 		s.mascotHadActive = true
 		s.mascotDoneUntil = time.Time{}
 		s.mascotLastRawState = rawState
-		return BaoziStateConfused
+		return CompanionStateConfused
 	}
 	if activeCount > 0 {
 		s.mascotHadActive = true
 		s.mascotDoneUntil = time.Time{}
 		s.mascotLastRawState = rawState
-		if isWorkingBaoziState(rawState) {
+		if isWorkingCompanionState(rawState) {
 			return rawState
 		}
-		return BaoziStateWorking
+		return CompanionStateWorking
 	}
-	if isWorkingBaoziState(rawState) {
-		if isActiveWorkingBaoziState(rawState) {
+	if isWorkingCompanionState(rawState) {
+		if isActiveWorkingCompanionState(rawState) {
 			s.mascotHadActive = true
 			s.mascotDoneUntil = time.Time{}
 		}
@@ -715,10 +687,10 @@ func (s *botADEState) resolveMascotState(rawState BaoziState, activeCount, pendi
 	}
 
 	justFinishedActive := s.mascotHadActive
-	justEnteredDone := (rawState == BaoziStateDone || rawState == BaoziStateHappy) &&
+	justEnteredDone := (rawState == CompanionStateDone || rawState == CompanionStateHappy) &&
 		s.mascotLastRawState != "" &&
-		s.mascotLastRawState != BaoziStateDone &&
-		s.mascotLastRawState != BaoziStateHappy
+		s.mascotLastRawState != CompanionStateDone &&
+		s.mascotLastRawState != CompanionStateHappy
 	if justFinishedActive || justEnteredDone {
 		s.mascotDoneUntil = now.Add(mascotDoneCelebrateDuration)
 	}
@@ -726,37 +698,44 @@ func (s *botADEState) resolveMascotState(rawState BaoziState, activeCount, pendi
 	s.mascotLastRawState = rawState
 
 	if !s.mascotDoneUntil.IsZero() && now.Before(s.mascotDoneUntil) {
-		return BaoziStateHappy
+		return CompanionStateHappy
 	}
 	s.mascotDoneUntil = time.Time{}
-	return BaoziStateIdle
+	return CompanionStateIdle
 }
 
-func (a *App) resolveADEEntryMascot(activeCount, pendingCount int, now time.Time) (botBaoziEntry, BaoziState) {
+func (a *App) resolveADEEntryMascot(activeCount, pendingCount int, now time.Time) (botCompanionEntry, CompanionState) {
 	bz, state := a.mainBotEntry()
 	return bz, a.bot.ade.resolveMascotState(state, activeCount, pendingCount, now)
 }
 
-// renderBotComposerADEEntry mounts the frameless entrance Bot mascot perched
-// cleanly on the top-right edge of the composer (floating overlay taking zero
-// extra flow height above the composer), toggling the floating ADE popover.
-func (a *App) renderBotComposerADEEntry(c *ui.Context, pal cds.Palette, _ string, _ bool) {
+func formatBotADETooltip(activeCount, unreadCount, pendingCount int) string {
+	switch {
+	case pendingCount > 0:
+		return fmt.Sprintf("ADE 会话 · %d 个进行中 · %d 项待审批", activeCount, pendingCount)
+	case activeCount > 0 && unreadCount > 0:
+		return fmt.Sprintf("ADE 会话 · %d 个进行中 · %d 个待查看", activeCount, unreadCount)
+	case activeCount > 0:
+		return fmt.Sprintf("ADE 会话 · %d 个进行中", activeCount)
+	case unreadCount > 0:
+		return fmt.Sprintf("ADE 会话 · %d 个待查看", unreadCount)
+	default:
+		return "ADE 会话 · 点击查看进行中与待查看会话"
+	}
+}
+
+// renderBotComposerADEEntry mounts the frameless entrance Bot desktop-pet
+// mascot perched cleanly on the top-right edge of the composer ONLY for the
+// built-in first 「糖包」 instance, toggling the floating ADE popover.
+func (a *App) renderBotComposerADEEntry(c *ui.Context, pal cds.Palette, bz botCompanionEntry) {
+	if !tangma.IsBuiltinCompanion(bz.Spec.Slug) {
+		return
+	}
 	a.ensureADECardsLoaded()
 	visible := a.bot.ade.visibleCards()
 	activeCount, unreadCount, pendingCount := countVisibleADEStates(visible)
-	bz, mascotState := a.resolveADEEntryMascot(activeCount, pendingCount, time.Now())
-
-	tip := "ADE 会话 · 点击查看进行中与待查看会话"
-	switch {
-	case pendingCount > 0:
-		tip = fmt.Sprintf("ADE 会话 · %d 个进行中 · %d 项待审批", activeCount, pendingCount)
-	case activeCount > 0 && unreadCount > 0:
-		tip = fmt.Sprintf("ADE 会话 · %d 个进行中 · %d 个待查看", activeCount, unreadCount)
-	case activeCount > 0:
-		tip = fmt.Sprintf("ADE 会话 · %d 个进行中", activeCount)
-	case unreadCount > 0:
-		tip = fmt.Sprintf("ADE 会话 · %d 个待查看", unreadCount)
-	}
+	petBz, mascotState := a.resolveADEEntryMascot(activeCount, pendingCount, time.Now())
+	tip := formatBotADETooltip(activeCount, unreadCount, pendingCount)
 
 	ui.Box(c).
 		Attach(ui.AnchorTopRight, ui.AnchorBottomRight).
@@ -765,10 +744,10 @@ func (a *App) renderBotComposerADEEntry(c *ui.Context, pal cds.Palette, _ string
 		Shrink(0).
 		Children(func() {
 			entryBtn := renderDesktopPetMascot(c, pal, desktopPetOptions{
-				Avatar:       bz.Spec.Avatar,
+				Avatar:       petBz.Spec.Avatar,
 				State:        mascotState,
-				Slug:         bz.Spec.Slug,
-				Name:         bz.DisplayName,
+				Slug:         petBz.Spec.Slug,
+				Name:         petBz.DisplayName,
 				Label:        "ADE 任务入口",
 				AvatarLabel:  "ADE 助手形象",
 				Tooltip:      tip,
@@ -791,6 +770,92 @@ func (a *App) renderBotComposerADEEntry(c *ui.Context, pal cds.Palette, _ string
 				a.renderBotADEPanel(c, pal, entryBtn, visible)
 			}
 		})
+}
+
+// renderBotComposerADEPill shows a minimal subtle ADE status entry in the
+// composer footer for non-builtin instances ONLY when there are active, unread,
+// or pending ADE cards (keeping non-builtin composers completely uncluttered
+// when idle).
+func (a *App) renderBotComposerADEPill(c *ui.Context, pal cds.Palette, bz botCompanionEntry) {
+	if tangma.IsBuiltinCompanion(bz.Spec.Slug) {
+		return
+	}
+	a.ensureADECardsLoaded()
+	visible := a.bot.ade.visibleCards()
+	activeCount, unreadCount, pendingCount := countVisibleADEStates(visible)
+	if activeCount == 0 && unreadCount == 0 && pendingCount == 0 && !a.bot.ade.panelOpen {
+		return
+	}
+
+	labelText := "ADE"
+	dotKind := cds.StatusReady
+	switch {
+	case pendingCount > 0:
+		labelText = fmt.Sprintf("ADE · %d 待审批", pendingCount)
+		dotKind = cds.StatusPending
+	case activeCount > 0:
+		labelText = fmt.Sprintf("ADE · %d 运行中", activeCount)
+		dotKind = cds.StatusRunning
+	case unreadCount > 0:
+		labelText = fmt.Sprintf("ADE · %d 待查看", unreadCount)
+		dotKind = cds.StatusActive
+	}
+	tip := formatBotADETooltip(activeCount, unreadCount, pendingCount)
+
+	entryBtn := ui.ButtonBase(c).
+		Height(cds.ButtonHeightSM).
+		Padding(0, 8).
+		Radius(cds.RadiusBtnSM).
+		Shrink(0).
+		AlignItems(ui.Center).
+		Gap(5).
+		Expanded(a.bot.ade.panelOpen).
+		Label("ADE 任务入口").
+		Tooltip(tip)
+	cds.InteractiveCursor(entryBtn)
+	bg := ui.Transparent
+	fg := pal.TextMuted
+	border := ui.Transparent
+	if a.bot.ade.panelOpen {
+		bg = pal.SurfaceHover
+		fg = pal.TextPrimary
+		border = pal.Border
+	} else if pendingCount > 0 {
+		bg = pal.WarningSubtle
+		fg = pal.Warning
+		border = pal.Warning.Alpha(0.30)
+	} else if activeCount > 0 {
+		bg = pal.BrandSubtle
+		fg = pal.Brand
+		border = pal.Brand.Alpha(0.28)
+	} else if entryBtn.Pressed() {
+		bg = pal.SurfacePressed
+		fg = pal.TextPrimary
+	} else if entryBtn.Hovered() {
+		bg = pal.SurfaceHover
+		fg = pal.TextPrimary
+	}
+	entryBtn.Background(bg).Border(1, border).Transition(cds.ColorTransition(c)).FocusRing(true)
+	entryBtn.Children(func() {
+		cds.StatusIndicator(c, pal, dotKind)
+		ui.Text(c, labelText).
+			FontSize(cds.TextMicro).
+			FontWeight(cds.WeightMedium).
+			TextColor(fg).
+			SingleLine()
+	})
+
+	if entryBtn.Clicked() {
+		a.bot.ade.panelOpen = !a.bot.ade.panelOpen
+		if a.bot.ade.panelOpen {
+			a.refreshADECardsList()
+			visible = a.bot.ade.visibleCards()
+		}
+	}
+
+	if a.bot.ade.panelOpen {
+		a.renderBotADEPanel(c, pal, entryBtn, visible)
+	}
 }
 
 func (a *App) renderBotADEPanel(
@@ -1049,13 +1114,12 @@ func (a *App) renderInlineADEWidgets(
 	if len(groups) > 0 {
 		card := ui.Column(c).
 			FillWidth().
-			MaxWidth(420).
+			MaxWidth(440).
 			Padding(6).
 			Gap(2).
 			Radius(12).
-			Background(pal.Surface3).
-			Border(1, pal.BorderStrong).
-			Shadow(0, 12, 32, 0, pal.ShadowLG).
+			Background(pal.Surface1).
+			Border(1, pal.Border).
 			Label("ADE 会话状态卡")
 		if highlighted {
 			card.ScrollIntoView()
@@ -1070,12 +1134,12 @@ func (a *App) renderInlineADEWidgets(
 		c.Key(fmt.Sprintf("ade-loading:%d:%s", rowIdx, loadingRefs[0].TaskID))
 		ui.Row(c).
 			FillWidth().
-			MaxWidth(420).
+			MaxWidth(440).
 			Height(34).
 			Padding(0, 10).
 			Radius(12).
-			Background(pal.Surface3).
-			Border(1, pal.BorderStrong).
+			Background(pal.Surface1).
+			Border(1, pal.Border).
 			AlignItems(ui.Center).
 			Gap(cds.Space2).
 			Children(func() {
@@ -1106,8 +1170,8 @@ func (a *App) renderADECardAnchor(
 		AlignItems(ui.Center).
 		Justify(ui.Start).
 		Gap(6).
-		Background(pal.Surface3).
-		Border(1, pal.BorderStrong).
+		Background(pal.Surface1).
+		Border(1, pal.Border).
 		Label("定位到会话卡片 " + title)
 	if btn.Hovered() {
 		btn.Background(pal.SurfaceHover)
@@ -1252,8 +1316,7 @@ func (a *App) OpenCodeTask(projectID, taskID, sessionID string) {
 
 func (a *App) renderADESessionLogo(c *ui.Context, pal cds.Palette, snap adeview.ADECardSnapshot) ui.Element {
 	if snap.SessionKind == codedb.ShellTab {
-		fallback := detectShellFallbackIcon(snap.EngineID, snap.SessionTitle, snap.TaskTitle)
-		return cds.BrandIconWithFallback(c, pal, cds.IconSizeMD, fallback, pal.TextSecondary, pal.TextPrimary)
+		return cds.BrandIconWithFallback(c, pal, cds.IconSizeMD, "terminal", pal.TextSecondary, pal.TextPrimary, adeShellBrandHints(snap)...)
 	}
 	fallback := "engine"
 	if snap.SessionKind == codedb.CLITab {
@@ -1285,20 +1348,18 @@ func (a *App) renderADESessionLogo(c *ui.Context, pal cds.Palette, snap adeview.
 	return cds.BrandIconWithFallback(c, pal, cds.IconSizeMD, fallback, pal.TextSecondary, pal.TextPrimary, hints...)
 }
 
-func detectShellFallbackIcon(hints ...string) string {
-	combined := strings.ToLower(strings.Join(hints, " "))
-	switch {
-	case strings.Contains(combined, "pwsh") || strings.Contains(combined, "powershell"):
-		return "shell-pwsh"
-	case strings.Contains(combined, "cmd"):
-		return "shell-cmd"
-	case strings.Contains(combined, "wsl"):
-		return "shell-wsl"
-	case strings.Contains(combined, "bash") || strings.Contains(combined, "zsh") || strings.Contains(combined, "sh"):
-		return "shell-bash"
-	default:
-		return "terminal"
+func adeShellBrandHints(snap adeview.ADECardSnapshot) []string {
+	var hints []string
+	if icon := shellBrandIconForCmd(snap.EngineID, nil); icon != "" {
+		hints = append(hints, icon)
 	}
+	if eid := strings.TrimSpace(snap.EngineID); eid != "" {
+		hints = append(hints, eid)
+	}
+	if t := strings.TrimSpace(snap.SessionTitle); t != "" {
+		hints = append(hints, t)
+	}
+	return hints
 }
 
 func (a *App) adeSessionDisplayName(snap adeview.ADECardSnapshot) string {
@@ -1315,7 +1376,7 @@ func (a *App) adeSessionDisplayName(snap adeview.ADECardSnapshot) string {
 		return eid
 	}
 	if snap.SessionKind == codedb.ShellTab {
-		return "本地 Shell"
+		return "本地终端"
 	}
 	return "未命名会话"
 }
